@@ -1,0 +1,404 @@
+import Foundation
+import SQLite3
+
+private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+public actor CatalogStore {
+    public let libraryRoot: URL
+    public let catalogDirectory: URL
+    public let thumbnailsDirectory: URL
+    private let dbURL: URL
+    private let connection: SQLiteConnection
+
+    private final class SQLiteConnection: @unchecked Sendable {
+        let handle: OpaquePointer
+        init(handle: OpaquePointer) { self.handle = handle }
+        deinit { sqlite3_close(handle) }
+    }
+
+    private var db: OpaquePointer { connection.handle }
+
+    public static var defaultLibraryRoot: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Pictures", isDirectory: true)
+            .appendingPathComponent("R5Studio", isDirectory: true)
+    }
+
+    public init(libraryRoot: URL = CatalogStore.defaultLibraryRoot) throws {
+        self.libraryRoot = libraryRoot
+        self.catalogDirectory = libraryRoot.appendingPathComponent(".r5studio", isDirectory: true)
+        self.thumbnailsDirectory = catalogDirectory.appendingPathComponent("thumbnails", isDirectory: true)
+        self.dbURL = catalogDirectory.appendingPathComponent("catalog.sqlite")
+
+        try FileManager.default.createDirectory(at: libraryRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: catalogDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: thumbnailsDirectory, withIntermediateDirectories: true)
+
+        let handle = try Self.openDatabase(at: dbURL)
+        self.connection = SQLiteConnection(handle: handle)
+        try Self.createTables(on: handle)
+    }
+
+    private static func openDatabase(at dbURL: URL) throws -> OpaquePointer {
+        var handle: OpaquePointer?
+        if sqlite3_open(dbURL.path, &handle) != SQLITE_OK {
+            let msg = handle.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "Unknown SQLite error"
+            throw NSError(domain: "R5Studio.Catalog", code: 1, userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+        guard let handle else {
+            throw NSError(domain: "R5Studio.Catalog", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to open SQLite database"])
+        }
+        sqlite3_exec(handle, "PRAGMA journal_mode=WAL;", nil, nil, nil)
+        return handle
+    }
+
+    private static func createTables(on db: OpaquePointer) throws {
+        let sql = """
+        CREATE TABLE IF NOT EXISTS photos (
+            id TEXT PRIMARY KEY,
+            relative_path TEXT UNIQUE NOT NULL,
+            file_name TEXT NOT NULL,
+            capture_date REAL NOT NULL,
+            import_date REAL NOT NULL,
+            rating INTEGER NOT NULL DEFAULT 0,
+            camera_model TEXT,
+            lens_model TEXT,
+            iso INTEGER,
+            shutter_speed TEXT,
+            aperture REAL,
+            focal_length REAL,
+            width INTEGER NOT NULL DEFAULT 0,
+            height INTEGER NOT NULL DEFAULT 0,
+            edits_json TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_photos_capture_date ON photos(capture_date DESC);
+        CREATE INDEX IF NOT EXISTS idx_photos_rating ON photos(rating);
+
+        CREATE TABLE IF NOT EXISTS history_nodes (
+            id TEXT PRIMARY KEY,
+            photo_id TEXT NOT NULL,
+            parent_id TEXT,
+            label TEXT NOT NULL,
+            edits_json TEXT NOT NULL,
+            timestamp REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_history_photo ON history_nodes(photo_id, timestamp ASC);
+
+        CREATE TABLE IF NOT EXISTS history_state (
+            photo_id TEXT PRIMARY KEY,
+            current_node_id TEXT NOT NULL,
+            active_tip_node_id TEXT NOT NULL
+        );
+        """
+        var errMsg: UnsafeMutablePointer<CChar>?
+        if sqlite3_exec(db, sql, nil, nil, &errMsg) != SQLITE_OK {
+            let msg = errMsg.map { String(cString: $0) } ?? "Failed to create tables"
+            sqlite3_free(errMsg)
+            throw NSError(domain: "R5Studio.Catalog", code: 2, userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+    }
+
+    public func fileURL(for asset: PhotoAsset) -> URL {
+        libraryRoot.appendingPathComponent(asset.relativePath)
+    }
+
+    public func thumbnailURL(for assetID: UUID) -> URL {
+        thumbnailsDirectory.appendingPathComponent("\(assetID.uuidString).jpg")
+    }
+
+    public func loadAllPhotos() throws -> [PhotoAsset] {
+        let sql = """
+        SELECT id, relative_path, file_name, capture_date, import_date, rating,
+               camera_model, lens_model, iso, shutter_speed, aperture, focal_length,
+               width, height, edits_json
+        FROM photos
+        ORDER BY capture_date ASC, file_name ASC;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw lastSQLiteError()
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        let decoder = JSONDecoder()
+        var results: [PhotoAsset] = []
+
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard
+                let idCStr = sqlite3_column_text(stmt, 0),
+                let id = UUID(uuidString: String(cString: idCStr)),
+                let relPathCStr = sqlite3_column_text(stmt, 1),
+                let fileNameCStr = sqlite3_column_text(stmt, 2),
+                let editsCStr = sqlite3_column_text(stmt, 14)
+            else { continue }
+
+            let relPath = String(cString: relPathCStr)
+            let fileName = String(cString: fileNameCStr)
+            let captureDate = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 3))
+            let importDate = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 4))
+            let rating = Int(sqlite3_column_int(stmt, 5))
+
+            let cameraModel = columnString(stmt, index: 6)
+            let lensModel = columnString(stmt, index: 7)
+            let iso = sqlite3_column_type(stmt, 8) == SQLITE_NULL ? nil : Int(sqlite3_column_int(stmt, 8))
+            let shutterSpeed = columnString(stmt, index: 9)
+            let aperture = sqlite3_column_type(stmt, 10) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 10)
+            let focalLength = sqlite3_column_type(stmt, 11) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 11)
+            let width = Int(sqlite3_column_int(stmt, 12))
+            let height = Int(sqlite3_column_int(stmt, 13))
+
+            let editsStr = String(cString: editsCStr)
+            let edits = (try? decoder.decode(EditParameters.self, from: Data(editsStr.utf8))) ?? EditParameters()
+
+            results.append(PhotoAsset(
+                id: id,
+                relativePath: relPath,
+                fileName: fileName,
+                captureDate: captureDate,
+                importDate: importDate,
+                rating: rating,
+                cameraModel: cameraModel,
+                lensModel: lensModel,
+                iso: iso,
+                shutterSpeed: shutterSpeed,
+                aperture: aperture,
+                focalLength: focalLength,
+                width: width,
+                height: height,
+                edits: edits
+            ))
+        }
+        return results
+    }
+
+    public func upsertPhoto(_ asset: PhotoAsset) throws {
+        let sql = """
+        INSERT INTO photos (
+            id, relative_path, file_name, capture_date, import_date, rating,
+            camera_model, lens_model, iso, shutter_speed, aperture, focal_length,
+            width, height, edits_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(relative_path) DO UPDATE SET
+            file_name = excluded.file_name,
+            capture_date = excluded.capture_date,
+            rating = excluded.rating,
+            camera_model = excluded.camera_model,
+            lens_model = excluded.lens_model,
+            iso = excluded.iso,
+            shutter_speed = excluded.shutter_speed,
+            aperture = excluded.aperture,
+            focal_length = excluded.focal_length,
+            width = excluded.width,
+            height = excluded.height,
+            edits_json = excluded.edits_json;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw lastSQLiteError()
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        let editsData = try JSONEncoder().encode(asset.edits)
+        let editsJSON = String(data: editsData, encoding: .utf8) ?? "{}"
+
+        sqlite3_bind_text(stmt, 1, asset.id.uuidString, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, asset.relativePath, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 3, asset.fileName, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_double(stmt, 4, asset.captureDate.timeIntervalSince1970)
+        sqlite3_bind_double(stmt, 5, asset.importDate.timeIntervalSince1970)
+        sqlite3_bind_int(stmt, 6, Int32(asset.rating))
+        bindOptionalText(stmt, index: 7, value: asset.cameraModel)
+        bindOptionalText(stmt, index: 8, value: asset.lensModel)
+        bindOptionalInt(stmt, index: 9, value: asset.iso)
+        bindOptionalText(stmt, index: 10, value: asset.shutterSpeed)
+        bindOptionalDouble(stmt, index: 11, value: asset.aperture)
+        bindOptionalDouble(stmt, index: 12, value: asset.focalLength)
+        sqlite3_bind_int(stmt, 13, Int32(asset.width))
+        sqlite3_bind_int(stmt, 14, Int32(asset.height))
+        sqlite3_bind_text(stmt, 15, editsJSON, -1, SQLITE_TRANSIENT)
+
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw lastSQLiteError()
+        }
+    }
+
+    public func updateRating(id: UUID, rating: Int) throws {
+        let sql = "UPDATE photos SET rating = ? WHERE id = ?;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw lastSQLiteError()
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_int(stmt, 1, Int32(min(5, max(0, rating))))
+        sqlite3_bind_text(stmt, 2, id.uuidString, -1, SQLITE_TRANSIENT)
+
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw lastSQLiteError()
+        }
+    }
+
+    public func updateEdits(id: UUID, edits: EditParameters) throws {
+        let sql = "UPDATE photos SET edits_json = ? WHERE id = ?;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw lastSQLiteError()
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        let editsData = try JSONEncoder().encode(edits)
+        let editsJSON = String(data: editsData, encoding: .utf8) ?? "{}"
+
+        sqlite3_bind_text(stmt, 1, editsJSON, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, id.uuidString, -1, SQLITE_TRANSIENT)
+
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw lastSQLiteError()
+        }
+    }
+
+    public func exists(relativePath: String) -> Bool {
+        let sql = "SELECT 1 FROM photos WHERE relative_path = ? LIMIT 1;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, relativePath, -1, SQLITE_TRANSIENT)
+        return sqlite3_step(stmt) == SQLITE_ROW
+    }
+
+    // MARK: - Persistent Branching History
+
+    public func loadHistoryGraph(for photoID: UUID) throws -> PhotoHistoryGraph? {
+        let sql = """
+        SELECT id, parent_id, label, edits_json, timestamp
+        FROM history_nodes
+        WHERE photo_id = ?
+        ORDER BY timestamp ASC;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw lastSQLiteError()
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, photoID.uuidString, -1, SQLITE_TRANSIENT)
+
+        let decoder = JSONDecoder()
+        var nodes: [HistoryNode] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let idStr = columnString(stmt, index: 0),
+                  let id = UUID(uuidString: idStr),
+                  let label = columnString(stmt, index: 2),
+                  let editsJSON = columnString(stmt, index: 3) else { continue }
+            let parentID = columnString(stmt, index: 1).flatMap { UUID(uuidString: $0) }
+            let edits = (try? decoder.decode(EditParameters.self, from: Data(editsJSON.utf8))) ?? EditParameters()
+            let ts = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 4))
+            nodes.append(HistoryNode(id: id, photoID: photoID, parentID: parentID, label: label, edits: edits, timestamp: ts))
+        }
+
+        guard !nodes.isEmpty else { return nil }
+
+        let stateSQL = "SELECT current_node_id, active_tip_node_id FROM history_state WHERE photo_id = ? LIMIT 1;"
+        var stateStmt: OpaquePointer?
+        var currentID = nodes.last!.id
+        var tipID = nodes.last!.id
+        if sqlite3_prepare_v2(db, stateSQL, -1, &stateStmt, nil) == SQLITE_OK {
+            defer { sqlite3_finalize(stateStmt) }
+            sqlite3_bind_text(stateStmt, 1, photoID.uuidString, -1, SQLITE_TRANSIENT)
+            if sqlite3_step(stateStmt) == SQLITE_ROW {
+                if let cStr = columnString(stateStmt, index: 0), let cUUID = UUID(uuidString: cStr) {
+                    currentID = cUUID
+                }
+                if let tStr = columnString(stateStmt, index: 1), let tUUID = UUID(uuidString: tStr) {
+                    tipID = tUUID
+                }
+            }
+        }
+        return PhotoHistoryGraph(nodes: nodes, currentNodeID: currentID, activeTipNodeID: tipID)
+    }
+
+    public func insertHistoryNode(_ node: HistoryNode) throws {
+        let sql = """
+        INSERT OR REPLACE INTO history_nodes (id, photo_id, parent_id, label, edits_json, timestamp)
+        VALUES (?, ?, ?, ?, ?, ?);
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw lastSQLiteError()
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        let editsData = try JSONEncoder().encode(node.edits)
+        let editsJSON = String(data: editsData, encoding: .utf8) ?? "{}"
+
+        sqlite3_bind_text(stmt, 1, node.id.uuidString, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, node.photoID.uuidString, -1, SQLITE_TRANSIENT)
+        bindOptionalText(stmt, index: 3, value: node.parentID?.uuidString)
+        sqlite3_bind_text(stmt, 4, node.label, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 5, editsJSON, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_double(stmt, 6, node.timestamp.timeIntervalSince1970)
+
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw lastSQLiteError()
+        }
+    }
+
+    public func updateHistoryState(photoID: UUID, currentNodeID: UUID, activeTipNodeID: UUID) throws {
+        let sql = """
+        INSERT INTO history_state (photo_id, current_node_id, active_tip_node_id)
+        VALUES (?, ?, ?)
+        ON CONFLICT(photo_id) DO UPDATE SET
+            current_node_id = excluded.current_node_id,
+            active_tip_node_id = excluded.active_tip_node_id;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw lastSQLiteError()
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_text(stmt, 1, photoID.uuidString, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, currentNodeID.uuidString, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 3, activeTipNodeID.uuidString, -1, SQLITE_TRANSIENT)
+
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw lastSQLiteError()
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func columnString(_ stmt: OpaquePointer?, index: Int32) -> String? {
+        guard sqlite3_column_type(stmt, index) != SQLITE_NULL,
+              let ptr = sqlite3_column_text(stmt, index) else { return nil }
+        return String(cString: ptr)
+    }
+
+    private func bindOptionalText(_ stmt: OpaquePointer?, index: Int32, value: String?) {
+        if let value {
+            sqlite3_bind_text(stmt, index, value, -1, SQLITE_TRANSIENT)
+        } else {
+            sqlite3_bind_null(stmt, index)
+        }
+    }
+
+    private func bindOptionalInt(_ stmt: OpaquePointer?, index: Int32, value: Int?) {
+        if let value {
+            sqlite3_bind_int(stmt, index, Int32(value))
+        } else {
+            sqlite3_bind_null(stmt, index)
+        }
+    }
+
+    private func bindOptionalDouble(_ stmt: OpaquePointer?, index: Int32, value: Double?) {
+        if let value {
+            sqlite3_bind_double(stmt, index, value)
+        } else {
+            sqlite3_bind_null(stmt, index)
+        }
+    }
+
+    private func lastSQLiteError() -> NSError {
+        let msg = String(cString: sqlite3_errmsg(db))
+        return NSError(domain: "R5Studio.Catalog", code: 3, userInfo: [NSLocalizedDescriptionKey: msg])
+    }
+}

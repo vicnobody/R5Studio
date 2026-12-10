@@ -1,0 +1,5 @@
+.build/
+.swiftpm/
+R5Studio.app/
+*.zip
+.DS_Store
