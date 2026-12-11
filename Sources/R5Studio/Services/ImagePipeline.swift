@@ -72,6 +72,35 @@ public final class ImagePipeline: @unchecked Sendable {
         )
     }
 
+    public func prefetchProxy(
+        url: URL,
+        maxLongEdge: Int = 2560,
+        hdrEnabled: Bool = true,
+        lensCorrectionEnabled: Bool = true
+    ) {
+        _ = loadBaseCIImage(
+            from: url,
+            maxLongEdge: maxLongEdge,
+            hdrEnabled: hdrEnabled,
+            lensCorrectionEnabled: lensCorrectionEnabled
+        )
+    }
+
+    /// Renders a GPU-ready CIImage over the cached 2560px RGBA16F RAW proxy for zero-copy MTKView display.
+    public func renderProxyCIImage(
+        from url: URL,
+        edits: EditParameters,
+        maxLongEdge: Int = 2560,
+        hdrEnabled: Bool = true
+    ) -> CIImage? {
+        renderCIImage(
+            from: url,
+            edits: edits,
+            maxLongEdge: maxLongEdge,
+            hdrEnabled: hdrEnabled
+        )
+    }
+
     // MARK: - Cached Base Decode
 
     private func loadBaseCIImage(
@@ -118,9 +147,11 @@ public final class ImagePipeline: @unchecked Sendable {
         }
 
         if let decoded {
-            baseCache.setObject(decoded, forKey: cacheKey)
+            let cachedGPU = decoded.insertingIntermediate(cache: true)
+            baseCache.setObject(cachedGPU, forKey: cacheKey)
+            return cachedGPU
         }
-        return decoded
+        return nil
     }
 
     // MARK: - Core Rendering Pipeline
@@ -140,23 +171,29 @@ public final class ImagePipeline: @unchecked Sendable {
             return nil
         }
 
+        let aiCachePrefix = "\(url.path)|\(maxLongEdge ?? 0)"
+
         // 0. AI Outpainting (if enabled)
         if edits.aiOutpaintPadding > 0.005 {
-            current = applyOutpainting(to: current, paddingFraction: edits.aiOutpaintPadding)
+            current = applyOutpainting(
+                to: current,
+                paddingFraction: edits.aiOutpaintPadding,
+                cacheKeyPrefix: aiCachePrefix
+            )
         }
 
         // 0b. AI Inpainting / Object Removal (if masked)
         if !edits.aiInpaintRegions.isEmpty || !edits.aiInpaintStrokes.isEmpty {
-            current = applyInpainting(to: current, edits: edits)
+            current = applyInpainting(to: current, edits: edits, cacheKeyPrefix: aiCachePrefix)
         }
 
-        // 0c. AI Denoise (if enabled)
+        // 0c. AI Denoise (if enabled via explicit AI Denoise tool)
         if edits.aiDenoiseStrength > 0.005 {
-            let nr = CIFilter.noiseReduction()
-            nr.inputImage = current
-            nr.noiseLevel = Float(edits.aiDenoiseStrength * 0.06)
-            nr.sharpness = 0.45
-            if let out = nr.outputImage { current = out.cropped(to: current.extent) }
+            current = applyAIDenoise(
+                to: current,
+                strength: edits.aiDenoiseStrength,
+                cacheKeyPrefix: aiCachePrefix
+            )
         }
 
         // 1. Exposure
@@ -182,6 +219,11 @@ public final class ImagePipeline: @unchecked Sendable {
         // 3. Convert linear working space -> perceptual tone curve space for Tone/Curve/Color filters
         if let perceptual = current.applyingFilter("CILinearToSRGBToneCurve") as CIImage? {
             current = perceptual
+        }
+
+        // 3a. Personalized Vic AI 3D LUT (Core ML ANE/GPU, zero Python)
+        if edits.selectedLook == .vicNeuralLUT {
+            current = VicLUTEngine.shared.apply(to: current, cacheKey: url.path)
         }
 
         // 3b. Highlights & Shadows
@@ -366,7 +408,11 @@ public final class ImagePipeline: @unchecked Sendable {
         return cx
     }
 
-    private func applyInpainting(to image: CIImage, edits: EditParameters) -> CIImage {
+    private func applyInpainting(
+        to image: CIImage,
+        edits: EditParameters,
+        cacheKeyPrefix: String
+    ) -> CIImage {
         let ext = image.extent
         guard ext.width > 8, ext.height > 8 else { return image }
 
@@ -390,15 +436,26 @@ public final class ImagePipeline: @unchecked Sendable {
         maskCtx.setLineCap(.round)
         maskCtx.setLineJoin(.round)
 
+        var samMasks: [CIImage] = []
+
         // Note: CGContext has origin at bottom-left, SwiftUI normalized coords have origin at top-left
-        for box in edits.aiInpaintRegions {
-            let rect = CGRect(
-                x: box.x * Double(w),
-                y: (1.0 - (box.y + box.height)) * Double(h),
-                width: box.width * Double(w),
-                height: box.height * Double(h)
-            )
-            maskCtx.fill(rect)
+        for (idx, box) in edits.aiInpaintRegions.enumerated() {
+            let normBox = CGRect(x: box.x, y: box.y, width: box.width, height: box.height)
+            if let samMask = AppleSiliconAIEngine.shared.segmentSubjectMask(
+                in: image,
+                box: normBox,
+                cacheKey: "\(cacheKeyPrefix)|box\(idx)"
+            ) {
+                samMasks.append(samMask)
+            } else {
+                let rect = CGRect(
+                    x: box.x * Double(w),
+                    y: (1.0 - (box.y + box.height)) * Double(h),
+                    width: box.width * Double(w),
+                    height: box.height * Double(h)
+                )
+                maskCtx.fill(rect)
+            }
         }
 
         let brushPx = max(6.0, edits.aiInpaintBrushNormalized * Double(max(w, h)))
@@ -413,14 +470,28 @@ public final class ImagePipeline: @unchecked Sendable {
         }
 
         guard let maskCG = maskCtx.makeImage() else { return image }
-        let maskCI = CIImage(cgImage: maskCG)
+        var maskCI = CIImage(cgImage: maskCG)
             .transformed(by: CGAffineTransform(translationX: ext.minX, y: ext.minY))
 
-        // Multi-scale coarse-to-fine pyramid fill using surrounding pixels
+        for samMask in samMasks {
+            maskCI = maskCI.applyingFilter("CILightenBlendMode", parameters: [
+                kCIInputBackgroundImageKey: samMask
+            ]).cropped(to: ext)
+        }
+
+        let inpaintKey = "\(cacheKeyPrefix)|r\(edits.aiInpaintRegions.count)|s\(edits.aiInpaintStrokes.count)"
+        if let lamaResult = AppleSiliconAIEngine.shared.inpaint(
+            image: image,
+            mask: maskCI,
+            cacheKey: inpaintKey
+        ) {
+            return lamaResult
+        }
+
+        // Fallback: multi-scale coarse-to-fine pyramid fill using surrounding pixels
         let invMask = maskCI.applyingFilter("CIColorInvert")
         var filled = image
 
-        // Zero out masked region first
         let zeroed = image.applyingFilter("CIBlendWithMask", parameters: [
             kCIInputBackgroundImageKey: CIImage.black.cropped(to: ext),
             kCIInputMaskImageKey: invMask
@@ -440,7 +511,20 @@ public final class ImagePipeline: @unchecked Sendable {
         return filled.cropped(to: ext)
     }
 
-    private func applyOutpainting(to image: CIImage, paddingFraction: Double) -> CIImage {
+    private func applyOutpainting(
+        to image: CIImage,
+        paddingFraction: Double,
+        cacheKeyPrefix: String
+    ) -> CIImage {
+        if let aiOutpainted = AppleSiliconAIEngine.shared.outpaint(
+            image: image,
+            paddingFraction: paddingFraction,
+            cacheKey: cacheKeyPrefix
+        ) {
+            return aiOutpainted
+        }
+
+        // Fallback: edge-extended blur synthesis
         let ext = image.extent
         let padX = ext.width * paddingFraction
         let padY = ext.height * paddingFraction
@@ -459,6 +543,71 @@ public final class ImagePipeline: @unchecked Sendable {
             translationX: -result.extent.origin.x,
             y: -result.extent.origin.y
         ))
+    }
+
+    private func applyAIDenoise(
+        to image: CIImage,
+        strength: Double,
+        cacheKeyPrefix: String
+    ) -> CIImage {
+        if let denoised = AppleSiliconAIEngine.shared.denoise(
+            image: image,
+            strength: strength,
+            cacheKey: cacheKeyPrefix
+        ) {
+            return denoised
+        }
+
+        let nr = CIFilter.noiseReduction()
+        nr.inputImage = image
+        nr.noiseLevel = Float(strength * 0.06)
+        nr.sharpness = 0.45
+        return nr.outputImage?.cropped(to: image.extent) ?? image
+    }
+
+    public func applyAIStyleTransfer(
+        for look: MasterLook,
+        to image: CIImage,
+        cacheKeyPrefix: String? = nil
+    ) -> CIImage {
+        guard let config: (preset: AIStylePreset, alpha: Double, preserveColor: Bool) = {
+            switch look {
+            case .vicStyle, .vicNeuralLUT, .natural:
+                return nil
+            case .leicaClassic:
+                return (.kodakPortra, 0.25, true)
+            case .sonyCrisp:
+                return (.kodakPortra, 0.20, true)
+            case .fujiChrome:
+                return (.fujiVelvia, 0.30, true)
+            case .dramaticHDR:
+                return (.cinematicTealOrange, 0.25, true)
+            }
+        }() else { return image }
+
+        return AppleSiliconAIEngine.shared.applyStyleTransfer(
+            image: image,
+            preset: config.preset,
+            alpha: config.alpha,
+            preserveColor: config.preserveColor,
+            cacheKey: cacheKeyPrefix
+        ) ?? image
+    }
+
+    public func applyAIStyleTransfer(
+        _ preset: AIStylePreset,
+        to image: CIImage,
+        alpha: Double = 0.45,
+        preserveColor: Bool = false,
+        cacheKeyPrefix: String? = nil
+    ) -> CIImage {
+        AppleSiliconAIEngine.shared.applyStyleTransfer(
+            image: image,
+            preset: preset,
+            alpha: alpha,
+            preserveColor: preserveColor,
+            cacheKey: cacheKeyPrefix
+        ) ?? image
     }
 
     private func scaleImage(_ image: CIImage, maxLongEdge: Int) -> CIImage {
@@ -641,6 +790,26 @@ public final class ImagePipeline: @unchecked Sendable {
         e.sharpness = 0.40
 
         switch look {
+        case .vicStyle:
+            // Vic Signature (Overall across 48 Lightroom-edited 2026 CR3->JPG pairs)
+            e.exposure = 1.15
+            e.contrast = 0.06
+            e.highlights = 0.52
+            e.shadows = 0.48
+            e.whites = 0.15
+            e.blacks = -0.18
+            e.temperatureShift = -250
+            e.tintShift = 18
+            e.vibrance = 0.15
+            e.saturation = 0.0
+            e.clarity = 0.0
+            e.sharpness = 0.40
+            e.curvePoints = Self.vicCurvePoints
+
+        case .vicNeuralLUT:
+            // Personalized Vic IA-3DLUT (Core ML ANE/GPU) handles tone & color adaptively
+            e.sharpness = 0.40
+
         case .natural:
             // Calibrated to user's R5 documentary reference: open shadows, smooth highlight roll-off, faithful restrained color
             e.contrast = 0.06
@@ -713,42 +882,135 @@ public final class ImagePipeline: @unchecked Sendable {
         return e
     }
 
-    public func computeAutoTone(from url: URL, baseEdits: EditParameters) -> EditParameters {
-        var result = resetToneAndColor(preservingGeometryFrom: baseEdits)
-        // Baseline calibrated to user's clean R5 reference look
-        result.highlights = 0.26
-        result.shadows = 0.26
-        result.whites = -0.03
-        result.blacks = 0.03
-        result.contrast = 0.06
-        result.vibrance = 0.10
-        result.saturation = -0.02
-        result.clarity = 0.08
-        result.sharpness = 0.40
+    private static let vicCurvePoints: [CurvePoint] = [
+        CurvePoint(x: 0.0, y: 0.0),
+        CurvePoint(x: 0.22, y: 0.17),
+        CurvePoint(x: 0.50, y: 0.45),
+        CurvePoint(x: 0.77, y: 0.72),
+        CurvePoint(x: 1.0, y: 1.0)
+    ]
 
-        // Gentle exposure balance toward open perceptual mid-gray (0.48)
-        let hist = computeHistogram(from: url, edits: result)
-        if !hist.isEmpty {
-            var luma = [Float](repeating: 0, count: 64)
-            var total: Float = 0
-            for i in 0..<64 {
-                let l = 0.2126 * hist.red[i] + 0.7152 * hist.green[i] + 0.0722 * hist.blue[i]
-                luma[i] = l
-                total += l
-            }
-            if total > 0 {
-                var acc: Float = 0
-                var p50 = 0.48
-                for i in 0..<64 {
-                    acc += luma[i]
-                    if acc >= total * 0.5 { p50 = Double(i) / 63.0; break }
-                }
-                let evDelta = log2(0.48 / max(0.12, p50)) * 0.40
-                result.exposure = max(-0.6, min(0.6, (evDelta * 20).rounded() / 20))
+    public func computeVicAutoStyle(
+        from url: URL,
+        metadata: PhotoImporter.ExtractedMetadata? = nil,
+        baseEdits: EditParameters
+    ) -> EditParameters {
+        var result = resetToneAndColor(preservingGeometryFrom: baseEdits)
+        result.selectedLook = .vicStyle
+        result.vibrance = 0.15
+        result.saturation = 0.0
+        result.clarity = 0.0
+        result.sharpness = 0.40
+        result.curvePoints = Self.vicCurvePoints
+
+        let meta = metadata ?? PhotoImporter.extractMetadata(from: url)
+        let ev100 = computeEV100(from: meta)
+        let iso = meta.iso ?? 0
+
+        let scene: VicSceneCategory
+        if iso >= 3200 || (ev100 != nil && ev100! < 6.0) {
+            scene = .lowLightNight
+        } else if let ev100 {
+            scene = ev100 >= 10.5 ? .outdoorDaylight : .indoorEvent
+        } else {
+            let p50 = computeMedianLuminance(from: url, edits: result) ?? 0.25
+            if p50 < 0.20 {
+                scene = .lowLightNight
+            } else if p50 >= 0.30 {
+                scene = .outdoorDaylight
+            } else {
+                scene = .indoorEvent
             }
         }
 
+        switch scene {
+        case .outdoorDaylight:
+            result.exposure = 1.05
+            result.contrast = 0.07
+            result.highlights = 0.35
+            result.shadows = 0.47
+            result.whites = 0.29
+            result.blacks = -0.19
+            result.temperatureShift = -150
+            result.tintShift = 13
+
+        case .indoorEvent:
+            result.exposure = 1.15
+            result.contrast = 0.06
+            result.highlights = 0.63
+            result.shadows = 0.51
+            result.whites = 0.07
+            result.blacks = -0.17
+            result.temperatureShift = -450
+            result.tintShift = 24
+            result.saturation = -0.01
+
+        case .lowLightNight:
+            result.exposure = 1.45
+            result.contrast = 0.06
+            result.highlights = 0.38
+            result.shadows = 0.47
+            result.whites = 0.12
+            result.blacks = -0.14
+            result.temperatureShift = -650
+            result.tintShift = 21
+        }
+
         return result
+    }
+
+    public func computeAutoTone(from url: URL, baseEdits: EditParameters) -> EditParameters {
+        computeVicAutoStyle(from: url, metadata: nil, baseEdits: baseEdits)
+    }
+
+    private enum VicSceneCategory {
+        case outdoorDaylight
+        case indoorEvent
+        case lowLightNight
+    }
+
+    private func computeEV100(from meta: PhotoImporter.ExtractedMetadata) -> Double? {
+        guard let aperture = meta.aperture, aperture > 0,
+              let shutterStr = meta.shutterSpeed,
+              let shutterSeconds = parseShutterSeconds(shutterStr), shutterSeconds > 0,
+              let iso = meta.iso, iso > 0 else {
+            return nil
+        }
+        return log2((aperture * aperture) / shutterSeconds) - log2(Double(iso) / 100.0)
+    }
+
+    private func parseShutterSeconds(_ raw: String) -> Double? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "s", with: "")
+        if trimmed.contains("/") {
+            let parts = trimmed.split(separator: "/")
+            if parts.count == 2, let num = Double(parts[0]), let den = Double(parts[1]), den > 0 {
+                return num / den
+            }
+            return nil
+        }
+        return Double(trimmed)
+    }
+
+    private func computeMedianLuminance(from url: URL, edits: EditParameters) -> Double? {
+        let hist = computeHistogram(from: url, edits: edits)
+        guard !hist.isEmpty else { return nil }
+        var luma = [Float](repeating: 0, count: 64)
+        var total: Float = 0
+        for i in 0..<64 {
+            let l = 0.2126 * hist.red[i] + 0.7152 * hist.green[i] + 0.0722 * hist.blue[i]
+            luma[i] = l
+            total += l
+        }
+        guard total > 0 else { return nil }
+        var acc: Float = 0
+        for i in 0..<64 {
+            acc += luma[i]
+            if acc >= total * 0.5 {
+                return Double(i) / 63.0
+            }
+        }
+        return 0.5
     }
 
     public func computeAutoLevels(from url: URL, baseEdits: EditParameters) -> EditParameters {

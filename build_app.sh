@@ -49,9 +49,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.2.5</string>
+    <string>0.4.1</string>
     <key>CFBundleVersion</key>
-    <string>2026.12.10.7</string>
+    <string>2026.12.11.3</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>NSHighResolutionCapable</key>
@@ -60,4 +60,5 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
+ln -sfn "$(pwd)/$APP_DIR" "$HOME/Desktop/$APP_DIR"
 echo "Built $APP_DIR successfully. Run with: open $APP_DIR"

@@ -182,6 +182,39 @@ struct VerifyMain {
         assert(loadedGraph!.currentNodeID == branchBNode.id && loadedGraph!.activeTipNodeID == branchBNode.id)
         print("   Persistent Branching History Graph OK")
 
+        print("7. Testing Managed Metadata Sidecars & Orphaned Artifact Cleanup...")
+        let metaDir = await reopenedCatalog.metadataDirectory
+        let thumbsDir = await reopenedCatalog.thumbnailsDirectory
+        let proxiesDir = await reopenedCatalog.proxiesDirectory
+        let tempDir = await reopenedCatalog.tempDirectory
+
+        let validSidecar = metaDir.appendingPathComponent("\(asset.id.uuidString).json")
+        assert(FileManager.default.fileExists(atPath: validSidecar.path), "Expected metadata sidecar for valid asset")
+
+        let validThumb = thumbsDir.appendingPathComponent("\(asset.id.uuidString).jpg")
+        try Data("valid-thumb".utf8).write(to: validThumb)
+
+        let orphanID = UUID()
+        let orphanThumb = thumbsDir.appendingPathComponent("\(orphanID.uuidString).jpg")
+        let orphanProxy = proxiesDir.appendingPathComponent("\(orphanID.uuidString)_2560.jpg")
+        let orphanMeta = metaDir.appendingPathComponent("\(orphanID.uuidString).json")
+        let staleTemp = tempDir.appendingPathComponent("stale_render.tmp")
+        try Data("orphan-thumb".utf8).write(to: orphanThumb)
+        try Data("orphan-proxy".utf8).write(to: orphanProxy)
+        try Data("orphan-meta".utf8).write(to: orphanMeta)
+        try Data("stale-temp".utf8).write(to: staleTemp)
+
+        let cleanupReport = await LibraryMaintenance.cleanupOrphanedArtifacts(in: reopenedCatalog)
+        assert(cleanupReport.removedFiles == 4, "Expected 4 orphaned/temp files removed, got \(cleanupReport.removedFiles)")
+        assert(cleanupReport.reclaimedBytes > 0, "Expected positive reclaimedBytes")
+        assert(!FileManager.default.fileExists(atPath: orphanThumb.path), "Orphan thumb should be removed")
+        assert(!FileManager.default.fileExists(atPath: orphanProxy.path), "Orphan proxy should be removed")
+        assert(!FileManager.default.fileExists(atPath: orphanMeta.path), "Orphan metadata should be removed")
+        assert(!FileManager.default.fileExists(atPath: staleTemp.path), "Stale temp should be removed")
+        assert(FileManager.default.fileExists(atPath: validSidecar.path), "Valid sidecar must be preserved")
+        assert(FileManager.default.fileExists(atPath: validThumb.path), "Valid thumb must be preserved")
+        print("   Managed Metadata Sidecars & Orphan Cleanup OK (removed=\(cleanupReport.removedFiles), reclaimed=\(cleanupReport.reclaimedBytes)B)")
+
         print("ALL VERIFICATION CHECKS PASSED!")
     }
 }

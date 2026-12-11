@@ -38,8 +38,7 @@ public struct ContentView: View {
                 .keyboardShortcut("z", modifiers: [.command, .shift])
 
                 Button {
-                    viewModel.showBeforeAfter.toggle()
-                    viewModel.schedulePreviewRender()
+                    viewModel.toggleBeforeAfter()
                 } label: {
                     Label("原圖對比", systemImage: "eye")
                 }
@@ -134,8 +133,7 @@ public struct ContentView: View {
                 return .handled
             }
             if press.characters == "\\" {
-                viewModel.showBeforeAfter.toggle()
-                viewModel.schedulePreviewRender()
+                viewModel.toggleBeforeAfter()
                 return .handled
             }
             return .ignored
@@ -222,7 +220,7 @@ public struct ContentView: View {
                                 }
                                 .controlSize(.mini)
                             }
-                            Button("套用 AI 移除") {
+                            Button("預覽 AI 移除") {
                                 viewModel.applyAIInpaint()
                             }
                             .controlSize(.small)
@@ -242,18 +240,15 @@ public struct ContentView: View {
                                 step: 0.05,
                                 defaultValue: 0.5
                             )
-                            Toggle("比較前後", isOn: $viewModel.aiCompareBeforeAfter)
-                                .controlSize(.mini)
-                                .onChange(of: viewModel.aiCompareBeforeAfter) { _, v in
-                                    viewModel.showBeforeAfter = v
-                                    viewModel.schedulePreviewRender()
-                                }
-                            Button("執行 AI 降噪") {
+                            .onChange(of: viewModel.aiDenoiseStrength) { _, _ in
+                                viewModel.applyAIDenoise()
+                            }
+                            Button("預覽 AI 降噪") {
                                 viewModel.applyAIDenoise()
                             }
                             .controlSize(.small)
-                            .buttonStyle(.borderedProminent)
-                            .disabled(viewModel.isRunningAITask)
+                            .buttonStyle(.bordered)
+                            .disabled(viewModel.isRunningAITask || viewModel.primaryPhoto == nil)
                         }
                         .padding(.leading, 4)
                     }
@@ -261,20 +256,61 @@ public struct ContentView: View {
                     aiToolButton(mode: .outpaint, title: "AI 擴圖", icon: "arrow.up.left.and.arrow.down.right")
                     if viewModel.activeAITool == .outpaint {
                         VStack(alignment: .leading, spacing: 6) {
-                            Toggle("比較前後", isOn: $viewModel.aiCompareBeforeAfter)
-                                .controlSize(.mini)
-                                .onChange(of: viewModel.aiCompareBeforeAfter) { _, v in
-                                    viewModel.showBeforeAfter = v
-                                    viewModel.schedulePreviewRender()
-                                }
-                            Button("執行 AI 擴圖") {
+                            Button("預覽 AI 擴圖 (+12%)") {
                                 viewModel.applyAIOutpaint()
                             }
                             .controlSize(.small)
-                            .buttonStyle(.borderedProminent)
-                            .disabled(viewModel.isRunningAITask)
+                            .buttonStyle(.bordered)
+                            .disabled(viewModel.isRunningAITask || viewModel.primaryPhoto == nil)
                         }
                         .padding(.leading, 4)
+                    }
+
+                    aiToolButton(mode: .styleTransfer, title: "AI 風格轉換", icon: "paintpalette")
+                    if viewModel.activeAITool == .styleTransfer {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Picker("大師風格", selection: $viewModel.selectedAIStyleLook) {
+                                ForEach(MasterLook.allCases) { look in
+                                    Text(look.rawValue).tag(look)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                            .controlSize(.small)
+                            .onChange(of: viewModel.selectedAIStyleLook) { _, _ in
+                                viewModel.applyAIStyleTransfer()
+                            }
+
+                            Button("預覽 AI 風格轉換") {
+                                viewModel.applyAIStyleTransfer()
+                            }
+                            .controlSize(.small)
+                            .buttonStyle(.bordered)
+                            .disabled(viewModel.isRunningAITask || viewModel.primaryPhoto == nil)
+                        }
+                        .padding(.leading, 4)
+                    }
+
+                    if viewModel.hasStagedAIEdits {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("已暫存：\(viewModel.stagedAIActionLabels.joined(separator: " + "))")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 6) {
+                                Button("確認套用") {
+                                    viewModel.commitStagedAIEdits()
+                                }
+                                .controlSize(.small)
+                                .buttonStyle(.borderedProminent)
+
+                                Button("取消") {
+                                    viewModel.cancelStagedAIEdits()
+                                }
+                                .controlSize(.small)
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                        .padding(8)
+                        .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
                     }
 
                     Button("清除此照片 AI 效果") {
@@ -320,6 +356,28 @@ public struct ContentView: View {
                 }
             }
 
+            Section("圖庫快取與維護") {
+                HStack {
+                    Text(".r5studio 快取")
+                        .font(.caption)
+                    Spacer()
+                    Text(String(format: "%.1f MB", viewModel.libraryCacheMB))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                if let summary = viewModel.lastCleanupSummary {
+                    Text(summary)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Button(viewModel.isCleaningLibrary ? "清理中..." : "清理孤立快取") {
+                    viewModel.runLibraryCleanup(silent: false)
+                }
+                .controlSize(.mini)
+                .buttonStyle(.bordered)
+                .disabled(viewModel.isCleaningLibrary || viewModel.catalog == nil)
+            }
+
             Section("Debug 效能監控") {
                 Toggle("顯示 GPU / CPU / NPU", isOn: $viewModel.debugModeEnabled)
                     .controlSize(.small)
@@ -344,11 +402,6 @@ public struct ContentView: View {
         let isActive = viewModel.activeAITool == mode
         Button {
             viewModel.activeAITool = isActive ? .none : mode
-            if viewModel.activeAITool == .none {
-                viewModel.aiCompareBeforeAfter = false
-                viewModel.showBeforeAfter = false
-                viewModel.schedulePreviewRender()
-            }
         } label: {
             HStack {
                 Label(title, systemImage: icon)
@@ -483,9 +536,11 @@ public struct ContentView: View {
     @ViewBuilder
     private var activePhotoPane: some View {
         ZStack {
-            if let image = viewModel.previewImage {
+            if let ciImage = viewModel.previewCIImage {
                 ZoomablePhotoCanvas(
-                    image: image,
+                    ciImage: ciImage,
+                    beforeCIImage: viewModel.beforeCIImage,
+                    showBeforeAfter: viewModel.showBeforeAfter,
                     hdrEnabled: viewModel.hdrPreviewEnabled,
                     zoomScale: $viewModel.zoomScale,
                     panOffset: $viewModel.panOffset,

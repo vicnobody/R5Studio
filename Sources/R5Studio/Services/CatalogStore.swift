@@ -7,6 +7,9 @@ public actor CatalogStore {
     public let libraryRoot: URL
     public let catalogDirectory: URL
     public let thumbnailsDirectory: URL
+    public let metadataDirectory: URL
+    public let proxiesDirectory: URL
+    public let tempDirectory: URL
     private let dbURL: URL
     private let connection: SQLiteConnection
 
@@ -28,11 +31,17 @@ public actor CatalogStore {
         self.libraryRoot = libraryRoot
         self.catalogDirectory = libraryRoot.appendingPathComponent(".r5studio", isDirectory: true)
         self.thumbnailsDirectory = catalogDirectory.appendingPathComponent("thumbnails", isDirectory: true)
+        self.metadataDirectory = catalogDirectory.appendingPathComponent("metadata", isDirectory: true)
+        self.proxiesDirectory = catalogDirectory.appendingPathComponent("proxies", isDirectory: true)
+        self.tempDirectory = catalogDirectory.appendingPathComponent("temp", isDirectory: true)
         self.dbURL = catalogDirectory.appendingPathComponent("catalog.sqlite")
 
         try FileManager.default.createDirectory(at: libraryRoot, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: catalogDirectory, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: thumbnailsDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: metadataDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: proxiesDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
 
         let handle = try Self.openDatabase(at: dbURL)
         self.connection = SQLiteConnection(handle: handle)
@@ -220,9 +229,16 @@ public actor CatalogStore {
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw lastSQLiteError()
         }
+        writeMetadataSidecar(
+            id: asset.id,
+            relativePath: asset.relativePath,
+            rating: asset.rating,
+            edits: asset.edits
+        )
     }
 
     public func updateRating(id: UUID, rating: Int) throws {
+        let clamped = min(5, max(0, rating))
         let sql = "UPDATE photos SET rating = ? WHERE id = ?;"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -230,12 +246,13 @@ public actor CatalogStore {
         }
         defer { sqlite3_finalize(stmt) }
 
-        sqlite3_bind_int(stmt, 1, Int32(min(5, max(0, rating))))
+        sqlite3_bind_int(stmt, 1, Int32(clamped))
         sqlite3_bind_text(stmt, 2, id.uuidString, -1, SQLITE_TRANSIENT)
 
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw lastSQLiteError()
         }
+        syncMetadataSidecarFromDB(id: id)
     }
 
     public func updateEdits(id: UUID, edits: EditParameters) throws {
@@ -255,6 +272,67 @@ public actor CatalogStore {
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw lastSQLiteError()
         }
+        syncMetadataSidecarFromDB(id: id)
+    }
+
+    public func allPhotoIDs() throws -> Set<UUID> {
+        let sql = "SELECT id FROM photos;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw lastSQLiteError()
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        var ids: Set<UUID> = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let cStr = sqlite3_column_text(stmt, 0),
+               let uuid = UUID(uuidString: String(cString: cStr)) {
+                ids.insert(uuid)
+            }
+        }
+        return ids
+    }
+
+    private struct MetadataSidecar: Codable {
+        let id: UUID
+        let relativePath: String
+        let rating: Int
+        let edits: EditParameters
+        let updatedAt: Date
+    }
+
+    private func writeMetadataSidecar(id: UUID, relativePath: String, rating: Int, edits: EditParameters) {
+        let sidecar = MetadataSidecar(
+            id: id,
+            relativePath: relativePath,
+            rating: rating,
+            edits: edits,
+            updatedAt: Date()
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(sidecar) else { return }
+        let url = metadataDirectory.appendingPathComponent("\(id.uuidString).json")
+        try? data.write(to: url, options: .atomic)
+    }
+
+    private func syncMetadataSidecarFromDB(id: UUID) {
+        let sql = "SELECT relative_path, rating, edits_json FROM photos WHERE id = ? LIMIT 1;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_text(stmt, 1, id.uuidString, -1, SQLITE_TRANSIENT)
+        guard sqlite3_step(stmt) == SQLITE_ROW,
+              let pathPtr = sqlite3_column_text(stmt, 0),
+              let editsPtr = sqlite3_column_text(stmt, 2) else { return }
+
+        let relativePath = String(cString: pathPtr)
+        let rating = Int(sqlite3_column_int(stmt, 1))
+        let editsStr = String(cString: editsPtr)
+        let edits = (try? JSONDecoder().decode(EditParameters.self, from: Data(editsStr.utf8))) ?? EditParameters()
+        writeMetadataSidecar(id: id, relativePath: relativePath, rating: rating, edits: edits)
     }
 
     public func exists(relativePath: String) -> Bool {

@@ -7,6 +7,7 @@ struct ImportSheetView: View {
 
     @State private var skipExisting: Bool = true
     @State private var hideExisting: Bool = false
+    @State private var autoApplyVicStyle: Bool = true
 
     private let columns = [
         GridItem(.adaptive(minimum: 148, maximum: 170), spacing: 12)
@@ -72,6 +73,9 @@ struct ImportSheetView: View {
                     }
 
                 Toggle("隱藏已存在", isOn: $hideExisting)
+                    .controlSize(.small)
+
+                Toggle("匯入時自動套用 Vic 風格（依場景自動調整）", isOn: $autoApplyVicStyle)
                     .controlSize(.small)
 
                 Spacer()
@@ -147,7 +151,7 @@ struct ImportSheetView: View {
                 .keyboardShortcut(.cancelAction)
 
                 Button("匯入 (\(selectedCount))") {
-                    viewModel.executeSelectedImport(skipExisting: skipExisting)
+                    viewModel.executeSelectedImport(skipExisting: skipExisting, autoApplyVicStyle: autoApplyVicStyle)
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(selectedCount == 0 || viewModel.isScanningImport)

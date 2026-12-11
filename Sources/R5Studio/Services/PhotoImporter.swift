@@ -133,6 +133,7 @@ public enum PhotoImporter {
         _ candidates: [ImportCandidate],
         into catalog: CatalogStore,
         skipExisting: Bool = true,
+        autoApplyVicStyle: Bool = true,
         onProgress: (@Sendable (ImportProgress) -> Void)? = nil
     ) async throws -> [PhotoAsset] {
         let selected = candidates.filter { $0.isSelected }
@@ -165,6 +166,14 @@ public enum PhotoImporter {
                 try FileManager.default.copyItem(at: candidate.sourceURL, to: finalDestURL)
             }
 
+            let initialEdits: EditParameters = autoApplyVicStyle
+                ? ImagePipeline.shared.computeVicAutoStyle(
+                    from: finalDestURL,
+                    metadata: candidate.metadata,
+                    baseEdits: EditParameters()
+                )
+                : EditParameters()
+
             let asset = PhotoAsset(
                 relativePath: finalRelPath,
                 fileName: finalDestURL.lastPathComponent,
@@ -178,7 +187,8 @@ public enum PhotoImporter {
                 aperture: candidate.metadata.aperture,
                 focalLength: candidate.metadata.focalLength,
                 width: candidate.metadata.width,
-                height: candidate.metadata.height
+                height: candidate.metadata.height,
+                edits: initialEdits
             )
 
             let thumbURL = await catalog.thumbnailURL(for: asset.id)

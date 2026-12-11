@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage
 import SwiftUI
 
 enum SpatialGuideTool: String, CaseIterable, Identifiable {
@@ -17,7 +18,9 @@ struct DrawnGuideLine: Identifiable {
 }
 
 struct ZoomablePhotoCanvas: View {
-    let image: NSImage
+    let ciImage: CIImage
+    var beforeCIImage: CIImage? = nil
+    var showBeforeAfter: Bool = false
     let hdrEnabled: Bool
     @Binding var zoomScale: CGFloat
     @Binding var panOffset: CGSize
@@ -42,28 +45,97 @@ struct ZoomablePhotoCanvas: View {
 
     var body: some View {
         GeometryReader { geo in
-            let imageFrame = fittedImageRect(imageSize: image.size, containerSize: geo.size)
+            let isSideBySide = showBeforeAfter && !isCropping
+            let dividerWidth: CGFloat = 2
+            let halfWidth = max(1, (geo.size.width - dividerWidth) / 2)
+            let activeContainerSize = isSideBySide
+                ? CGSize(width: halfWidth, height: geo.size.height)
+                : geo.size
+            let imageFrame = fittedImageRect(imageSize: ciImage.extent.size, containerSize: activeContainerSize)
 
             ZStack {
-                ZStack {
-                    Image(nsImage: image)
-                        .resizable()
-                        .scaledToFit()
-                        .allowedDynamicRange(hdrEnabled ? .high : .standard)
+                if isSideBySide {
+                    HStack(spacing: dividerWidth) {
+                        ZStack(alignment: .topLeading) {
+                            MetalPhotoView(
+                                ciImage: beforeCIImage ?? ciImage,
+                                hdrEnabled: hdrEnabled,
+                                zoomScale: zoomScale,
+                                panOffset: panOffset
+                            )
+                            .frame(width: halfWidth, height: geo.size.height)
+                            .clipped()
 
-                    if activeAITool == .inpaint && !isCropping {
-                        AIMaskOverlay(
-                            imageFrame: imageFrame,
-                            strokes: aiMaskStrokes,
-                            currentStroke: currentMaskStroke,
-                            brushSize: aiMaskBrushSize,
-                            maskBox: aiMaskBox
+                            Text("原圖 (Before)")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .padding(10)
+                        }
+                        .frame(width: halfWidth, height: geo.size.height)
+
+                        Rectangle()
+                            .fill(Color.white.opacity(0.35))
+                            .frame(width: dividerWidth, height: geo.size.height)
+
+                        ZStack(alignment: .topLeading) {
+                            ZStack {
+                                MetalPhotoView(
+                                    ciImage: ciImage,
+                                    hdrEnabled: hdrEnabled,
+                                    zoomScale: zoomScale,
+                                    panOffset: panOffset
+                                )
+
+                                if activeAITool == .inpaint {
+                                    AIMaskOverlay(
+                                        imageFrame: imageFrame,
+                                        strokes: aiMaskStrokes,
+                                        currentStroke: currentMaskStroke,
+                                        brushSize: aiMaskBrushSize,
+                                        maskBox: aiMaskBox
+                                    )
+                                    .scaleEffect(zoomScale)
+                                    .offset(panOffset)
+                                    .animation(.interactiveSpring(response: 0.2, dampingFraction: 0.85), value: zoomScale)
+                                }
+                            }
+                            .frame(width: halfWidth, height: geo.size.height)
+                            .clipped()
+
+                            Text("修圖後 (After)")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .padding(10)
+                        }
+                        .frame(width: halfWidth, height: geo.size.height)
+                    }
+                } else {
+                    ZStack {
+                        MetalPhotoView(
+                            ciImage: ciImage,
+                            hdrEnabled: hdrEnabled,
+                            zoomScale: isCropping ? 1.0 : zoomScale,
+                            panOffset: isCropping ? .zero : panOffset
                         )
+
+                        if activeAITool == .inpaint && !isCropping {
+                            AIMaskOverlay(
+                                imageFrame: imageFrame,
+                                strokes: aiMaskStrokes,
+                                currentStroke: currentMaskStroke,
+                                brushSize: aiMaskBrushSize,
+                                maskBox: aiMaskBox
+                            )
+                            .scaleEffect(zoomScale)
+                            .offset(panOffset)
+                            .animation(.interactiveSpring(response: 0.2, dampingFraction: 0.85), value: zoomScale)
+                        }
                     }
                 }
-                .scaleEffect(isCropping ? 1.0 : zoomScale)
-                .offset(isCropping ? .zero : panOffset)
-                .animation(.interactiveSpring(response: 0.2, dampingFraction: 0.85), value: zoomScale)
 
                 if showSpatialGuides && !isCropping {
                     SpatialGuideOverlay(
@@ -94,16 +166,19 @@ struct ZoomablePhotoCanvas: View {
                             zoomScale = 1.0
                             panOffset = .zero
                         } else {
-                            let center = CGPoint(x: geo.size.width / 2, y: geo.size.height / 2)
+                            let localX: CGFloat = isSideBySide
+                                ? (cursorLocation.x <= halfWidth ? cursorLocation.x : cursorLocation.x - halfWidth - dividerWidth)
+                                : cursorLocation.x
+                            let center = CGPoint(x: activeContainerSize.width / 2, y: activeContainerSize.height / 2)
                             let ratio = newScale / oldScale
-                            let dx = cursorLocation.x - center.x
+                            let dx = localX - center.x
                             let dy = cursorLocation.y - center.y
                             let rawPan = CGSize(
                                 width: dx * (1 - ratio) + panOffset.width * ratio,
                                 height: dy * (1 - ratio) + panOffset.height * ratio
                             )
                             zoomScale = newScale
-                            panOffset = clampedPanOffset(rawPan, zoom: newScale, imageFrame: imageFrame, containerSize: geo.size)
+                            panOffset = clampedPanOffset(rawPan, zoom: newScale, imageFrame: imageFrame, containerSize: activeContainerSize)
                             if crossedUp {
                                 onZoomChanged()
                             }
@@ -121,16 +196,22 @@ struct ZoomablePhotoCanvas: View {
 
                         // AI Mask Brush / Box mode (normalized [0...1] image coordinates)
                         if activeAITool == .inpaint {
+                            let startLoc = isSideBySide
+                                ? CGPoint(x: value.startLocation.x <= halfWidth ? value.startLocation.x : value.startLocation.x - halfWidth - dividerWidth, y: value.startLocation.y)
+                                : value.startLocation
+                            let curLoc = isSideBySide
+                                ? CGPoint(x: value.location.x <= halfWidth ? value.location.x : value.location.x - halfWidth - dividerWidth, y: value.location.y)
+                                : value.location
                             if NSEvent.modifierFlags.contains(.shift) {
-                                let p1 = screenToNormImage(value.startLocation, containerSize: geo.size, imageFrame: imageFrame)
-                                let p2 = screenToNormImage(value.location, containerSize: geo.size, imageFrame: imageFrame)
+                                let p1 = screenToNormImage(startLoc, containerSize: activeContainerSize, imageFrame: imageFrame)
+                                let p2 = screenToNormImage(curLoc, containerSize: activeContainerSize, imageFrame: imageFrame)
                                 let x = min(p1.x, p2.x)
                                 let y = min(p1.y, p2.y)
                                 let w = abs(p2.x - p1.x)
                                 let h = abs(p2.y - p1.y)
                                 aiMaskBox = CGRect(x: x, y: y, width: w, height: h)
                             } else {
-                                let normPt = screenToNormImage(value.location, containerSize: geo.size, imageFrame: imageFrame)
+                                let normPt = screenToNormImage(curLoc, containerSize: activeContainerSize, imageFrame: imageFrame)
                                 currentMaskStroke.append(normPt)
                             }
                             return
@@ -156,7 +237,7 @@ struct ZoomablePhotoCanvas: View {
                                 width: dragStartOffset.width + value.translation.width,
                                 height: dragStartOffset.height + value.translation.height
                             )
-                            panOffset = clampedPanOffset(rawPan, zoom: zoomScale, imageFrame: imageFrame, containerSize: geo.size)
+                            panOffset = clampedPanOffset(rawPan, zoom: zoomScale, imageFrame: imageFrame, containerSize: activeContainerSize)
                         }
                     }
                     .onEnded { value in
@@ -194,11 +275,14 @@ struct ZoomablePhotoCanvas: View {
 
                         // Lightroom-style click to zoom in/out
                         if zoomScale <= 1.05 {
-                            let center = CGPoint(x: geo.size.width / 2, y: geo.size.height / 2)
-                            let dx = center.x - value.location.x
+                            let localX: CGFloat = isSideBySide
+                                ? (value.location.x <= halfWidth ? value.location.x : value.location.x - halfWidth - dividerWidth)
+                                : value.location.x
+                            let center = CGPoint(x: activeContainerSize.width / 2, y: activeContainerSize.height / 2)
+                            let dx = center.x - localX
                             let dy = center.y - value.location.y
                             zoomScale = 2.0
-                            panOffset = clampedPanOffset(CGSize(width: dx, height: dy), zoom: 2.0, imageFrame: imageFrame, containerSize: geo.size)
+                            panOffset = clampedPanOffset(CGSize(width: dx, height: dy), zoom: 2.0, imageFrame: imageFrame, containerSize: activeContainerSize)
                             onZoomChanged()
                         } else {
                             zoomScale = 1.0

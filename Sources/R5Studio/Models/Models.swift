@@ -1,8 +1,8 @@
 import Foundation
 
 public enum AppInfo {
-    public static let version = "0.2.5"
-    public static let build = "2026.12.10.7"
+    public static let version = "0.4.1"
+    public static let build = "2026.12.11.3"
     public static var displayVersion: String { "v\(version) (\(build))" }
 }
 
@@ -98,6 +98,8 @@ public struct CurvePoint: Codable, Equatable, Sendable {
 }
 
 public enum MasterLook: String, CaseIterable, Identifiable, Codable, Sendable {
+    case vicStyle = "Vic 風格"
+    case vicNeuralLUT = "Vic AI 3D LUT"
     case natural = "自然現實"
     case leicaClassic = "Leica 經典"
     case sonyCrisp = "Sony 通透"

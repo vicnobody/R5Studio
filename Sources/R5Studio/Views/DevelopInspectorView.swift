@@ -180,7 +180,7 @@ struct DevelopInspectorView: View {
                         .frame(maxWidth: .infinity)
                     }
                 }
-                Button("自動曝光") {
+                Button("自動曝光 (Vic)") {
                     viewModel.applyAutoTone()
                 }
                 .buttonStyle(.bordered)

@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage
 import Foundation
 import Observation
 
@@ -15,6 +16,7 @@ public enum AIToolMode: String, CaseIterable, Identifiable, Sendable {
     case denoise = "AI 降噪"
     case inpaint = "AI 去人物 / 移除"
     case outpaint = "AI 擴圖"
+    case styleTransfer = "AI 風格轉換"
 
     public var id: String { rawValue }
 }
@@ -51,11 +53,18 @@ public final class LibraryViewModel {
     public var selectedDateFolder: String? = nil
 
     // Preview & Rendering
+    public var previewCIImage: CIImage?
+    public var beforeCIImage: CIImage?
     public var previewImage: NSImage?
+    public var beforePreviewImage: NSImage?
     public var referenceImage: NSImage?
     public var histogram: HistogramData = .empty
     public var hdrPreviewEnabled: Bool = true
     public var isRenderingPreview: Bool = false
+
+    public var displayedPreviewImage: NSImage? {
+        showBeforeAfter ? (beforePreviewImage ?? previewImage) : previewImage
+    }
 
     // Panels, Spatial Guides, Crop & Zoom
     public var showInspector: Bool = true
@@ -66,16 +75,20 @@ public final class LibraryViewModel {
     public var zoomScale: CGFloat = 1.0
     public var panOffset: CGSize = .zero
 
-    // AI On-Demand Tool State
+    // AI On-Demand Tool State (Staged & Stackable)
     public var activeAITool: AIToolMode = .none
     public var aiMaskBrushSize: CGFloat = 28
     public var aiMaskStrokes: [[CGPoint]] = []   // Normalized [0...1] in unscaled image coordinates
     public var aiMaskBox: CGRect? = nil          // Normalized [0...1] in unscaled image coordinates
     public var aiDenoiseStrength: Double = 0.5
-    public var aiCompareBeforeAfter: Bool = false
+    public var selectedAIStyleLook: MasterLook = .vicStyle
+    public var stagedAIEdits: EditParameters? = nil
+    public var stagedAIActionLabels: [String] = []
     public var isRunningAITask: Bool = false
     public var aiProgress: Double? = nil
     public var aiTaskLabel: String? = nil
+
+    public var hasStagedAIEdits: Bool { stagedAIEdits != nil }
 
     // Debug Performance Monitor
     public var debugModeEnabled: Bool = false {
@@ -107,11 +120,25 @@ public final class LibraryViewModel {
     public var isExporting: Bool = false
     public var statusMessage: String?
 
+    // Library Maintenance & Cache
+    public var libraryCacheMB: Double = 0.0
+    public var lastCleanupSummary: String? = nil
+    public var isCleaningLibrary: Bool = false
+
+    private struct BeforePreviewKey: Equatable {
+        let photoID: UUID
+        let longEdge: Int?
+        let hdrPreview: Bool
+    }
+
     private var previewRenderTask: Task<Void, Never>?
     private var highResRenderTask: Task<Void, Never>?
+    private var beforeHighResRenderTask: Task<Void, Never>?
+    private var beforePreviewKey: BeforePreviewKey?
     private var histogramTask: Task<Void, Never>?
     private var prefetchTask: Task<Void, Never>?
     private var saveEditsTask: Task<Void, Never>?
+    private var maintenanceTask: Task<Void, Never>?
 
     public init() {}
 
@@ -124,8 +151,45 @@ public final class LibraryViewModel {
                 selectSinglePhoto(first.id)
             }
             refreshMountedCards()
+            runLibraryCleanup(silent: true)
+            startPeriodicMaintenance()
         } catch {
             statusMessage = "初始化圖庫失敗：\(error.localizedDescription)"
+        }
+    }
+
+    private func startPeriodicMaintenance() {
+        maintenanceTask?.cancel()
+        maintenanceTask = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1800))
+                guard !Task.isCancelled else { return }
+                runLibraryCleanup(silent: true)
+            }
+        }
+    }
+
+    public func runLibraryCleanup(silent: Bool = false) {
+        guard let catalog, !isCleaningLibrary else { return }
+        isCleaningLibrary = true
+        Task {
+            let report = await LibraryMaintenance.cleanupOrphanedArtifacts(in: catalog)
+            let cacheMB = Double(report.totalCacheBytes) / (1024.0 * 1024.0)
+            self.libraryCacheMB = cacheMB
+            if report.removedFiles > 0 {
+                let reclaimedMB = Double(report.reclaimedBytes) / (1024.0 * 1024.0)
+                let summary = String(format: "已清理 %d 個孤立檔案 (釋放 %.1f MB)", report.removedFiles, reclaimedMB)
+                self.lastCleanupSummary = summary
+                if !silent {
+                    self.statusMessage = String(format: "%@，目前快取 %.1f MB", summary, cacheMB)
+                }
+            } else {
+                self.lastCleanupSummary = "無孤立快取檔案"
+                if !silent {
+                    self.statusMessage = String(format: "圖庫快取已整理（目前 %.1f MB）", cacheMB)
+                }
+            }
+            self.isCleaningLibrary = false
         }
     }
 
@@ -176,6 +240,15 @@ public final class LibraryViewModel {
         panOffset = .zero
         isCropping = false
         showBeforeAfter = false
+        stagedAIEdits = nil
+        stagedAIActionLabels.removeAll()
+        aiMaskStrokes.removeAll()
+        aiMaskBox = nil
+        beforePreviewImage = nil
+        beforeCIImage = nil
+        previewCIImage = nil
+        beforePreviewKey = nil
+        beforeHighResRenderTask?.cancel()
         loadHistoryGraphIfNeeded(for: id)
         schedulePreviewRender()
         prefetchAdjacentPhotos(around: id)
@@ -578,6 +651,31 @@ public final class LibraryViewModel {
 
     public func applyMasterLook(_ look: MasterLook) {
         guard let asset = primaryPhoto else { return }
+        if look == .vicStyle, let catalog {
+            Task {
+                let url = await catalog.fileURL(for: asset)
+                let base = asset.edits
+                let meta = PhotoImporter.ExtractedMetadata(
+                    captureDate: asset.captureDate,
+                    cameraModel: asset.cameraModel,
+                    lensModel: asset.lensModel,
+                    iso: asset.iso,
+                    shutterSpeed: asset.shutterSpeed,
+                    aperture: asset.aperture,
+                    focalLength: asset.focalLength,
+                    width: asset.width,
+                    height: asset.height
+                )
+                let vicEdits = await Task.detached(priority: .userInitiated) {
+                    ImagePipeline.shared.computeVicAutoStyle(from: url, metadata: meta, baseEdits: base)
+                }.value
+                self.updatePrimaryEdits(label: "風格：\(look.rawValue)") { edits in
+                    edits = vicEdits
+                }
+                self.statusMessage = "已套用場景自動 Vic 風格"
+            }
+            return
+        }
         let next = ImagePipeline.shared.applyMasterLook(look, to: asset.edits)
         updatePrimaryEdits(label: "風格：\(look.rawValue)") { edits in
             edits = next
@@ -604,52 +702,88 @@ public final class LibraryViewModel {
 
     // MARK: - Preview Rendering
 
+    public func setBeforeAfter(_ enabled: Bool) {
+        guard showBeforeAfter != enabled else { return }
+        showBeforeAfter = enabled
+        if enabled {
+            ensureBeforePreviewRendered()
+        }
+        scheduleHistogramRender()
+    }
+
+    public func toggleBeforeAfter() {
+        setBeforeAfter(!showBeforeAfter)
+    }
+
     public func schedulePreviewRender() {
         previewRenderTask?.cancel()
         highResRenderTask?.cancel()
         histogramTask?.cancel()
 
         guard let asset = primaryPhoto, let catalog else {
+            previewCIImage = nil
+            beforeCIImage = nil
             previewImage = nil
+            beforePreviewImage = nil
+            beforePreviewKey = nil
             histogram = .empty
             return
         }
 
+        let hdr = hdrPreviewEnabled
+        let longEdge = currentHighResLongEdge()
+        let key = BeforePreviewKey(photoID: asset.id, longEdge: longEdge, hdrPreview: hdr)
+        let needsBeforeRender = (beforePreviewKey != key || beforeCIImage == nil)
+
         previewRenderTask = Task {
-            try? await Task.sleep(for: .milliseconds(12))
+            try? await Task.sleep(for: .milliseconds(8))
             guard !Task.isCancelled else { return }
             isRenderingPreview = true
 
             let url = await catalog.fileURL(for: asset)
-            var edits = asset.edits
-            if showBeforeAfter {
-                edits = EditParameters()
-            } else if isCropping {
+            var edits = stagedAIEdits ?? asset.edits
+            if isCropping {
                 edits.cropRect = nil
             }
 
-            // Tier 1: Ultra-fast GPU preview (960px, RGBA8 for 60fps responsiveness)
             let start = CFAbsoluteTimeGetCurrent()
-            let rendered = await Task.detached(priority: .userInitiated) {
-                ImagePipeline.shared.renderPreviewNSImage(from: url, edits: edits, maxLongEdge: 960, hdrPreview: false)
+            let renderedCI: CIImage? = await Task.detached(priority: .userInitiated) {
+                if let edge = longEdge {
+                    return ImagePipeline.shared.renderProxyCIImage(from: url, edits: edits, maxLongEdge: edge, hdrEnabled: hdr)
+                } else {
+                    return ImagePipeline.shared.renderCIImage(from: url, edits: edits, maxLongEdge: nil, hdrEnabled: hdr)
+                }
             }.value
             let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
 
-            guard !Task.isCancelled else { return }
-            self.previewImage = rendered
+            guard !Task.isCancelled, self.primaryPhotoID == asset.id else { return }
+            self.previewCIImage = renderedCI
             self.isRenderingPreview = false
             SystemPerformanceMonitor.shared.lastRenderMs = elapsedMs
 
-            // Tier 2: Crisp Retina EDR / High-res render after interaction settles
-            scheduleHighResZoomRender()
+            if needsBeforeRender {
+                ensureBeforePreviewRendered()
+            }
         }
 
+        scheduleHistogramRender()
+    }
+
+    private func scheduleHistogramRender() {
+        histogramTask?.cancel()
+        guard let asset = primaryPhoto, let catalog else {
+            histogram = .empty
+            return
+        }
+
+        let isBefore = showBeforeAfter
+        let effectiveEdits = stagedAIEdits ?? asset.edits
         // Throttled RGB Histogram so sliders stay 60fps
         histogramTask = Task {
             try? await Task.sleep(for: .milliseconds(140))
             guard !Task.isCancelled else { return }
             let url = await catalog.fileURL(for: asset)
-            let edits = showBeforeAfter ? EditParameters() : asset.edits
+            let edits = isBefore ? EditParameters() : effectiveEdits
             let hist = await Task.detached(priority: .utility) {
                 ImagePipeline.shared.computeHistogram(from: url, edits: edits)
             }.value
@@ -658,31 +792,96 @@ public final class LibraryViewModel {
         }
     }
 
+    private func currentHighResLongEdge() -> Int? {
+        zoomScale >= 2.2 ? nil : (zoomScale > 1.05 ? 4096 : 2560)
+    }
+
+    private func ensureBeforePreviewRendered() {
+        guard let asset = primaryPhoto, let catalog else { return }
+        let hdr = hdrPreviewEnabled
+        let longEdge = currentHighResLongEdge()
+        let key = BeforePreviewKey(photoID: asset.id, longEdge: longEdge, hdrPreview: hdr)
+        if beforePreviewKey == key, beforeCIImage != nil {
+            return
+        }
+
+        beforeHighResRenderTask?.cancel()
+        beforeHighResRenderTask = Task {
+            let url = await catalog.fileURL(for: asset)
+            let beforeCI: CIImage? = await Task.detached(priority: .userInitiated) {
+                if let edge = longEdge {
+                    return ImagePipeline.shared.renderProxyCIImage(from: url, edits: EditParameters(), maxLongEdge: edge, hdrEnabled: hdr)
+                } else {
+                    return ImagePipeline.shared.renderCIImage(from: url, edits: EditParameters(), maxLongEdge: nil, hdrEnabled: hdr)
+                }
+            }.value
+            guard !Task.isCancelled, let beforeCI, self.primaryPhotoID == asset.id else { return }
+            self.beforeCIImage = beforeCI
+            self.beforePreviewKey = key
+        }
+    }
+
     public func scheduleHighResZoomRender() {
         highResRenderTask?.cancel()
         guard let asset = primaryPhoto, let catalog else { return }
 
         let hdr = hdrPreviewEnabled
-        let longEdge: Int? = zoomScale >= 2.2 ? nil : (zoomScale > 1.05 ? 4096 : 2800)
+        let longEdge = currentHighResLongEdge()
+        let key = BeforePreviewKey(photoID: asset.id, longEdge: longEdge, hdrPreview: hdr)
+        let needsBeforeRender = (beforePreviewKey != key || beforeCIImage == nil)
 
         highResRenderTask = Task {
-            try? await Task.sleep(for: .milliseconds(140))
+            try? await Task.sleep(for: .milliseconds(80))
             guard !Task.isCancelled else { return }
 
             let url = await catalog.fileURL(for: asset)
-            var edits = asset.edits
-            if showBeforeAfter {
-                edits = EditParameters()
-            } else if isCropping {
+            var edits = stagedAIEdits ?? asset.edits
+            if isCropping {
                 edits.cropRect = nil
             }
 
-            let sharpImage = await Task.detached(priority: .userInitiated) {
-                ImagePipeline.shared.renderPreviewNSImage(from: url, edits: edits, maxLongEdge: longEdge, hdrPreview: hdr)
+            if showBeforeAfter && needsBeforeRender {
+                let beforeCI: CIImage? = await Task.detached(priority: .userInitiated) {
+                    if let edge = longEdge {
+                        return ImagePipeline.shared.renderProxyCIImage(from: url, edits: EditParameters(), maxLongEdge: edge, hdrEnabled: hdr)
+                    } else {
+                        return ImagePipeline.shared.renderCIImage(from: url, edits: EditParameters(), maxLongEdge: nil, hdrEnabled: hdr)
+                    }
+                }.value
+                guard !Task.isCancelled, self.primaryPhotoID == asset.id else { return }
+                if let beforeCI {
+                    self.beforeCIImage = beforeCI
+                    self.beforePreviewKey = key
+                }
+            }
+
+            let sharpCI: CIImage? = await Task.detached(priority: .userInitiated) {
+                if let edge = longEdge {
+                    return ImagePipeline.shared.renderProxyCIImage(from: url, edits: edits, maxLongEdge: edge, hdrEnabled: hdr)
+                } else {
+                    return ImagePipeline.shared.renderCIImage(from: url, edits: edits, maxLongEdge: nil, hdrEnabled: hdr)
+                }
             }.value
 
-            guard !Task.isCancelled, let sharpImage else { return }
-            self.previewImage = sharpImage
+            guard !Task.isCancelled, self.primaryPhotoID == asset.id else { return }
+            if let sharpCI {
+                self.previewCIImage = sharpCI
+            }
+
+            if !showBeforeAfter && needsBeforeRender {
+                let beforeCI: CIImage? = await Task.detached(priority: .userInitiated) {
+                    if let edge = longEdge {
+                        return ImagePipeline.shared.renderProxyCIImage(from: url, edits: EditParameters(), maxLongEdge: edge, hdrEnabled: hdr)
+                    } else {
+                        return ImagePipeline.shared.renderCIImage(from: url, edits: EditParameters(), maxLongEdge: nil, hdrEnabled: hdr)
+                    }
+                }.value
+                guard !Task.isCancelled, self.primaryPhotoID == asset.id else { return }
+                if let beforeCI {
+                    self.beforeCIImage = beforeCI
+                    self.beforePreviewKey = key
+                }
+            }
         }
     }
 
@@ -700,9 +899,9 @@ public final class LibraryViewModel {
             for neighbor in neighbors {
                 if Task.isCancelled { return }
                 let url = await catalog.fileURL(for: neighbor)
-                ImagePipeline.shared.prefetchBase(
+                ImagePipeline.shared.prefetchProxy(
                     url: url,
-                    maxLongEdge: 1200,
+                    maxLongEdge: 2560,
                     hdrEnabled: hdr,
                     lensCorrectionEnabled: neighbor.edits.lensCorrectionEnabled
                 )
@@ -748,19 +947,22 @@ public final class LibraryViewModel {
         }
     }
 
-    public func executeSelectedImport(skipExisting: Bool) {
+    public func executeSelectedImport(skipExisting: Bool, autoApplyVicStyle: Bool = true) {
         guard let catalog, !isImporting else { return }
         let candidates = importCandidates
         showImportSheet = false
         isImporting = true
-        statusMessage = "正在匯入已選取的照片..."
+        statusMessage = autoApplyVicStyle
+            ? "正在匯入並自動套用 Vic 風格..."
+            : "正在匯入已選取的照片..."
 
         Task {
             do {
                 let imported = try await PhotoImporter.importCandidates(
                     candidates,
                     into: catalog,
-                    skipExisting: skipExisting
+                    skipExisting: skipExisting,
+                    autoApplyVicStyle: autoApplyVicStyle
                 ) { [weak self] progress in
                     Task { @MainActor in
                         self?.importProgress = progress
@@ -782,13 +984,39 @@ public final class LibraryViewModel {
     }
 
     public func detectPersonWithNPU() {
-        guard let image = previewImage, !isRunningAITask else { return }
+        guard !isRunningAITask, (previewImage != nil || previewCIImage != nil) else { return }
         isRunningAITask = true
         aiTaskLabel = "NPU 人物偵測中..."
         aiProgress = 0.25
         statusMessage = "正在使用 Apple Neural Engine 偵測人物..."
 
+        let existingNSImage = previewImage
+        let ciSource = previewCIImage
         Task {
+            let imageForNPU: NSImage?
+            if let existingNSImage {
+                imageForNPU = existingNSImage
+            } else if let ciSource {
+                imageForNPU = await Task.detached(priority: .userInitiated) {
+                    guard let cg = ImagePipeline.shared.context.createCGImage(
+                        ciSource,
+                        from: ciSource.extent,
+                        format: .RGBA8,
+                        colorSpace: ImagePipeline.shared.srgbColorSpace
+                    ) else { return nil }
+                    return NSImage(cgImage: cg, size: ciSource.extent.size)
+                }.value
+            } else {
+                imageForNPU = nil
+            }
+
+            guard let image = imageForNPU else {
+                self.isRunningAITask = false
+                self.aiProgress = nil
+                self.aiTaskLabel = nil
+                return
+            }
+
             aiProgress = 0.6
             SystemPerformanceMonitor.shared.npuActive = true
             SystemPerformanceMonitor.shared.npuStatus = "NPU 推論中..."
@@ -813,10 +1041,41 @@ public final class LibraryViewModel {
         }
     }
 
+    private func stageAIEdits(categoryPrefix: String, label: String, _ mutate: (inout EditParameters) -> Void) {
+        guard let asset = primaryPhoto else { return }
+        var base = stagedAIEdits ?? asset.edits
+        mutate(&base)
+        stagedAIEdits = base
+        stagedAIActionLabels.removeAll { $0.hasPrefix(categoryPrefix) }
+        stagedAIActionLabels.append(label)
+        schedulePreviewRender()
+    }
+
+    public func commitStagedAIEdits() {
+        guard let staged = stagedAIEdits else { return }
+        let label = stagedAIActionLabels.isEmpty ? "AI 編輯" : stagedAIActionLabels.joined(separator: " + ")
+        stagedAIEdits = nil
+        stagedAIActionLabels.removeAll()
+        updatePrimaryEdits(label: label) { edits in
+            edits = staged
+        }
+        statusMessage = "已確認套用：\(label)"
+    }
+
+    public func cancelStagedAIEdits() {
+        guard stagedAIEdits != nil || !aiMaskStrokes.isEmpty || aiMaskBox != nil else { return }
+        stagedAIEdits = nil
+        stagedAIActionLabels.removeAll()
+        aiMaskStrokes.removeAll()
+        aiMaskBox = nil
+        schedulePreviewRender()
+        statusMessage = "已取消暫存的 AI 效果"
+    }
+
     public func applyAIInpaint() {
         guard !isRunningAITask, (!aiMaskStrokes.isEmpty || aiMaskBox != nil) else { return }
         isRunningAITask = true
-        aiTaskLabel = "AI 去人物 / 移除修補中..."
+        aiTaskLabel = "AI 去人物 / 移除預覽中..."
         aiProgress = 0.2
 
         let strokesToSave = aiMaskStrokes.map { stroke in
@@ -828,7 +1087,7 @@ public final class LibraryViewModel {
 
         Task {
             aiProgress = 0.55
-            self.updatePrimaryEdits(label: "AI 去人物 / 移除") { e in
+            self.stageAIEdits(categoryPrefix: "AI 去人物", label: "AI 去人物 / 移除") { e in
                 e.aiInpaintStrokes.append(contentsOf: strokesToSave)
                 if let boxToSave {
                     e.aiInpaintRegions.append(boxToSave)
@@ -837,7 +1096,7 @@ public final class LibraryViewModel {
             self.aiMaskStrokes.removeAll()
             self.aiMaskBox = nil
             self.aiProgress = 1.0
-            self.statusMessage = "已完成 AI 區域移除修補"
+            self.statusMessage = "已暫存 AI 區域移除預覽（可繼續疊加或點「確認套用」）"
             try? await Task.sleep(for: .milliseconds(200))
             self.isRunningAITask = false
             self.aiProgress = nil
@@ -846,54 +1105,42 @@ public final class LibraryViewModel {
     }
 
     public func applyAIDenoise() {
-        guard !isRunningAITask else { return }
-        isRunningAITask = true
-        aiTaskLabel = "AI 降噪處理中..."
-        aiProgress = 0.3
-
+        guard primaryPhoto != nil else { return }
         let strength = aiDenoiseStrength
-        Task {
-            aiProgress = 0.7
-            self.updatePrimaryEdits(label: "AI 降噪 (\(Int(strength * 100))%)") { e in
-                e.aiDenoiseStrength = strength
-            }
-            self.aiProgress = 1.0
-            self.statusMessage = "已套用 AI 降噪 (\(Int(strength * 100))%)"
-            try? await Task.sleep(for: .milliseconds(200))
-            self.isRunningAITask = false
-            self.aiProgress = nil
-            self.aiTaskLabel = nil
+        stageAIEdits(categoryPrefix: "AI 降噪", label: "AI 降噪 (\(Int(strength * 100))%)") { e in
+            e.aiDenoiseStrength = strength
         }
+        statusMessage = "已暫存 AI 降噪預覽 (\(Int(strength * 100))%)"
     }
 
     public func applyAIOutpaint() {
-        guard !isRunningAITask else { return }
-        isRunningAITask = true
-        aiTaskLabel = "AI 擴圖合成中..."
-        aiProgress = 0.3
-
-        Task {
-            aiProgress = 0.75
-            self.updatePrimaryEdits(label: "AI 擴圖 (+12%)") { e in
-                e.aiOutpaintPadding = 0.12
-            }
-            self.aiProgress = 1.0
-            self.statusMessage = "已套用 AI 擴圖 (+12%)"
-            try? await Task.sleep(for: .milliseconds(200))
-            self.isRunningAITask = false
-            self.aiProgress = nil
-            self.aiTaskLabel = nil
+        guard primaryPhoto != nil else { return }
+        stageAIEdits(categoryPrefix: "AI 擴圖", label: "AI 擴圖 (+12%)") { e in
+            e.aiOutpaintPadding = 0.12
         }
+        statusMessage = "已暫存 AI 擴圖預覽 (+12%)"
+    }
+
+    public func applyAIStyleTransfer() {
+        guard primaryPhoto != nil else { return }
+        let look = selectedAIStyleLook
+        stageAIEdits(categoryPrefix: "AI 風格", label: "AI 風格：\(look.rawValue)") { e in
+            e = ImagePipeline.shared.applyMasterLook(look, to: e)
+        }
+        statusMessage = "已暫存 AI 風格預覽：\(look.rawValue)"
     }
 
     public func resetAIEdits() {
         aiMaskStrokes.removeAll()
         aiMaskBox = nil
+        stagedAIEdits = nil
+        stagedAIActionLabels.removeAll()
         updatePrimaryEdits(label: "清除 AI 效果") { e in
             e.aiDenoiseStrength = 0
             e.aiInpaintRegions.removeAll()
             e.aiInpaintStrokes.removeAll()
             e.aiOutpaintPadding = 0
+            e.selectedLook = nil
         }
         statusMessage = "已清除此照片的 AI 效果"
     }
