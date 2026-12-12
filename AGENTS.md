@@ -9,21 +9,28 @@ This document is the technical reference for AI agents and contributors working 
 `Package.swift` defines three targets on `macOS(.v15)` (`swift-tools-version: 6.0`):
 
 - **`R5StudioCore`** (`Sources/R5Studio/`):
-  - `Models/Models.swift` — Core data models (`PhotoAsset`, `EditParameters`, `MasterLook`, `HistoryNode`, `ExportOptions`, `AppInfo`).
-  - `Services/CatalogStore.swift` — Actor-isolated SQLite (`sqlite3`) catalog, branching history graph persistence, and `.r5studio/metadata/<photoID>.json` sidecar writer.
-  - `Services/LibraryMaintenance.swift` — `LibraryCleanupReport` and `cleanupOrphanedArtifacts(in:)` scanning `thumbnails`, `proxies`, `metadata`, and `temp`.
-  - `Services/PhotoImporter.swift` — Volume/card scanning, EXIF metadata extraction, duplicate detection, date-folder copy, and optional `computeVicAutoStyle` on import.
-  - `Services/ImagePipeline.swift` — `CIRAWFilter` decoding, 2560px `RGBA16F` GPU proxy cache (`renderProxyCIImage`, `prefetchProxy`), Core Image tone/color/curve/look graph, `Vic 風格` scene classifier, histogram/auto-tone, and HDR Gain Map / SDR / PNG / 16-bit TIFF export.
+  - `Models/Models.swift` — Core data models (`PhotoAsset`, `EditParameters`, `EditSyncOptions`, `MasterLook`, `HistoryNode`, `ExportOptions`, `AppInfo` v0.6.0) with selective batch sync (`EditParameters.applying(_:options:)`) and backward-compatible `Codable` decoding.
+  - `Services/CatalogStore.swift` — Actor-isolated SQLite (`sqlite3`) catalog, branching history graph persistence, caption storage, and `.r5studio/metadata/<photoID>.json` sidecar writer.
+  - `Services/LibraryMaintenance.swift` — `LibraryCleanupReport`, `cleanupOrphanedArtifacts(in:)`, and library-wide duplicate scan/resolution.
+  - `Services/PhotoImporter.swift` — Volume/card scanning, O(1) hash-map `(fileName, fileSize)` / `byDateSecond` / `byLowerName` / `byDimensions` metadata indexing, lazy thumbnail `dHash` on collision buckets only, O(N) intra-batch dedupe, and bounded-concurrency parallel `importCandidates`.
+  - `Services/ImagePipeline.swift` — `CIRAWFilter` decoding, 2560px `RGBA16F` GPU proxy cache (`renderProxyCIImage`, `prefetchProxy`), Core Image tone/color/hue/curve/lens-distortion/look graph, HDR-preserving `Black & White` & styles, SDR/HDR 64-bin histogram, and HDR Gain Map / SDR / PNG / 16-bit TIFF export with IPTC/TIFF caption embedding.
+  - `Services/AdaptiveStyleEngine.swift` — Per-image exposure/tone/color analysis separating linear RAW vs. developed SDR inputs for adaptive `MasterLook` presets and dynamic `AI 建議`.
+  - `Services/AutoGeometryEngine.swift` — Automatic horizon straightening and vertical perspective analysis for one-click geometry correction.
+  - `Services/LensProfileEngine.swift` — Built-in Canon RF/EF lens distortion & vignette profile matcher (e.g., `RF24-70mm F2.8 L IS USM`).
+  - `Services/ToneCurveSpline.swift` — Fritsch–Carlson monotone cubic Hermite (PCHIP) spline evaluator and 256-entry LUT builder for Lightroom/Photoshop-style RGB tone curves.
+  - `Services/AppLocalization.swift` — Live `繁體中文` (`.zhHant`, default) / `English` (`.english`) localization manager (`AppLanguageManager`, `L(_:_:)`).
+  - `Services/ColorMatchEngine.swift` — Reference-photo color matching via Monge–Kantorovich Linear (MKL) color transfer in perceptual BT.709 YCbCr, applied as a single `CIColorMatrix` GPU pass.
   - `Services/VicLUTEngine.swift` — Native Swift Core ML (`MLModel`, `computeUnits = .all`) weight predictor (`VicIA3DLUT.mlpackage`) + `vic_basis_luts.bin` blender for `CIColorCubeWithColorSpace`.
   - `Services/AppleSiliconAIEngine.swift` — Apple Vision NPU person detection (`VNDetectHumanRectanglesRequest`) + serialized (`runnerSemaphore`) `r5_ai_runner.py` bridge for SAM, Big-LaMa, SCUNet, and AdaIN with Core Image fallbacks.
   - `Services/SystemPerformanceMonitor.swift` — CPU %, IOKit Metal GPU %, memory footprint, and render timing telemetry.
-  - `ViewModels/LibraryViewModel.swift` — `@MainActor` `@Observable` state, preview/before CIImage rendering, filmstrip thumbnail cache, staged AI edits (`commitStagedAIEdits` / `cancelStagedAIEdits`), periodic maintenance loop.
-  - `Views/MetalPhotoView.swift` — `NSViewRepresentable` wrapping `MTKView` for zero-copy `CIRenderDestination` rendering with EDR HDR.
+  - `ViewModels/LibraryViewModel.swift` — `@MainActor` `@Observable` state, preview/before CIImage rendering, filmstrip thumbnail cache, selective batch copy/paste/sync (`syncOptions`), history jump (`jumpToHistoryNode`), staged AI edits (`commitStagedAIEdits` / `cancelStagedAIEdits`), periodic maintenance loop.
+  - `Views/MetalPhotoView.swift` — `NSViewRepresentable` wrapping `MTKView` for 120Hz zero-copy `CIRenderDestination` rendering with EDR HDR.
   - `Views/ZoomablePhotoCanvas.swift` — Single and synchronized side-by-side Before/After canvas, cursor-centered zoom, clamped pan, crop box, guided upright lines, AI mask overlay.
-  - `Views/ContentView.swift` — Main 3-pane workspace, Left Sidebar (Library, AI Tools, Cache Maintenance), bottom filmstrip.
-  - `Views/DevelopInspectorView.swift` — Right Sidebar (Histogram, Levels, RGB Tone Curve, Master Looks, collapsible sliders, History Graph).
-  - `Views/HistogramAndCurveView.swift` — 64-bin RGB histogram and interactive 4-channel tone curve editor.
-  - `Views/ImportSheetView.swift` — Card/folder import modal with `autoApplyVicStyle` toggle.
+  - `Views/DualScreenViews.swift` — Secondary display Loupe / Grid / Compare views for dual-monitor editing workflows.
+  - `Views/ContentView.swift` — Main 3-pane workspace, top toolbar with Undo/Redo + `clock.arrow.circlepath` History dropdown menu, Left Sidebar (Library, AI Tools, Cache Maintenance), bottom filmstrip.
+  - `Views/DevelopInspectorView.swift` — Right Sidebar (Histogram, Levels, RGB Tone Curve, Master Looks, `SelectiveSyncPopover` for Paste/Sync, collapsible sliders, Lens & Geometry controls, History Graph).
+  - `Views/HistogramAndCurveView.swift` — 64-bin SDR/HDR RGB histogram and interactive 4-channel PCHIP tone curve editor.
+  - `Views/ImportSheetView.swift` — Card/folder import modal with `autoApplyVicStyle` toggle (default OFF).
   - `Views/ExportSheetView.swift` — Export modal for HDR Gain Map JPEG, SDR JPEG, PNG, and 16-bit TIFF.
 - **`R5Studio`** (`Sources/R5StudioApp/R5StudioApp.swift`) — `@main` SwiftUI app entry point (`NSApplication.shared.setActivationPolicy(.regular)`).
 - **`R5StudioVerify`** (`Sources/R5StudioVerify/main.swift`) — End-to-end headless verification CLI.

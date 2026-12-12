@@ -2,19 +2,27 @@ import AppKit
 import CoreImage
 import SwiftUI
 
-enum SpatialGuideTool: String, CaseIterable, Identifiable {
-    case grid = "網格"
-    case horizontalDrag = "水平參考線 (拖曳)"
-    case verticalDrag = "垂直參考線 (拖曳)"
-
-    var id: String { rawValue }
-}
-
 struct DrawnGuideLine: Identifiable {
     let id = UUID()
     var start: CGPoint
     var end: CGPoint
     var isVertical: Bool
+    var residualAngleDeg: Double = 0
+}
+
+@MainActor
+private final class CanvasGestureScratch {
+    var dragStartOffset: CGSize = .zero
+    var isDragging: Bool = false
+    var magnifyStartZoom: CGFloat?
+    var magnifyStartPan: CGSize?
+    var scrollCommitTask: Task<Void, Never>?
+    var zoomDecodeTask: Task<Void, Never>?
+    var pendingSingleClickTask: Task<Void, Never>?
+    var lastClickTime: CFAbsoluteTime?
+    var lastClickLocation: CGPoint?
+    var lastReportedPhotoWidth: CGFloat = 0
+    var lastDecodedZoomTier: Int = 0
 }
 
 struct ZoomablePhotoCanvas: View {
@@ -35,117 +43,95 @@ struct ZoomablePhotoCanvas: View {
     var onApplyGeometry: (_ rotationDelta: Double, _ perspVDelta: Double, _ perspHDelta: Double) -> Void
     var onCommitCrop: () -> Void
     var onZoomChanged: () -> Void
+    var interactiveOverlaysEnabled: Bool = true
+    var onDoubleClickPhoto: (() -> Void)? = nil
+    var onDisplayedPhotoWidthChanged: ((CGFloat) -> Void)? = nil
+    var rotationDegrees: Double = 0.0
 
-    @State private var dragStartOffset: CGSize = .zero
-    @State private var isDragging = false
-    @State private var guideTool: SpatialGuideTool = .grid
+    @State private var transformRelay = MetalTransformRelay()
+    @State private var gestureScratch = CanvasGestureScratch()
+    @State private var overlayZoom: CGFloat = 1.0
+    @State private var overlayPan: CGSize = .zero
+    @State private var hudZoomScale: CGFloat = 1.0
+    @State private var isPressingBefore: Bool = false
     @State private var activeGuideLine: DrawnGuideLine?
     @State private var drawnLines: [DrawnGuideLine] = []
+    @State private var lastSyncedRotationDegrees: Double = 0.0
     @State private var currentMaskStroke: [CGPoint] = []
+
+    private var effectiveZoomScale: CGFloat {
+        transformRelay.zoomScale
+    }
+
+    private var effectivePanOffset: CGSize {
+        transformRelay.panOffset
+    }
+
+    private func applyLiveTransform(zoom: CGFloat, pan: CGSize) {
+        transformRelay.push(zoomScale: zoom, panOffset: pan)
+        if interactiveOverlaysEnabled && (activeAITool == .inpaint || showSpatialGuides) && !isCropping {
+            overlayZoom = zoom
+            overlayPan = pan
+        }
+        let crossedThreshold = (zoom > 1.05) != (hudZoomScale > 1.05)
+        if crossedThreshold || abs(zoom - hudZoomScale) >= 0.05 {
+            hudZoomScale = zoom
+        }
+    }
+
+    private var isBeforeAfterPressEnabled: Bool {
+        showBeforeAfter
+            && !isCropping
+            && !showSpatialGuides
+            && !(interactiveOverlaysEnabled && activeAITool == .inpaint)
+    }
 
     var body: some View {
         GeometryReader { geo in
-            let isSideBySide = showBeforeAfter && !isCropping
-            let dividerWidth: CGFloat = 2
-            let halfWidth = max(1, (geo.size.width - dividerWidth) / 2)
-            let activeContainerSize = isSideBySide
-                ? CGSize(width: halfWidth, height: geo.size.height)
-                : geo.size
+            let activeContainerSize = geo.size
+            let displayedCIImage = (showBeforeAfter && isPressingBefore && !isCropping)
+                ? (beforeCIImage ?? ciImage)
+                : ciImage
             let imageFrame = fittedImageRect(imageSize: ciImage.extent.size, containerSize: activeContainerSize)
 
             ZStack {
-                if isSideBySide {
-                    HStack(spacing: dividerWidth) {
-                        ZStack(alignment: .topLeading) {
-                            MetalPhotoView(
-                                ciImage: beforeCIImage ?? ciImage,
-                                hdrEnabled: hdrEnabled,
-                                zoomScale: zoomScale,
-                                panOffset: panOffset
-                            )
-                            .frame(width: halfWidth, height: geo.size.height)
-                            .clipped()
+                ZStack {
+                    MetalPhotoView(
+                        ciImage: displayedCIImage,
+                        hdrEnabled: hdrEnabled,
+                        zoomScale: isCropping ? 1.0 : zoomScale,
+                        panOffset: isCropping ? .zero : panOffset,
+                        transformRelay: isCropping ? nil : transformRelay
+                    )
+                    .transaction { $0.animation = nil }
 
-                            Text("原圖 (Before)")
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(.ultraThinMaterial, in: Capsule())
-                                .padding(10)
-                        }
-                        .frame(width: halfWidth, height: geo.size.height)
-
-                        Rectangle()
-                            .fill(Color.white.opacity(0.35))
-                            .frame(width: dividerWidth, height: geo.size.height)
-
-                        ZStack(alignment: .topLeading) {
-                            ZStack {
-                                MetalPhotoView(
-                                    ciImage: ciImage,
-                                    hdrEnabled: hdrEnabled,
-                                    zoomScale: zoomScale,
-                                    panOffset: panOffset
-                                )
-
-                                if activeAITool == .inpaint {
-                                    AIMaskOverlay(
-                                        imageFrame: imageFrame,
-                                        strokes: aiMaskStrokes,
-                                        currentStroke: currentMaskStroke,
-                                        brushSize: aiMaskBrushSize,
-                                        maskBox: aiMaskBox
-                                    )
-                                    .scaleEffect(zoomScale)
-                                    .offset(panOffset)
-                                    .animation(.interactiveSpring(response: 0.2, dampingFraction: 0.85), value: zoomScale)
-                                }
-                            }
-                            .frame(width: halfWidth, height: geo.size.height)
-                            .clipped()
-
-                            Text("修圖後 (After)")
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(.ultraThinMaterial, in: Capsule())
-                                .padding(10)
-                        }
-                        .frame(width: halfWidth, height: geo.size.height)
-                    }
-                } else {
-                    ZStack {
-                        MetalPhotoView(
-                            ciImage: ciImage,
-                            hdrEnabled: hdrEnabled,
-                            zoomScale: isCropping ? 1.0 : zoomScale,
-                            panOffset: isCropping ? .zero : panOffset
+                    if interactiveOverlaysEnabled && activeAITool == .inpaint && !isCropping {
+                        AIMaskOverlay(
+                            imageFrame: imageFrame,
+                            strokes: aiMaskStrokes,
+                            currentStroke: currentMaskStroke,
+                            brushSize: aiMaskBrushSize,
+                            maskBox: aiMaskBox
                         )
-
-                        if activeAITool == .inpaint && !isCropping {
-                            AIMaskOverlay(
-                                imageFrame: imageFrame,
-                                strokes: aiMaskStrokes,
-                                currentStroke: currentMaskStroke,
-                                brushSize: aiMaskBrushSize,
-                                maskBox: aiMaskBox
-                            )
-                            .scaleEffect(zoomScale)
-                            .offset(panOffset)
-                            .animation(.interactiveSpring(response: 0.2, dampingFraction: 0.85), value: zoomScale)
-                        }
+                        .scaleEffect(overlayZoom)
+                        .offset(overlayPan)
+                        .animation(nil, value: overlayZoom)
+                        .animation(nil, value: overlayPan)
                     }
                 }
 
-                if showSpatialGuides && !isCropping {
+                if interactiveOverlaysEnabled && showSpatialGuides && !isCropping {
                     SpatialGuideOverlay(
                         size: geo.size,
+                        imageFrame: imageFrame,
+                        zoomScale: overlayZoom,
+                        panOffset: overlayPan,
                         drawnLines: drawnLines,
                         activeLine: activeGuideLine
                     )
                 }
 
-                if isCropping {
+                if interactiveOverlaysEnabled && isCropping {
                     CropOverlayView(
                         imageFrame: imageFrame,
                         cropRect: $cropRect,
@@ -157,32 +143,33 @@ struct ZoomablePhotoCanvas: View {
                     )
                 } else {
                     ScrollWheelCatcher { deltaY, cursorLocation in
-                        let oldScale = zoomScale
+                        gestureScratch.pendingSingleClickTask?.cancel()
+                        gestureScratch.pendingSingleClickTask = nil
+                        let oldScale = effectiveZoomScale
+                        let oldPan = effectivePanOffset
                         let factor = 1.0 + deltaY * 0.03
                         let newScale = min(6.0, max(1.0, oldScale * factor))
-                        let crossedUp = oldScale <= 1.05 && newScale > 1.05
 
+                        let newPan: CGSize
                         if newScale <= 1.01 {
-                            zoomScale = 1.0
-                            panOffset = .zero
+                            newPan = .zero
                         } else {
-                            let localX: CGFloat = isSideBySide
-                                ? (cursorLocation.x <= halfWidth ? cursorLocation.x : cursorLocation.x - halfWidth - dividerWidth)
-                                : cursorLocation.x
                             let center = CGPoint(x: activeContainerSize.width / 2, y: activeContainerSize.height / 2)
                             let ratio = newScale / oldScale
-                            let dx = localX - center.x
+                            let dx = cursorLocation.x - center.x
                             let dy = cursorLocation.y - center.y
                             let rawPan = CGSize(
-                                width: dx * (1 - ratio) + panOffset.width * ratio,
-                                height: dy * (1 - ratio) + panOffset.height * ratio
+                                width: dx * (1 - ratio) + oldPan.width * ratio,
+                                height: dy * (1 - ratio) + oldPan.height * ratio
                             )
-                            zoomScale = newScale
-                            panOffset = clampedPanOffset(rawPan, zoom: newScale, imageFrame: imageFrame, containerSize: activeContainerSize)
-                            if crossedUp {
-                                onZoomChanged()
-                            }
+                            newPan = clampedPanOffset(rawPan, zoom: newScale, imageFrame: imageFrame, containerSize: activeContainerSize)
                         }
+
+                        let finalScale = newScale <= 1.01 ? 1.0 : newScale
+                        applyLiveTransform(zoom: finalScale, pan: newPan)
+
+                        scheduleScrollCommit(zoom: finalScale, pan: newPan)
+                        scheduleDebouncedHighResDecode(for: finalScale, immediate: false)
                     }
                 }
             }
@@ -195,55 +182,101 @@ struct ZoomablePhotoCanvas: View {
                         guard !isCropping else { return }
 
                         // AI Mask Brush / Box mode (normalized [0...1] image coordinates)
-                        if activeAITool == .inpaint {
-                            let startLoc = isSideBySide
-                                ? CGPoint(x: value.startLocation.x <= halfWidth ? value.startLocation.x : value.startLocation.x - halfWidth - dividerWidth, y: value.startLocation.y)
-                                : value.startLocation
-                            let curLoc = isSideBySide
-                                ? CGPoint(x: value.location.x <= halfWidth ? value.location.x : value.location.x - halfWidth - dividerWidth, y: value.location.y)
-                                : value.location
+                        if interactiveOverlaysEnabled && activeAITool == .inpaint {
                             if NSEvent.modifierFlags.contains(.shift) {
-                                let p1 = screenToNormImage(startLoc, containerSize: activeContainerSize, imageFrame: imageFrame)
-                                let p2 = screenToNormImage(curLoc, containerSize: activeContainerSize, imageFrame: imageFrame)
+                                let p1 = screenToNormImage(value.startLocation, containerSize: activeContainerSize, imageFrame: imageFrame)
+                                let p2 = screenToNormImage(value.location, containerSize: activeContainerSize, imageFrame: imageFrame)
                                 let x = min(p1.x, p2.x)
                                 let y = min(p1.y, p2.y)
                                 let w = abs(p2.x - p1.x)
                                 let h = abs(p2.y - p1.y)
                                 aiMaskBox = CGRect(x: x, y: y, width: w, height: h)
                             } else {
-                                let normPt = screenToNormImage(curLoc, containerSize: activeContainerSize, imageFrame: imageFrame)
+                                let normPt = screenToNormImage(value.location, containerSize: activeContainerSize, imageFrame: imageFrame)
                                 currentMaskStroke.append(normPt)
                             }
                             return
                         }
 
-                        // Drawing Guided Upright line
-                        if showSpatialGuides && guideTool != .grid {
+                        // Unified Auto-Detecting Guided Reference Line mode
+                        if interactiveOverlaysEnabled && showSpatialGuides {
+                            let dx = value.location.x - value.startLocation.x
+                            let dy = value.location.y - value.startLocation.y
+                            let isVertical = abs(dy) > abs(dx)
+                            let normStart = screenToUnclampedNormImage(
+                                value.startLocation,
+                                containerSize: activeContainerSize,
+                                imageFrame: imageFrame
+                            )
+                            let normEnd = screenToUnclampedNormImage(
+                                value.location,
+                                containerSize: activeContainerSize,
+                                imageFrame: imageFrame
+                            )
                             activeGuideLine = DrawnGuideLine(
-                                start: value.startLocation,
-                                end: value.location,
-                                isVertical: guideTool == .verticalDrag
+                                start: normStart,
+                                end: normEnd,
+                                isVertical: isVertical
                             )
                             return
                         }
 
+                        // Press-and-hold Before / Release After comparison mode
+                        if isBeforeAfterPressEnabled {
+                            if !isPressingBefore {
+                                isPressingBefore = true
+                            }
+                            let currentZoom = effectiveZoomScale
+                            let dist = hypot(value.translation.width, value.translation.height)
+                            if dist > 4 && currentZoom > 1.01 {
+                                if !gestureScratch.isDragging {
+                                    gestureScratch.isDragging = true
+                                    gestureScratch.scrollCommitTask?.cancel()
+                                    gestureScratch.dragStartOffset = effectivePanOffset
+                                }
+                                let rawPan = CGSize(
+                                    width: gestureScratch.dragStartOffset.width + value.translation.width,
+                                    height: gestureScratch.dragStartOffset.height + value.translation.height
+                                )
+                                let clamped = clampedPanOffset(
+                                    rawPan,
+                                    zoom: currentZoom,
+                                    imageFrame: imageFrame,
+                                    containerSize: activeContainerSize
+                                )
+                                applyLiveTransform(zoom: currentZoom, pan: clamped)
+                            }
+                            return
+                        }
+
+                        let currentZoom = effectiveZoomScale
                         let dist = hypot(value.translation.width, value.translation.height)
-                        if dist > 4 && zoomScale > 1.01 {
-                            if !isDragging {
-                                isDragging = true
-                                dragStartOffset = panOffset
+                        if dist > 4 && currentZoom > 1.01 {
+                            if !gestureScratch.isDragging {
+                                gestureScratch.isDragging = true
+                                gestureScratch.pendingSingleClickTask?.cancel()
+                                gestureScratch.pendingSingleClickTask = nil
+                                gestureScratch.scrollCommitTask?.cancel()
+                                gestureScratch.dragStartOffset = effectivePanOffset
                             }
                             let rawPan = CGSize(
-                                width: dragStartOffset.width + value.translation.width,
-                                height: dragStartOffset.height + value.translation.height
+                                width: gestureScratch.dragStartOffset.width + value.translation.width,
+                                height: gestureScratch.dragStartOffset.height + value.translation.height
                             )
-                            panOffset = clampedPanOffset(rawPan, zoom: zoomScale, imageFrame: imageFrame, containerSize: activeContainerSize)
+                            // Direct GPU uniform update during drag: zero SwiftUI body re-layout
+                            let clamped = clampedPanOffset(
+                                rawPan,
+                                zoom: currentZoom,
+                                imageFrame: imageFrame,
+                                containerSize: activeContainerSize
+                            )
+                            applyLiveTransform(zoom: currentZoom, pan: clamped)
                         }
                     }
                     .onEnded { value in
                         guard !isCropping else { return }
 
-                        if activeAITool == .inpaint {
+                        if interactiveOverlaysEnabled && activeAITool == .inpaint {
                             if !currentMaskStroke.isEmpty {
                                 aiMaskStrokes.append(currentMaskStroke)
                                 currentMaskStroke.removeAll()
@@ -251,90 +284,221 @@ struct ZoomablePhotoCanvas: View {
                             return
                         }
 
-                        if showSpatialGuides && guideTool != .grid {
+                        if interactiveOverlaysEnabled && showSpatialGuides {
                             let len = hypot(value.translation.width, value.translation.height)
-                            if len > 15 {
-                                let line = DrawnGuideLine(
-                                    start: value.startLocation,
-                                    end: value.location,
-                                    isVertical: guideTool == .verticalDrag
+                            if len > 24 {
+                                let dx = value.location.x - value.startLocation.x
+                                let dy = value.location.y - value.startLocation.y
+                                let isVertical = abs(dy) > abs(dx)
+                                let normStart = screenToUnclampedNormImage(
+                                    value.startLocation,
+                                    containerSize: activeContainerSize,
+                                    imageFrame: imageFrame
                                 )
-                                drawnLines.append(line)
-                                applyGuidedUpright()
+                                let normEnd = screenToUnclampedNormImage(
+                                    value.location,
+                                    containerSize: activeContainerSize,
+                                    imageFrame: imageFrame
+                                )
+                                let line = DrawnGuideLine(
+                                    start: normStart,
+                                    end: normEnd,
+                                    isVertical: isVertical
+                                )
+                                let aspect = imageFrame.width / max(1, imageFrame.height)
+                                recordAndApplyGuideLine(line, aspect: aspect)
                             }
                             activeGuideLine = nil
                             return
                         }
 
+                        if isBeforeAfterPressEnabled {
+                            isPressingBefore = false
+                            if gestureScratch.isDragging {
+                                gestureScratch.isDragging = false
+                                zoomScale = transformRelay.zoomScale
+                                panOffset = transformRelay.panOffset
+                            }
+                            return
+                        }
+
                         let dist = hypot(value.translation.width, value.translation.height)
-                        if isDragging {
-                            isDragging = false
+                        if gestureScratch.isDragging {
+                            gestureScratch.isDragging = false
+                            zoomScale = transformRelay.zoomScale
+                            panOffset = transformRelay.panOffset
                             return
                         }
                         guard dist <= 4 else { return }
 
-                        // Lightroom-style click to zoom in/out
-                        if zoomScale <= 1.05 {
-                            let localX: CGFloat = isSideBySide
-                                ? (value.location.x <= halfWidth ? value.location.x : value.location.x - halfWidth - dividerWidth)
-                                : value.location.x
-                            let center = CGPoint(x: activeContainerSize.width / 2, y: activeContainerSize.height / 2)
-                            let dx = center.x - localX
-                            let dy = center.y - value.location.y
-                            zoomScale = 2.0
-                            panOffset = clampedPanOffset(CGSize(width: dx, height: dy), zoom: 2.0, imageFrame: imageFrame, containerSize: activeContainerSize)
-                            onZoomChanged()
-                        } else {
-                            zoomScale = 1.0
-                            panOffset = .zero
+                        // Double-click photo toggles caption editor (when not in special overlay modes)
+                        let canDoubleClickPhoto = onDoubleClickPhoto != nil
+                            && !showBeforeAfter
+                            && !isCropping
+                            && !showSpatialGuides
+                            && activeAITool != .inpaint
+                        if canDoubleClickPhoto {
+                            let now = CFAbsoluteTimeGetCurrent()
+                            let doubleClickWindow = min(0.28, max(0.18, NSEvent.doubleClickInterval))
+                            let clickCount = NSApp.currentEvent?.clickCount ?? 0
+                            let isEventDoubleClick = clickCount >= 2 && clickCount % 2 == 0
+                            let isTimingDoubleClick: Bool = {
+                                guard let lastTime = gestureScratch.lastClickTime,
+                                      let lastLoc = gestureScratch.lastClickLocation else {
+                                    return false
+                                }
+                                return (now - lastTime) <= doubleClickWindow
+                                    && hypot(value.location.x - lastLoc.x, value.location.y - lastLoc.y) <= 12
+                            }()
+
+                            if isEventDoubleClick || isTimingDoubleClick {
+                                gestureScratch.pendingSingleClickTask?.cancel()
+                                gestureScratch.pendingSingleClickTask = nil
+                                gestureScratch.lastClickTime = nil
+                                gestureScratch.lastClickLocation = nil
+                                onDoubleClickPhoto?()
+                                return
+                            }
+
+                            gestureScratch.lastClickTime = now
+                            gestureScratch.lastClickLocation = value.location
+                            gestureScratch.pendingSingleClickTask?.cancel()
+                            let clickLocation = value.location
+                            let containerSize = activeContainerSize
+                            let frame = imageFrame
+                            let scratch = gestureScratch
+                            let delayMs = Int(doubleClickWindow * 1000)
+                            scratch.pendingSingleClickTask = Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(delayMs))
+                                guard !Task.isCancelled else { return }
+                                scratch.pendingSingleClickTask = nil
+                                scratch.lastClickTime = nil
+                                scratch.lastClickLocation = nil
+                                performSingleClickZoom(
+                                    at: clickLocation,
+                                    containerSize: containerSize,
+                                    imageFrame: frame
+                                )
+                            }
+                            return
                         }
+
+                        // Lightroom-style click to zoom in/out
+                        performSingleClickZoom(
+                            at: value.location,
+                            containerSize: activeContainerSize,
+                            imageFrame: imageFrame
+                        )
                     }
             )
             .gesture(
                 MagnifyGesture()
                     .onChanged { value in
                         guard !isCropping else { return }
-                        let next = min(6.0, max(1.0, value.magnification))
-                        zoomScale = next
-                        if next <= 1.01 { panOffset = .zero }
+                        if gestureScratch.magnifyStartZoom == nil {
+                            gestureScratch.pendingSingleClickTask?.cancel()
+                            gestureScratch.pendingSingleClickTask = nil
+                            gestureScratch.scrollCommitTask?.cancel()
+                            gestureScratch.magnifyStartZoom = effectiveZoomScale
+                            gestureScratch.magnifyStartPan = effectivePanOffset
+                        }
+                        let startZoom = gestureScratch.magnifyStartZoom ?? 1.0
+                        let startPan = gestureScratch.magnifyStartPan ?? .zero
+                        let next = min(6.0, max(1.0, startZoom * value.magnification))
+                        let nextPan: CGSize
+                        if next <= 1.01 {
+                            nextPan = .zero
+                        } else {
+                            let ratio = next / max(1.0, startZoom)
+                            let scaledPan = CGSize(
+                                width: startPan.width * ratio,
+                                height: startPan.height * ratio
+                            )
+                            nextPan = clampedPanOffset(
+                                scaledPan,
+                                zoom: next,
+                                imageFrame: imageFrame,
+                                containerSize: activeContainerSize
+                            )
+                        }
+                        applyLiveTransform(zoom: next, pan: nextPan)
                     }
                     .onEnded { _ in
-                        if zoomScale > 1.05 { onZoomChanged() }
+                        guard !isCropping else { return }
+                        let currentZoom = transformRelay.zoomScale
+                        let finalZoom = currentZoom <= 1.01 ? 1.0 : currentZoom
+                        let finalPan = finalZoom <= 1.01 ? .zero : transformRelay.panOffset
+                        applyLiveTransform(zoom: finalZoom, pan: finalPan)
+                        zoomScale = finalZoom
+                        panOffset = finalPan
+                        gestureScratch.magnifyStartZoom = nil
+                        gestureScratch.magnifyStartPan = nil
+                        scheduleDebouncedHighResDecode(for: finalZoom, immediate: true)
                     }
             )
             .overlay(alignment: .top) {
-                if showSpatialGuides && !isCropping {
-                    HStack(spacing: 8) {
-                        Picker("", selection: $guideTool) {
-                            ForEach(SpatialGuideTool.allCases) { tool in
-                                Text(tool.rawValue).tag(tool)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .frame(width: 340)
+                if interactiveOverlaysEnabled && showSpatialGuides && !isCropping {
+                    HStack(spacing: 10) {
+                        Image(systemName: "ruler")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.cyan)
+                        Text("拖曳畫線（自動偵測水平／垂直）")
+                            .font(.caption.weight(.medium))
 
                         if !drawnLines.isEmpty {
-                            Button("清除 (\(drawnLines.count))") {
+                            Button("清除線條") {
                                 drawnLines.removeAll()
                             }
                             .controlSize(.small)
                             .buttonStyle(.bordered)
                         }
+
+                        Button("完成") {
+                            showSpatialGuides = false
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.borderedProminent)
                     }
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 14)
                     .padding(.vertical, 6)
                     .background(.ultraThinMaterial, in: Capsule())
                     .padding(.top, 10)
+                } else if interactiveOverlaysEnabled && showBeforeAfter && !isCropping {
+                    Group {
+                        if isPressingBefore {
+                            Text("原圖 (Before)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 6)
+                                .background(Color.orange.gradient, in: Capsule())
+                                .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
+                        } else {
+                            Text("修圖後 (After) · 按住畫面查看原圖")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.white.opacity(0.92))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 6)
+                                .background(Color.black.opacity(0.62), in: Capsule())
+                                .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.75))
+                        }
+                    }
+                    .padding(.top, 10)
+                    .allowsHitTesting(false)
                 }
             }
             .overlay(alignment: .bottomTrailing) {
-                if zoomScale > 1.05 && !isCropping {
+                if interactiveOverlaysEnabled && hudZoomScale > 1.05 && !isCropping {
                     HStack(spacing: 6) {
-                        Text(String(format: "%.1fx", zoomScale))
+                        Text(String(format: "%.1fx", hudZoomScale))
                             .font(.caption.monospacedDigit())
                         Button("Fit") {
+                            gestureScratch.scrollCommitTask?.cancel()
+                            gestureScratch.zoomDecodeTask?.cancel()
+                            applyLiveTransform(zoom: 1.0, pan: .zero)
                             zoomScale = 1.0
                             panOffset = .zero
+                            gestureScratch.lastDecodedZoomTier = 0
                         }
                         .controlSize(.mini)
                         .buttonStyle(.bordered)
@@ -343,6 +507,265 @@ struct ZoomablePhotoCanvas: View {
                     .padding(.vertical, 5)
                     .background(.ultraThinMaterial, in: Capsule())
                     .padding(12)
+                }
+            }
+            .onAppear {
+                let clamped = clampedExternalPan(
+                    panOffset,
+                    zoom: zoomScale,
+                    imageFrame: imageFrame,
+                    containerSize: activeContainerSize
+                )
+                transformRelay.push(zoomScale: zoomScale, panOffset: clamped)
+                if clamped != panOffset {
+                    panOffset = clamped
+                }
+                overlayZoom = zoomScale
+                overlayPan = clamped
+                hudZoomScale = zoomScale
+                lastSyncedRotationDegrees = rotationDegrees
+                reportDisplayedPhotoWidth(
+                    imageSize: ciImage.extent.size,
+                    containerSize: activeContainerSize
+                )
+            }
+            .onChange(of: activeContainerSize) { _, newSize in
+                reportDisplayedPhotoWidth(imageSize: ciImage.extent.size, containerSize: newSize)
+                if !gestureScratch.isDragging && gestureScratch.magnifyStartZoom == nil {
+                    let newFrame = fittedImageRect(imageSize: ciImage.extent.size, containerSize: newSize)
+                    let clamped = clampedExternalPan(
+                        panOffset,
+                        zoom: zoomScale,
+                        imageFrame: newFrame,
+                        containerSize: newSize
+                    )
+                    applyLiveTransform(zoom: zoomScale, pan: clamped)
+                    if clamped != panOffset {
+                        panOffset = clamped
+                    }
+                }
+            }
+            .onChange(of: ciImage.extent.size) { _, newImageSize in
+                reportDisplayedPhotoWidth(imageSize: newImageSize, containerSize: activeContainerSize)
+                if !gestureScratch.isDragging && gestureScratch.magnifyStartZoom == nil {
+                    let newFrame = fittedImageRect(imageSize: newImageSize, containerSize: activeContainerSize)
+                    let clamped = clampedExternalPan(
+                        panOffset,
+                        zoom: zoomScale,
+                        imageFrame: newFrame,
+                        containerSize: activeContainerSize
+                    )
+                    applyLiveTransform(zoom: zoomScale, pan: clamped)
+                    if clamped != panOffset {
+                        panOffset = clamped
+                    }
+                }
+            }
+            .onChange(of: zoomScale) { _, newValue in
+                if newValue <= 1.01 {
+                    gestureScratch.lastDecodedZoomTier = 0
+                }
+                if !gestureScratch.isDragging && gestureScratch.magnifyStartZoom == nil {
+                    let clamped = clampedExternalPan(
+                        panOffset,
+                        zoom: newValue,
+                        imageFrame: imageFrame,
+                        containerSize: activeContainerSize
+                    )
+                    if newValue != transformRelay.zoomScale || clamped != transformRelay.panOffset {
+                        gestureScratch.scrollCommitTask?.cancel()
+                    }
+                    applyLiveTransform(zoom: newValue, pan: clamped)
+                    if clamped != panOffset {
+                        panOffset = clamped
+                    }
+                    if newValue > 1.05 {
+                        scheduleDebouncedHighResDecode(for: newValue, immediate: true)
+                    }
+                }
+            }
+            .onChange(of: panOffset) { _, newPan in
+                guard !gestureScratch.isDragging && gestureScratch.magnifyStartZoom == nil else { return }
+                let clamped = clampedExternalPan(
+                    newPan,
+                    zoom: zoomScale,
+                    imageFrame: imageFrame,
+                    containerSize: activeContainerSize
+                )
+                if clamped != transformRelay.panOffset || zoomScale != transformRelay.zoomScale {
+                    gestureScratch.scrollCommitTask?.cancel()
+                    transformRelay.push(zoomScale: zoomScale, panOffset: clamped)
+                    if interactiveOverlaysEnabled && (activeAITool == .inpaint || showSpatialGuides) && !isCropping {
+                        if overlayZoom != zoomScale { overlayZoom = zoomScale }
+                        if overlayPan != clamped { overlayPan = clamped }
+                    }
+                }
+                if abs(clamped.width - newPan.width) > 0.001 || abs(clamped.height - newPan.height) > 0.001 {
+                    panOffset = clamped
+                }
+            }
+            .onChange(of: activeAITool) { _, newTool in
+                if newTool == .inpaint {
+                    gestureScratch.pendingSingleClickTask?.cancel()
+                    gestureScratch.pendingSingleClickTask = nil
+                    overlayZoom = transformRelay.zoomScale
+                    overlayPan = transformRelay.panOffset
+                    isPressingBefore = false
+                }
+            }
+            .onChange(of: showBeforeAfter) { _, isEnabled in
+                if isEnabled {
+                    gestureScratch.pendingSingleClickTask?.cancel()
+                    gestureScratch.pendingSingleClickTask = nil
+                } else {
+                    isPressingBefore = false
+                }
+            }
+            .onChange(of: showSpatialGuides) { _, isShowing in
+                lastSyncedRotationDegrees = rotationDegrees
+                if isShowing {
+                    gestureScratch.pendingSingleClickTask?.cancel()
+                    gestureScratch.pendingSingleClickTask = nil
+                    overlayZoom = transformRelay.zoomScale
+                    overlayPan = transformRelay.panOffset
+                    isPressingBefore = false
+                } else {
+                    drawnLines.removeAll()
+                    activeGuideLine = nil
+                }
+            }
+            .onChange(of: rotationDegrees) { _, newRotation in
+                let deltaDeg = newRotation - lastSyncedRotationDegrees
+                lastSyncedRotationDegrees = newRotation
+                guard showSpatialGuides, !drawnLines.isEmpty, abs(deltaDeg) > 0.0001 else { return }
+                let aspect = ciImage.extent.width / max(1, ciImage.extent.height)
+                for idx in drawnLines.indices {
+                    drawnLines[idx].start = Self.rotateNormalizedPoint(
+                        drawnLines[idx].start,
+                        byDegrees: deltaDeg,
+                        aspect: aspect
+                    )
+                    drawnLines[idx].end = Self.rotateNormalizedPoint(
+                        drawnLines[idx].end,
+                        byDegrees: deltaDeg,
+                        aspect: aspect
+                    )
+                    drawnLines[idx].residualAngleDeg = drawnLines[idx].isVertical
+                        ? Self.verticalAngleDeg(drawnLines[idx], aspect: aspect)
+                        : Self.horizontalAngleDeg(drawnLines[idx], aspect: aspect)
+                }
+            }
+            .onChange(of: isCropping) { _, cropping in
+                if cropping {
+                    gestureScratch.pendingSingleClickTask?.cancel()
+                    gestureScratch.pendingSingleClickTask = nil
+                    isPressingBefore = false
+                }
+            }
+            .onDisappear {
+                isPressingBefore = false
+                gestureScratch.pendingSingleClickTask?.cancel()
+                gestureScratch.pendingSingleClickTask = nil
+                gestureScratch.scrollCommitTask?.cancel()
+                gestureScratch.zoomDecodeTask?.cancel()
+            }
+        }
+    }
+
+    private func performSingleClickZoom(
+        at location: CGPoint,
+        containerSize: CGSize,
+        imageFrame: CGRect
+    ) {
+        gestureScratch.scrollCommitTask?.cancel()
+
+        if effectiveZoomScale <= 1.05 {
+            let center = CGPoint(x: containerSize.width / 2, y: containerSize.height / 2)
+            let dx = center.x - location.x
+            let dy = center.y - location.y
+            let nextPan = clampedPanOffset(CGSize(width: dx, height: dy), zoom: 2.0, imageFrame: imageFrame, containerSize: containerSize)
+            applyLiveTransform(zoom: 2.0, pan: nextPan)
+            zoomScale = 2.0
+            panOffset = nextPan
+            scheduleDebouncedHighResDecode(for: 2.0, immediate: true)
+        } else {
+            applyLiveTransform(zoom: 1.0, pan: .zero)
+            zoomScale = 1.0
+            panOffset = .zero
+            gestureScratch.lastDecodedZoomTier = 0
+            gestureScratch.zoomDecodeTask?.cancel()
+        }
+    }
+
+    private func reportDisplayedPhotoWidth(imageSize: CGSize, containerSize: CGSize) {
+        guard let onDisplayedPhotoWidthChanged,
+              imageSize.width > 0, imageSize.height > 0,
+              containerSize.width > 0, containerSize.height > 0 else {
+            return
+        }
+        let photoAspect = imageSize.width / imageSize.height
+        let fittedWidth = min(containerSize.width, containerSize.height * photoAspect)
+        guard fittedWidth.isFinite, fittedWidth > 0 else { return }
+        if abs(fittedWidth - gestureScratch.lastReportedPhotoWidth) > 0.5 {
+            gestureScratch.lastReportedPhotoWidth = fittedWidth
+            onDisplayedPhotoWidthChanged(fittedWidth)
+        }
+    }
+
+    private func clampedExternalPan(
+        _ rawPan: CGSize,
+        zoom: CGFloat,
+        imageFrame: CGRect,
+        containerSize: CGSize
+    ) -> CGSize {
+        if zoom <= 1.01 {
+            return .zero
+        }
+        guard containerSize.width > 0, containerSize.height > 0,
+              imageFrame.width > 0, imageFrame.height > 0 else {
+            return rawPan
+        }
+        return clampedPanOffset(rawPan, zoom: zoom, imageFrame: imageFrame, containerSize: containerSize)
+    }
+
+    private func zoomResolutionTier(for scale: CGFloat) -> Int {
+        if scale <= 1.05 { return 0 }
+        return 1
+    }
+
+    private func scheduleScrollCommit(zoom: CGFloat, pan: CGSize) {
+        gestureScratch.scrollCommitTask?.cancel()
+        let scratch = gestureScratch
+        scratch.scrollCommitTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled else { return }
+            zoomScale = zoom
+            panOffset = pan
+        }
+    }
+
+    private func scheduleDebouncedHighResDecode(for scale: CGFloat, immediate: Bool) {
+        let tier = zoomResolutionTier(for: scale)
+        if tier == 0 {
+            gestureScratch.lastDecodedZoomTier = 0
+            gestureScratch.zoomDecodeTask?.cancel()
+            return
+        }
+        guard tier > gestureScratch.lastDecodedZoomTier else { return }
+
+        gestureScratch.zoomDecodeTask?.cancel()
+        if immediate {
+            gestureScratch.lastDecodedZoomTier = tier
+            onZoomChanged()
+        } else {
+            let scratch = gestureScratch
+            scratch.zoomDecodeTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(180))
+                guard !Task.isCancelled else { return }
+                if zoomResolutionTier(for: effectiveZoomScale) >= tier,
+                   tier > scratch.lastDecodedZoomTier {
+                    scratch.lastDecodedZoomTier = tier
+                    onZoomChanged()
                 }
             }
         }
@@ -364,13 +787,20 @@ struct ZoomablePhotoCanvas: View {
         )
     }
 
-    private func screenToNormImage(_ pt: CGPoint, containerSize: CGSize, imageFrame: CGRect) -> CGPoint {
+    private func screenToUnclampedNormImage(_ pt: CGPoint, containerSize: CGSize, imageFrame: CGRect) -> CGPoint {
         let center = CGPoint(x: containerSize.width / 2, y: containerSize.height / 2)
-        let unscaledX = (pt.x - center.x - panOffset.width) / zoomScale + center.x
-        let unscaledY = (pt.y - center.y - panOffset.height) / zoomScale + center.y
+        let pan = effectivePanOffset
+        let zoom = effectiveZoomScale
+        let unscaledX = (pt.x - center.x - pan.width) / zoom + center.x
+        let unscaledY = (pt.y - center.y - pan.height) / zoom + center.y
         let nx = (unscaledX - imageFrame.minX) / max(1, imageFrame.width)
         let ny = (unscaledY - imageFrame.minY) / max(1, imageFrame.height)
-        return CGPoint(x: max(0, min(1, nx)), y: max(0, min(1, ny)))
+        return CGPoint(x: nx, y: ny)
+    }
+
+    private func screenToNormImage(_ pt: CGPoint, containerSize: CGSize, imageFrame: CGRect) -> CGPoint {
+        let raw = screenToUnclampedNormImage(pt, containerSize: containerSize, imageFrame: imageFrame)
+        return CGPoint(x: max(0, min(1, raw.x)), y: max(0, min(1, raw.y)))
     }
 
     private func fittedImageRect(imageSize: NSSize, containerSize: CGSize) -> CGRect {
@@ -386,66 +816,85 @@ struct ZoomablePhotoCanvas: View {
         return CGRect(x: x, y: y, width: w, height: h)
     }
 
-    private func applyGuidedUpright() {
-        let vLines = drawnLines.filter { $0.isVertical }
-        let hLines = drawnLines.filter { !$0.isVertical }
-
-        var rotDelta = 0.0
-        var perspVDelta = 0.0
-        var perspHDelta = 0.0
-
-        if vLines.count >= 2 {
-            // Compute vertical convergence from last two vertical lines
-            let l1 = vLines[vLines.count - 2]
-            let l2 = vLines[vLines.count - 1]
-            let leftLine = l1.start.x < l2.start.x ? l1 : l2
-            let rightLine = l1.start.x < l2.start.x ? l2 : l1
-
-            let a1 = verticalAngleDeg(leftLine)
-            let a2 = verticalAngleDeg(rightLine)
-            rotDelta = (a1 + a2) / 2.0
-            let convergence = a2 - a1
-            perspVDelta = max(-0.8, min(0.8, -convergence * 0.045))
-        } else if let lastV = vLines.last {
-            rotDelta = verticalAngleDeg(lastV)
-        }
-
-        if hLines.count >= 2 {
-            let l1 = hLines[hLines.count - 2]
-            let l2 = hLines[hLines.count - 1]
-            let topLine = l1.start.y < l2.start.y ? l1 : l2
-            let botLine = l1.start.y < l2.start.y ? l2 : l1
-
-            let a1 = horizontalAngleDeg(topLine)
-            let a2 = horizontalAngleDeg(botLine)
-            if vLines.isEmpty {
-                rotDelta = (a1 + a2) / 2.0
+    private func recordAndApplyGuideLine(_ rawLine: DrawnGuideLine, aspect: CGFloat) {
+        var newLine = rawLine
+        if newLine.isVertical {
+            newLine.residualAngleDeg = Self.verticalAngleDeg(newLine, aspect: aspect)
+            var vLines = drawnLines.filter { $0.isVertical }
+            let hLines = drawnLines.filter { !$0.isVertical }
+            vLines.append(newLine)
+            if vLines.count > 2 {
+                vLines = Array(vLines.suffix(2))
             }
-            let convergence = a2 - a1
-            perspHDelta = max(-0.8, min(0.8, convergence * 0.045))
-        } else if let lastH = hLines.last, vLines.isEmpty {
-            rotDelta = horizontalAngleDeg(lastH)
-        }
 
-        onApplyGeometry(rotDelta, perspVDelta, perspHDelta)
+            var rotDelta = 0.0
+            var perspVDelta = 0.0
+
+            if vLines.count == 2 {
+                let first = vLines[0]
+                let second = vLines[1]
+                let midX1 = (first.start.x + first.end.x) * 0.5
+                let midX2 = (second.start.x + second.end.x) * 0.5
+                let centerX: CGFloat = 0.5
+                let spansBothHalves = (midX1 < centerX && midX2 >= centerX) || (midX2 < centerX && midX1 >= centerX)
+
+                if spansBothHalves {
+                    let leftLine = midX1 <= midX2 ? first : second
+                    let rightLine = midX1 <= midX2 ? second : first
+                    let a1 = leftLine.residualAngleDeg
+                    let a2 = rightLine.residualAngleDeg
+                    rotDelta = (a1 + a2) * 0.5
+                    let convergence = a2 - a1
+                    perspVDelta = max(-0.8, min(0.8, -convergence * 0.045))
+                } else {
+                    rotDelta = second.residualAngleDeg
+                }
+            } else {
+                rotDelta = newLine.residualAngleDeg
+            }
+
+            drawnLines = hLines + vLines
+            onApplyGeometry(rotDelta, perspVDelta, 0)
+        } else {
+            let rotDelta = Self.horizontalAngleDeg(newLine, aspect: aspect)
+            newLine.residualAngleDeg = rotDelta
+            let vLines = drawnLines.filter { $0.isVertical }
+            drawnLines = vLines + [newLine]
+            onApplyGeometry(rotDelta, 0, 0)
+        }
     }
 
-    private func horizontalAngleDeg(_ line: DrawnGuideLine) -> Double {
-        let dx = line.end.x - line.start.x
+    /// Rotates a normalized photo point `[0...1]` around `(0.5, 0.5)` with aspect ratio correction.
+    /// Positive `deltaDeg` rotates clockwise in SwiftUI top-left (Y-down) coordinates, matching
+    /// `ImagePipeline.applyGeometry`'s `CGAffineTransform(rotationAngle: -radians)` in bottom-left CI coords.
+    static func rotateNormalizedPoint(_ pt: CGPoint, byDegrees deltaDeg: Double, aspect: CGFloat) -> CGPoint {
+        let safeAspect = max(0.01, aspect)
+        let theta = deltaDeg * .pi / 180.0
+        let c = cos(theta)
+        let s = sin(theta)
+        let cx = (pt.x - 0.5) * safeAspect
+        let cy = pt.y - 0.5
+        let rx = cx * c - cy * s
+        let ry = cx * s + cy * c
+        return CGPoint(x: rx / safeAspect + 0.5, y: ry + 0.5)
+    }
+
+    static func horizontalAngleDeg(_ line: DrawnGuideLine, aspect: CGFloat = 1.0) -> Double {
+        let dx = (line.end.x - line.start.x) * max(0.01, aspect)
         let dy = line.end.y - line.start.y
         var angle = -atan2(dy, dx) * 180.0 / .pi
         while angle > 90 { angle -= 180 }
         while angle < -90 { angle += 180 }
-        return angle
+        return max(-45.0, min(45.0, angle))
     }
 
-    private func verticalAngleDeg(_ line: DrawnGuideLine) -> Double {
-        let dx = line.end.x - line.start.x
+    static func verticalAngleDeg(_ line: DrawnGuideLine, aspect: CGFloat = 1.0) -> Double {
+        let dx = (line.end.x - line.start.x) * max(0.01, aspect)
         let dy = line.end.y - line.start.y
         var angle = atan2(dx, dy) * 180.0 / .pi
         while angle > 90 { angle -= 180 }
         while angle < -90 { angle += 180 }
-        return angle
+        return max(-45.0, min(45.0, angle))
     }
 }
 
@@ -636,8 +1085,26 @@ struct CropOverlayView: View {
 
 struct SpatialGuideOverlay: View {
     let size: CGSize
+    let imageFrame: CGRect
+    var zoomScale: CGFloat = 1.0
+    var panOffset: CGSize = .zero
     let drawnLines: [DrawnGuideLine]
     let activeLine: DrawnGuideLine?
+
+    private var photoAspect: CGFloat {
+        imageFrame.width / max(1, imageFrame.height)
+    }
+
+    private func normToScreen(_ norm: CGPoint) -> CGPoint {
+        let baseX = imageFrame.minX + norm.x * imageFrame.width
+        let baseY = imageFrame.minY + norm.y * imageFrame.height
+        let centerX = size.width * 0.5
+        let centerY = size.height * 0.5
+        return CGPoint(
+            x: (baseX - centerX) * zoomScale + centerX + panOffset.width,
+            y: (baseY - centerY) * zoomScale + centerY + panOffset.height
+        )
+    }
 
     var body: some View {
         ZStack {
@@ -662,26 +1129,58 @@ struct SpatialGuideOverlay: View {
             .stroke(Color.cyan.opacity(0.55), style: StrokeStyle(lineWidth: 1.0, dash: [6, 4]))
 
             ForEach(drawnLines) { line in
-                lineView(line, color: line.isVertical ? .yellow : .cyan)
+                lineView(line, color: line.isVertical ? .orange : .cyan, showBadge: true)
             }
 
             if let activeLine {
-                lineView(activeLine, color: .white)
+                let p1 = normToScreen(activeLine.start)
+                let p2 = normToScreen(activeLine.end)
+                lineView(
+                    activeLine,
+                    color: activeLine.isVertical ? .orange : .cyan,
+                    showBadge: hypot(p2.x - p1.x, p2.y - p1.y) > 8
+                )
             }
         }
         .allowsHitTesting(false)
     }
 
     @ViewBuilder
-    private func lineView(_ line: DrawnGuideLine, color: Color) -> some View {
-        Path { path in
-            path.move(to: line.start)
-            path.addLine(to: line.end)
-        }
-        .stroke(color, lineWidth: 2.0)
+    private func lineView(_ line: DrawnGuideLine, color: Color, showBadge: Bool) -> some View {
+        let p1 = normToScreen(line.start)
+        let p2 = normToScreen(line.end)
 
-        Circle().fill(color).frame(width: 8, height: 8).position(line.start)
-        Circle().fill(color).frame(width: 8, height: 8).position(line.end)
+        Path { path in
+            path.move(to: p1)
+            path.addLine(to: p2)
+        }
+        .stroke(color, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
+
+        Circle().fill(color).frame(width: 8, height: 8).position(p1)
+        Circle().fill(color).frame(width: 8, height: 8).position(p2)
+
+        if showBadge {
+            let rawAngle = line.isVertical
+                ? ZoomablePhotoCanvas.verticalAngleDeg(line, aspect: photoAspect)
+                : ZoomablePhotoCanvas.horizontalAngleDeg(line, aspect: photoAspect)
+            let angle = abs(rawAngle) < 0.05 ? 0.0 : rawAngle
+            let label = line.isVertical
+                ? String(format: "垂直線 %+.1f°", angle)
+                : String(format: "水平線 %+.1f°", angle)
+            let midX = (p1.x + p2.x) * 0.5
+            let midY = (p1.y + p2.y) * 0.5
+            let badgeX = max(72, min(max(72, size.width - 72), midX))
+            let badgeY = max(56, min(max(56, size.height - 28), midY - 22))
+
+            Text(label)
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Color.black.opacity(0.75), in: Capsule())
+                .overlay(Capsule().stroke(color, lineWidth: 1.25))
+                .position(x: badgeX, y: badgeY)
+        }
     }
 }
 

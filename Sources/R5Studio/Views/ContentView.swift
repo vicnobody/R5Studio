@@ -2,29 +2,52 @@ import AppKit
 import SwiftUI
 
 public struct ContentView: View {
-    @State private var viewModel = LibraryViewModel()
-    @State private var showExportSheet = false
+    @Bindable var viewModel: LibraryViewModel
+    @State private var sidebarHideTask: Task<Void, Never>?
+    @State private var centerWorkspaceWidth: CGFloat = 700
 
-    public init() {}
+    private static let historyTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        f.locale = Locale(identifier: "en_US_POSIX")
+        return f
+    }()
+
+    public init(viewModel: LibraryViewModel) {
+        self.viewModel = viewModel
+    }
 
     public var body: some View {
-        NavigationSplitView {
-            sidebarView
-        } detail: {
-            HSplitView {
-                centerWorkspace
-                if viewModel.showInspector {
-                    DevelopInspectorView(viewModel: viewModel)
-                }
+        Group {
+            if viewModel.isDualScreenMode {
+                DualScreenControlWorkspace(
+                    viewModel: viewModel,
+                    filmstrip: { filmstripView }
+                )
+            } else {
+                singleScreenWorkspace
             }
         }
+        .background(
+            WindowKeyboardShortcutMonitor(viewModel: viewModel)
+                .allowsHitTesting(false)
+        )
         .navigationTitle("R5Studio \(AppInfo.displayVersion)")
         .toolbar {
+            ToolbarItem(placement: .principal) {
+                HStack(spacing: 8) {
+                    ToolbarStarFilterView(viewModel: viewModel)
+                    if viewModel.debugModeEnabled {
+                        ToolbarPerfMonitorView()
+                    }
+                }
+            }
+
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
                     viewModel.undo()
                 } label: {
-                    Label("復原", systemImage: "arrow.uturn.backward")
+                    Label(L("復原", "Undo"), systemImage: "arrow.uturn.backward")
                 }
                 .disabled(!viewModel.canUndo)
                 .keyboardShortcut("z", modifiers: .command)
@@ -32,425 +55,269 @@ public struct ContentView: View {
                 Button {
                     viewModel.redo()
                 } label: {
-                    Label("重做", systemImage: "arrow.uturn.forward")
+                    Label(L("重做", "Redo"), systemImage: "arrow.uturn.forward")
                 }
                 .disabled(!viewModel.canRedo)
                 .keyboardShortcut("z", modifiers: [.command, .shift])
 
-                Button {
-                    viewModel.toggleBeforeAfter()
+                Menu {
+                    if let graph = viewModel.currentHistoryGraph {
+                        let recentNodes = Array(graph.nodes.reversed().prefix(25))
+                        ForEach(recentNodes) { node in
+                            let isCurrent = (node.id == graph.currentNodeID)
+                            Button {
+                                viewModel.jumpToHistoryNode(node)
+                            } label: {
+                                Text("\(isCurrent ? "✓ " : "    ")\(node.label)  (\(Self.historyTimeFormatter.string(from: node.timestamp)))")
+                            }
+                        }
+                    }
                 } label: {
-                    Label("原圖對比", systemImage: "eye")
+                    Label(L("修圖歷史步驟", "Edit History Steps"), systemImage: "clock.arrow.circlepath")
                 }
-                .disabled(viewModel.primaryPhoto == nil)
-                .help("切換修圖前／修圖後對比 (\\)")
+                .help(L("修圖歷史步驟", "Edit History Steps"))
+                .disabled(viewModel.currentHistoryGraph == nil)
 
                 Button {
-                    viewModel.applyAutoTone()
+                    viewModel.showExportSheet = true
                 } label: {
-                    Label("自動調整", systemImage: "wand.and.stars")
-                }
-                .disabled(viewModel.primaryPhoto == nil)
-                .keyboardShortcut("u", modifiers: .command)
-                .help("自動調整曝光與色彩 (Cmd+U)")
-
-                Button {
-                    viewModel.isCropping.toggle()
-                    viewModel.schedulePreviewRender()
-                } label: {
-                    Label("裁切", systemImage: "crop")
-                }
-                .disabled(viewModel.primaryPhoto == nil)
-                .help("開啟／關閉互動式裁切框 (R)")
-
-                Button {
-                    viewModel.showSpatialGuides.toggle()
-                } label: {
-                    Label("參考線", systemImage: "grid")
-                }
-                .help("顯示垂直與水平校正參考線")
-
-                Button {
-                    viewModel.showReferenceSplit.toggle()
-                } label: {
-                    Label("參考對照", systemImage: "rectangle.split.2x1")
-                }
-                .help("雙欄顯示過往參考照片與目前編輯照片")
-
-                Button {
-                    viewModel.selectAllFiltered()
-                } label: {
-                    Label("全選", systemImage: "checklist")
-                }
-
-                Button {
-                    viewModel.showFilmstrip.toggle()
-                } label: {
-                    Label("膠片列", systemImage: "film")
-                }
-                .help("顯示／隱藏下方縮圖列")
-
-                Button {
-                    viewModel.showInspector.toggle()
-                } label: {
-                    Label("編輯面板", systemImage: "sidebar.right")
-                }
-                .help("顯示／隱藏右側編輯面板")
-
-                Button {
-                    viewModel.debugModeEnabled.toggle()
-                } label: {
-                    Label("Debug", systemImage: "gauge.with.dots.needle.33percent")
-                }
-                .help("顯示／隱藏左側 GPU / CPU / NPU 效能監控面板")
-
-                Button {
-                    showExportSheet = true
-                } label: {
-                    Label("匯出 (\(viewModel.selectedPhotoIDs.count))", systemImage: "square.and.arrow.up")
+                    Label(L("匯出 (\(viewModel.selectedPhotoIDs.count))", "Export (\(viewModel.selectedPhotoIDs.count))"), systemImage: "square.and.arrow.up")
                 }
                 .disabled(viewModel.selectedPhotoIDs.isEmpty)
                 .keyboardShortcut("e", modifiers: .command)
             }
         }
-        .sheet(isPresented: $showExportSheet) {
+        .sheet(isPresented: $viewModel.showExportSheet) {
             ExportSheetView(viewModel: viewModel)
         }
         .sheet(isPresented: $viewModel.showImportSheet) {
             ImportSheetView(viewModel: viewModel)
         }
+        .alert(
+            "偵測到重複照片",
+            isPresented: $viewModel.showDuplicateAlert,
+            presenting: viewModel.duplicateScanReport
+        ) { _ in
+            Button("自動排除重複（移至垃圾桶，保留較大檔）", role: .destructive) {
+                viewModel.confirmResolveDuplicates()
+            }
+            Button("取消", role: .cancel) {
+                viewModel.duplicateScanReport = nil
+            }
+        } message: { report in
+            let mb = Double(report.reclaimableBytes) / (1024.0 * 1024.0)
+            let sampleNames = report.groups
+                .flatMap { $0.duplicates.map(\.asset.fileName) }
+                .prefix(3)
+                .joined(separator: "、")
+            let suffix = report.duplicateCount > 3 ? " 等" : ""
+            Text(String(
+                format: "在 %d 張照片中共發現 %d 組重複（共 %d 張冗餘檔案，例如：%@%@）。\n\n自動排除將保留每組中檔案最大的照片，並將較小或重複副本移至垃圾桶，預計可釋放 %.1f MB 空間。",
+                report.totalScanned,
+                report.groups.count,
+                report.duplicateCount,
+                sampleNames,
+                suffix,
+                mb
+            ))
+        }
         .task {
             await viewModel.bootstrap()
         }
-        .onKeyPress(characters: CharacterSet(charactersIn: "012345rR\\")) { press in
-            if let digit = Int(press.characters) {
-                viewModel.setRating(digit)
-                return .handled
+        .onChange(of: viewModel.showSidebar) { _, isShown in
+            if !isShown {
+                viewModel.sidebarPinned = false
             }
-            if press.characters.lowercased() == "r" {
-                viewModel.isCropping.toggle()
-                viewModel.schedulePreviewRender()
-                return .handled
-            }
-            if press.characters == "\\" {
-                viewModel.toggleBeforeAfter()
-                return .handled
-            }
-            return .ignored
         }
-        .onKeyPress(.leftArrow) {
-            viewModel.selectPreviousPhoto()
-            return .handled
+        .onChange(of: viewModel.isDualScreenMode) { _, isDual in
+            DualScreenWindowController.shared.sync(isDualScreenMode: isDual, viewModel: viewModel)
         }
-        .onKeyPress(.rightArrow) {
-            viewModel.selectNextPhoto()
-            return .handled
+        .onDisappear {
+            if viewModel.isDualScreenMode {
+                DualScreenWindowController.shared.close()
+            }
+        }
+    }
+
+    private var singleScreenWorkspace: some View {
+        ZStack(alignment: .leading) {
+            HStack(spacing: 0) {
+                if viewModel.showSidebar && viewModel.sidebarPinned {
+                    sidebarView
+                }
+
+                EdgeCollapseBar(
+                    edge: .left,
+                    isExpanded: $viewModel.showSidebar,
+                    tooltip: viewModel.showSidebar ? L("收合左側面板", "Collapse Sidebar") : L("展開左側面板（移至邊緣可自動顯示）", "Expand Sidebar (Hover edge to auto-show)")
+                )
+                .onHover { hovering in
+                    if hovering {
+                        sidebarHideTask?.cancel()
+                        if !viewModel.showSidebar {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                viewModel.showSidebar = true
+                            }
+                        }
+                    } else if viewModel.showSidebar && !viewModel.sidebarPinned {
+                        scheduleSidebarAutoHide()
+                    }
+                }
+
+                HSplitView {
+                    HStack(spacing: 0) {
+                        centerWorkspace
+                            .frame(minWidth: 460, maxWidth: .infinity, maxHeight: .infinity)
+
+                        EdgeCollapseBar(
+                            edge: .right,
+                            isExpanded: $viewModel.showInspector,
+                            tooltip: viewModel.showInspector ? L("收合右側編輯面板", "Collapse Inspector") : L("展開右側編輯面板", "Expand Inspector")
+                        )
+                    }
+                    .frame(minWidth: 472, maxWidth: .infinity, maxHeight: .infinity)
+
+                    if viewModel.showInspector {
+                        DevelopInspectorView(viewModel: viewModel)
+                            .frame(minWidth: 210, idealWidth: 245, maxWidth: 420)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+
+            if viewModel.showSidebar && !viewModel.sidebarPinned {
+                HStack(spacing: 0) {
+                    sidebarView
+                    Divider()
+                }
+                .background(Color(nsColor: .windowBackgroundColor))
+                .shadow(color: .black.opacity(0.28), radius: 12, x: 4, y: 0)
+                .transition(.move(edge: .leading).combined(with: .opacity))
+                .onHover { hovering in
+                    if hovering {
+                        sidebarHideTask?.cancel()
+                    } else if !viewModel.sidebarPinned {
+                        scheduleSidebarAutoHide()
+                    }
+                }
+                .zIndex(20)
+            }
+        }
+        .animation(.easeInOut(duration: 0.16), value: viewModel.showSidebar)
+    }
+
+    private func scheduleSidebarAutoHide() {
+        sidebarHideTask?.cancel()
+        sidebarHideTask = Task {
+            try? await Task.sleep(for: .milliseconds(320))
+            guard !Task.isCancelled else { return }
+            if !viewModel.sidebarPinned {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    viewModel.showSidebar = false
+                }
+            }
         }
     }
 
     // MARK: - Left Sidebar
 
     private var sidebarView: some View {
-        List {
-            Section("記憶卡與匯入") {
-                if viewModel.detectedCards.isEmpty {
-                    HStack {
-                        Text("未偵測到記憶卡")
-                            .foregroundStyle(.secondary)
-                            .font(.caption)
-                        Spacer()
-                        Button {
-                            viewModel.refreshMountedCards()
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                        }
-                        .buttonStyle(.plain)
-                    }
-                } else {
-                    ForEach(viewModel.detectedCards, id: \.self) { cardURL in
-                        Button {
-                            viewModel.prepareImport(from: cardURL)
-                        } label: {
-                            Label("匯入 \(cardURL.lastPathComponent)", systemImage: "sdcard.fill")
-                        }
-                    }
-                }
-
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Text(L("圖庫瀏覽", "Library"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
                 Button {
-                    pickImportFolder()
+                    sidebarHideTask?.cancel()
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        viewModel.sidebarPinned.toggle()
+                        if viewModel.sidebarPinned {
+                            viewModel.showSidebar = true
+                        }
+                    }
                 } label: {
-                    Label("從資料夾匯入...", systemImage: "folder.badge.plus")
-                }
-            }
-
-            Section("星等篩選") {
-                Picker("最低星等", selection: $viewModel.minimumRating) {
-                    Text("全部照片").tag(0)
-                    ForEach(1...5, id: \.self) { star in
-                        Text("\(star) 顆星以上").tag(star)
-                    }
-                }
-                .pickerStyle(.menu)
-            }
-
-            Section("AI 工具 (Apple Silicon)") {
-                VStack(alignment: .leading, spacing: 8) {
-                    aiToolButton(mode: .inpaint, title: "AI 去人物 / 移除", icon: "eraser")
-                    if viewModel.activeAITool == .inpaint {
-                        VStack(alignment: .leading, spacing: 6) {
-                            GradientEditSlider(
-                                title: "筆刷大小",
-                                value: Binding(
-                                    get: { Double(viewModel.aiMaskBrushSize) },
-                                    set: { viewModel.aiMaskBrushSize = CGFloat($0) }
-                                ),
-                                range: 8...80,
-                                step: 2,
-                                format: "%.0f px",
-                                defaultValue: 28
-                            )
-                            HStack(spacing: 6) {
-                                Button("NPU 偵測人物") {
-                                    viewModel.detectPersonWithNPU()
-                                }
-                                .controlSize(.mini)
-                                Button("清除遮罩") {
-                                    viewModel.aiMaskStrokes.removeAll()
-                                    viewModel.aiMaskBox = nil
-                                }
-                                .controlSize(.mini)
-                            }
-                            Button("預覽 AI 移除") {
-                                viewModel.applyAIInpaint()
-                            }
-                            .controlSize(.small)
-                            .buttonStyle(.borderedProminent)
-                            .disabled((viewModel.aiMaskStrokes.isEmpty && viewModel.aiMaskBox == nil) || viewModel.isRunningAITask)
-                        }
-                        .padding(.leading, 4)
-                    }
-
-                    aiToolButton(mode: .denoise, title: "AI 降噪", icon: "sparkles")
-                    if viewModel.activeAITool == .denoise {
-                        VStack(alignment: .leading, spacing: 6) {
-                            GradientEditSlider(
-                                title: "降噪強度",
-                                value: $viewModel.aiDenoiseStrength,
-                                range: 0.0...1.0,
-                                step: 0.05,
-                                defaultValue: 0.5
-                            )
-                            .onChange(of: viewModel.aiDenoiseStrength) { _, _ in
-                                viewModel.applyAIDenoise()
-                            }
-                            Button("預覽 AI 降噪") {
-                                viewModel.applyAIDenoise()
-                            }
-                            .controlSize(.small)
-                            .buttonStyle(.bordered)
-                            .disabled(viewModel.isRunningAITask || viewModel.primaryPhoto == nil)
-                        }
-                        .padding(.leading, 4)
-                    }
-
-                    aiToolButton(mode: .outpaint, title: "AI 擴圖", icon: "arrow.up.left.and.arrow.down.right")
-                    if viewModel.activeAITool == .outpaint {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Button("預覽 AI 擴圖 (+12%)") {
-                                viewModel.applyAIOutpaint()
-                            }
-                            .controlSize(.small)
-                            .buttonStyle(.bordered)
-                            .disabled(viewModel.isRunningAITask || viewModel.primaryPhoto == nil)
-                        }
-                        .padding(.leading, 4)
-                    }
-
-                    aiToolButton(mode: .styleTransfer, title: "AI 風格轉換", icon: "paintpalette")
-                    if viewModel.activeAITool == .styleTransfer {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Picker("大師風格", selection: $viewModel.selectedAIStyleLook) {
-                                ForEach(MasterLook.allCases) { look in
-                                    Text(look.rawValue).tag(look)
-                                }
-                            }
-                            .pickerStyle(.menu)
-                            .controlSize(.small)
-                            .onChange(of: viewModel.selectedAIStyleLook) { _, _ in
-                                viewModel.applyAIStyleTransfer()
-                            }
-
-                            Button("預覽 AI 風格轉換") {
-                                viewModel.applyAIStyleTransfer()
-                            }
-                            .controlSize(.small)
-                            .buttonStyle(.bordered)
-                            .disabled(viewModel.isRunningAITask || viewModel.primaryPhoto == nil)
-                        }
-                        .padding(.leading, 4)
-                    }
-
-                    if viewModel.hasStagedAIEdits {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("已暫存：\(viewModel.stagedAIActionLabels.joined(separator: " + "))")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            HStack(spacing: 6) {
-                                Button("確認套用") {
-                                    viewModel.commitStagedAIEdits()
-                                }
-                                .controlSize(.small)
-                                .buttonStyle(.borderedProminent)
-
-                                Button("取消") {
-                                    viewModel.cancelStagedAIEdits()
-                                }
-                                .controlSize(.small)
-                                .buttonStyle(.bordered)
-                            }
-                        }
-                        .padding(8)
-                        .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
-                    }
-
-                    Button("清除此照片 AI 效果") {
-                        viewModel.resetAIEdits()
-                    }
-                    .controlSize(.mini)
-                    .buttonStyle(.bordered)
-                    .disabled(viewModel.primaryPhoto == nil)
-
-                    if viewModel.isRunningAITask, let progress = viewModel.aiProgress {
-                        ProgressView(value: progress, total: 1.0) {
-                            Text(viewModel.aiTaskLabel ?? "AI 處理中...")
-                                .font(.caption2)
-                        }
-                        .padding(.top, 4)
-                    }
-                }
-            }
-
-            Section("拍攝日期 (~/Pictures/R5Studio)") {
-                Button {
-                    viewModel.selectedDateFolder = nil
-                } label: {
-                    HStack {
-                        Label("所有日期", systemImage: "photo.on.rectangle")
-                        Spacer()
-                        Text("\(viewModel.photos.count)")
-                            .foregroundStyle(.secondary)
-                            .font(.caption)
-                    }
+                    Image(systemName: viewModel.sidebarPinned ? "pin.fill" : "pin")
+                        .font(.system(size: 11))
+                        .foregroundStyle(viewModel.sidebarPinned ? Color.accentColor : Color.secondary)
                 }
                 .buttonStyle(.plain)
-                .fontWeight(viewModel.selectedDateFolder == nil ? .semibold : .regular)
-
-                ForEach(viewModel.dateFolders, id: \.self) { dateStr in
-                    Button {
-                        viewModel.selectedDateFolder = dateStr
-                    } label: {
-                        Label(dateStr, systemImage: "calendar")
-                    }
-                    .buttonStyle(.plain)
-                    .fontWeight(viewModel.selectedDateFolder == dateStr ? .semibold : .regular)
-                }
-            }
-
-            Section("圖庫快取與維護") {
-                HStack {
-                    Text(".r5studio 快取")
-                        .font(.caption)
-                    Spacer()
-                    Text(String(format: "%.1f MB", viewModel.libraryCacheMB))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                if let summary = viewModel.lastCleanupSummary {
-                    Text(summary)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                Button(viewModel.isCleaningLibrary ? "清理中..." : "清理孤立快取") {
-                    viewModel.runLibraryCleanup(silent: false)
-                }
-                .controlSize(.mini)
-                .buttonStyle(.bordered)
-                .disabled(viewModel.isCleaningLibrary || viewModel.catalog == nil)
-            }
-
-            Section("Debug 效能監控") {
-                Toggle("顯示 GPU / CPU / NPU", isOn: $viewModel.debugModeEnabled)
-                    .controlSize(.small)
-
-                if viewModel.debugModeEnabled {
-                    DebugMonitorPanel()
-                }
-            }
-
-            Section {
-                Text("R5Studio \(AppInfo.displayVersion)")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .listStyle(.sidebar)
-        .frame(minWidth: 210, idealWidth: 230)
-    }
-
-    @ViewBuilder
-    private func aiToolButton(mode: AIToolMode, title: String, icon: String) -> some View {
-        let isActive = viewModel.activeAITool == mode
-        Button {
-            viewModel.activeAITool = isActive ? .none : mode
-        } label: {
-            HStack {
-                Label(title, systemImage: icon)
-                Spacer()
-                if isActive {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(Color.accentColor)
-                }
-            }
-        }
-        .buttonStyle(.plain)
-        .fontWeight(isActive ? .semibold : .regular)
-    }
-
-    // MARK: - Center Canvas & Filmstrip
-
-    private var centerWorkspace: some View {
-        VStack(spacing: 0) {
-            // Top Star Filter Bar
-            HStack(spacing: 8) {
-                Text("篩選星等：")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                ForEach(0...5, id: \.self) { star in
-                    Button {
-                        viewModel.minimumRating = star
-                    } label: {
-                        Text(star == 0 ? "全部" : "★\(star)+")
-                            .font(.caption.weight(viewModel.minimumRating == star ? .bold : .regular))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(viewModel.minimumRating == star ? Color.accentColor : Color.clear, in: Capsule())
-                            .foregroundStyle(viewModel.minimumRating == star ? .white : .primary)
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                Spacer()
-
-                Text("顯示 \(viewModel.filteredPhotos.count) / \(viewModel.photos.count) 張")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                .help(viewModel.sidebarPinned ? L("取消釘選（恢復自動隱藏）", "Unpin Sidebar (Auto-Hide)") : L("釘選左側面板", "Pin Sidebar Open"))
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .background(.bar)
 
             Divider()
+
+            List {
+                Section(L("拍攝日期 (~/Pictures/R5Studio)", "Capture Date (~/Pictures/R5Studio)")) {
+                    Button {
+                        viewModel.selectedDateFolder = nil
+                    } label: {
+                        HStack {
+                            Label(L("所有日期", "All Dates"), systemImage: "photo.on.rectangle")
+                            Spacer()
+                            Text("\(viewModel.photos.count)")
+                                .foregroundStyle(.secondary)
+                                .font(.caption)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .fontWeight(viewModel.selectedDateFolder == nil ? .semibold : .regular)
+
+                    ForEach(viewModel.dateFolders, id: \.self) { dateStr in
+                        Button {
+                            viewModel.selectedDateFolder = dateStr
+                        } label: {
+                            Label(dateStr, systemImage: "calendar")
+                        }
+                        .buttonStyle(.plain)
+                        .fontWeight(viewModel.selectedDateFolder == dateStr ? .semibold : .regular)
+                    }
+                }
+
+                Section(L("圖庫快取與維護", "Library Cache & Maintenance")) {
+                    HStack {
+                        Text(L(".r5studio 快取", ".r5studio Cache"))
+                            .font(.caption)
+                        Spacer()
+                        Text(String(format: "%.1f MB", viewModel.libraryCacheMB))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    if let summary = viewModel.lastCleanupSummary {
+                        Text(summary)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Button(viewModel.isCleaningLibrary ? L("清理中...", "Cleaning...") : L("清理孤立快取", "Clean Orphaned Cache")) {
+                        viewModel.runLibraryCleanup(silent: false)
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.bordered)
+                    .disabled(viewModel.isCleaningLibrary || viewModel.catalog == nil)
+                }
+
+                Section {
+                    Text("R5Studio \(AppInfo.displayVersion)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .listStyle(.sidebar)
+        }
+        .frame(minWidth: 210, idealWidth: 230, maxWidth: 260)
+    }
+
+    // MARK: - Center Canvas & Filmstrip
+
+    private var centerWorkspace: some View {
+        VStack(spacing: 0) {
+            if viewModel.activeAITool != .none || viewModel.hasStagedAIEdits {
+                ActiveAIToolStrip(viewModel: viewModel)
+                Divider()
+            }
 
             if let progress = viewModel.importProgress {
                 ProgressView(
@@ -493,44 +360,156 @@ public struct ContentView: View {
                     activePhotoPane
                 }
             }
+            .overlay(alignment: .bottom) {
+                ToastHUDView(message: viewModel.toastMessage, icon: viewModel.toastIcon)
+                    .padding(.bottom, 18)
+            }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            // EXIF & Status Bar
+            // EXIF & Status Bar / 3-Column Caption & Metadata Panel (right above filmstrip)
             if let photo = viewModel.primaryPhoto {
-                HStack(spacing: 14) {
-                    Text(photo.cameraModel ?? "Canon EOS R5")
-                        .fontWeight(.medium)
-                    if let lens = photo.lensModel {
-                        Text(lens).foregroundStyle(.secondary)
-                    }
-                    if let shutter = photo.shutterSpeed {
-                        Text(shutter)
-                    }
-                    if let aperture = photo.aperture {
-                        Text(String(format: "f/%.1f", aperture))
-                    }
-                    if let iso = photo.iso {
-                        Text("ISO \(iso)")
-                    }
-                    Spacer()
-                    if let msg = viewModel.statusMessage {
-                        Text(msg)
-                            .foregroundStyle(.secondary)
+                let fileSizeText = viewModel.fileSizeText(for: photo)
+                if viewModel.showCaptionEditor {
+                    ExpandedCaptionMetadataPanel(
+                        photo: photo,
+                        fileSizeText: fileSizeText,
+                        caption: Binding(
+                            get: { viewModel.primaryPhoto?.caption ?? "" },
+                            set: { viewModel.updatePrimaryCaption($0) }
+                        ),
+                        editSummary: viewModel.editSummaryItems(for: photo.edits),
+                        onCollapse: {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                viewModel.showCaptionEditor = false
+                            }
+                        }
+                    )
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                } else {
+                    HStack(spacing: 8) {
+                        Text(photo.fileName)
+                            .fontWeight(.semibold)
                             .lineLimit(1)
+                            .truncationMode(.middle)
+                            .layoutPriority(2)
+
+                        HStack(spacing: 2) {
+                            ForEach(1...5, id: \.self) { star in
+                                Button {
+                                    viewModel.setRating(photo.rating == star ? 0 : star)
+                                } label: {
+                                    Image(systemName: star <= photo.rating ? "star.fill" : "star")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(star <= photo.rating ? .yellow : .secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help(L("設定 \(star) 星等", "Set \(star)-star rating"))
+                            }
+                        }
+                        .fixedSize()
+                        .layoutPriority(2)
+
+                        Text("·")
+                            .foregroundStyle(.tertiary)
+
+                        Text(photo.cameraModel ?? "Canon EOS R5")
+                            .fontWeight(.medium)
+                            .lineLimit(1)
+                        if let lens = photo.lensModel {
+                            Text(lens)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        if let focal = photo.focalLength {
+                            Text(String(format: "%.0fmm", focal))
+                                .fixedSize()
+                        }
+                        if let shutter = photo.shutterSpeed {
+                            Text(shutter)
+                                .fixedSize()
+                        }
+                        if let aperture = photo.aperture {
+                            Text(String(format: "f/%.1f", aperture))
+                                .fixedSize()
+                        }
+                        if let iso = photo.iso {
+                            Text("ISO \(iso)")
+                                .fixedSize()
+                        }
+
+                        if photo.width > 0 && photo.height > 0 {
+                            Text("·")
+                                .foregroundStyle(.tertiary)
+                            Text("\(photo.width)×\(photo.height)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .fixedSize()
+                        }
+
+                        if let fileSizeText {
+                            Text(fileSizeText)
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .fixedSize()
+                        }
+
+                        let trimmedCaption = photo.caption.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmedCaption.isEmpty {
+                            Text("·")
+                                .foregroundStyle(.tertiary)
+                            Text(trimmedCaption.replacingOccurrences(of: "\n", with: " "))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+
+                        Spacer(minLength: 6)
+
+                        if let msg = viewModel.statusMessage {
+                            Text(msg)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                viewModel.showCaptionEditor.toggle()
+                            }
+                        } label: {
+                            Image(systemName: !trimmedCaption.isEmpty ? "text.bubble.fill" : "text.bubble")
+                                .font(.system(size: 12))
+                                .foregroundStyle(!trimmedCaption.isEmpty ? Color.accentColor : Color.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(L("編輯照片說明（雙擊照片可開關）", "Edit Photo Caption (Double-click photo to toggle)"))
                     }
+                    .font(.caption)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.bar)
                 }
-                .font(.caption)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(.bar)
             }
 
-            // Bottom Filmstrip
+            // Bottom Filmstrip Collapse Bar & Filmstrip
+            EdgeCollapseBar(
+                edge: .bottom,
+                isExpanded: $viewModel.showFilmstrip,
+                tooltip: viewModel.showFilmstrip ? L("收合下方膠片列", "Collapse Filmstrip") : L("展開下方膠片列", "Expand Filmstrip")
+            )
+
             if viewModel.showFilmstrip {
                 filmstripView
             }
         }
-        .frame(minWidth: 500)
+        .frame(minWidth: 460)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { _, newWidth in
+            if newWidth > 0 {
+                centerWorkspaceWidth = newWidth
+            }
+        }
     }
 
     @ViewBuilder
@@ -569,7 +548,18 @@ public struct ContentView: View {
                     },
                     onZoomChanged: {
                         viewModel.scheduleHighResZoomRender()
-                    }
+                    },
+                    onDoubleClickPhoto: {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            viewModel.showCaptionEditor.toggle()
+                        }
+                    },
+                    onDisplayedPhotoWidthChanged: { width in
+                        if width > 10, abs(viewModel.displayedPhotoWidth - width) > 1 {
+                            viewModel.displayedPhotoWidth = width
+                        }
+                    },
+                    rotationDegrees: viewModel.primaryPhoto?.edits.rotationDegrees ?? 0.0
                 )
             } else if viewModel.photos.isEmpty {
                 VStack(spacing: 12) {
@@ -620,48 +610,75 @@ public struct ContentView: View {
 
     private var filmstripView: some View {
         ZStack {
-            ScrollView(.horizontal) {
-                LazyHStack(spacing: 8) {
-                    ForEach(viewModel.filteredPhotos) { photo in
-                        FilmstripCell(
-                            photo: photo,
-                            thumbnailURL: thumbnailURL(for: photo),
-                            isSelected: viewModel.selectedPhotoIDs.contains(photo.id),
-                            isPrimary: viewModel.primaryPhotoID == photo.id,
-                            isReference: viewModel.referencePhotoID == photo.id
-                        )
-                        .onTapGesture {
-                            if NSEvent.modifierFlags.contains(.command) {
-                                viewModel.toggleSelection(photo.id)
-                            } else {
-                                viewModel.selectSinglePhoto(photo.id)
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal) {
+                    LazyHStack(spacing: 8) {
+                        ForEach(viewModel.filteredPhotos) { photo in
+                            let categories = viewModel.photoEditCategories(photo)
+                            FilmstripCell(
+                                photo: photo,
+                                thumbnailURL: thumbnailURL(for: photo),
+                                isSelected: viewModel.selectedPhotoIDs.contains(photo.id),
+                                isPrimary: viewModel.primaryPhotoID == photo.id,
+                                isReference: viewModel.referencePhotoID == photo.id,
+                                hasToneColorStyle: categories.toneColorStyle,
+                                hasGeometryCrop: categories.geometryCrop
+                            )
+                            .id(photo.id)
+                            .overlay {
+                                FilmstripClickOverlay(
+                                    onPlainClick: {
+                                        viewModel.selectSinglePhoto(photo.id)
+                                    },
+                                    onShiftClick: {
+                                        viewModel.selectRange(to: photo.id)
+                                    },
+                                    onToggleClick: {
+                                        viewModel.toggleSelection(photo.id)
+                                    }
+                                )
                             }
-                        }
-                        .contextMenu {
-                            Button("設為參考照片 (Reference)") {
-                                viewModel.setAsReference(photo.id)
-                            }
-                            Divider()
-                            ForEach(1...5, id: \.self) { star in
-                                Button("標記 \(star) 顆星") {
-                                    viewModel.selectSinglePhoto(photo.id)
-                                    viewModel.setRating(star)
+                            .contextMenu {
+                                Button(L("匯出所選照片...", "Export Selected...")) {
+                                    if !viewModel.selectedPhotoIDs.contains(photo.id) {
+                                        viewModel.selectSinglePhoto(photo.id)
+                                    }
+                                    viewModel.showExportSheet = true
+                                }
+                                Divider()
+                                Button(L("快速匯出 HDR JPEG...", "Quick Export HDR JPEG...")) {
+                                    if !viewModel.selectedPhotoIDs.contains(photo.id) {
+                                        viewModel.selectSinglePhoto(photo.id)
+                                    }
+                                    viewModel.quickExport(format: .hdrJPEG)
+                                }
+                                Button(L("快速匯出 SDR JPEG...", "Quick Export SDR JPEG...")) {
+                                    if !viewModel.selectedPhotoIDs.contains(photo.id) {
+                                        viewModel.selectSinglePhoto(photo.id)
+                                    }
+                                    viewModel.quickExport(format: .sdrJPEG)
                                 }
                             }
                         }
                     }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-            }
-            .scrollPosition($filmstripScrollPos)
-            .onScrollGeometryChange(for: [CGFloat].self) { geo in
-                [geo.contentOffset.x, geo.contentSize.width, geo.containerSize.width]
-            } action: { _, vals in
-                if vals.count == 3 {
-                    filmstripOffsetX = vals[0]
-                    filmstripContentWidth = vals[1]
-                    filmstripVisibleWidth = vals[2]
+                .scrollPosition($filmstripScrollPos)
+                .onScrollGeometryChange(for: [CGFloat].self) { geo in
+                    [geo.contentOffset.x, geo.contentSize.width, geo.containerSize.width]
+                } action: { _, vals in
+                    if vals.count == 3 {
+                        filmstripOffsetX = vals[0]
+                        filmstripContentWidth = vals[1]
+                        filmstripVisibleWidth = vals[2]
+                    }
+                }
+                .onChange(of: viewModel.primaryPhotoID) { _, newID in
+                    guard let newID else { return }
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        proxy.scrollTo(newID, anchor: .center)
+                    }
                 }
             }
 
@@ -682,15 +699,224 @@ public struct ContentView: View {
             .appendingPathComponent("thumbnails", isDirectory: true)
             .appendingPathComponent("\(photo.id.uuidString).jpg")
     }
+}
 
-    private func pickImportFolder() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url {
-            viewModel.prepareImport(from: url)
+// MARK: - Floating Active AI Tool Strip (triggered from top "AI 工具" menu)
+
+struct ActiveAIToolStrip: View {
+    @Bindable var viewModel: LibraryViewModel
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if viewModel.activeAITool != .none {
+                HStack(spacing: 4) {
+                    Image(systemName: iconForTool(viewModel.activeAITool))
+                        .foregroundStyle(Color.accentColor)
+                    Text(viewModel.activeAITool.rawValue)
+                        .font(.caption.weight(.semibold))
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.accentColor.opacity(0.14), in: Capsule())
+            }
+
+            switch viewModel.activeAITool {
+            case .inpaint:
+                HStack(spacing: 8) {
+                    Text("筆刷 \(Int(viewModel.aiMaskBrushSize))px")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Slider(
+                        value: Binding(
+                            get: { Double(viewModel.aiMaskBrushSize) },
+                            set: { viewModel.aiMaskBrushSize = CGFloat($0) }
+                        ),
+                        in: 8...80,
+                        step: 2
+                    )
+                    .frame(width: 90)
+                    .controlSize(.mini)
+
+                    Button("NPU 偵測人物") { viewModel.detectPersonWithNPU() }
+                        .controlSize(.mini)
+                    Button("清除遮罩") {
+                        viewModel.aiMaskStrokes.removeAll()
+                        viewModel.aiMaskBox = nil
+                    }
+                    .controlSize(.mini)
+                    Button("預覽移除") { viewModel.applyAIInpaint() }
+                        .controlSize(.mini)
+                        .buttonStyle(.borderedProminent)
+                        .disabled((viewModel.aiMaskStrokes.isEmpty && viewModel.aiMaskBox == nil) || viewModel.isRunningAITask)
+                }
+
+            case .denoise:
+                HStack(spacing: 8) {
+                    Text("強度 \(Int(viewModel.aiDenoiseStrength * 100))%")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Slider(value: $viewModel.aiDenoiseStrength, in: 0.0...1.0, step: 0.05)
+                        .frame(width: 110)
+                        .controlSize(.mini)
+                        .onChange(of: viewModel.aiDenoiseStrength) { _, _ in
+                            viewModel.applyAIDenoise()
+                        }
+                    Button("預覽降噪") { viewModel.applyAIDenoise() }
+                        .controlSize(.mini)
+                        .buttonStyle(.bordered)
+                        .disabled(viewModel.isRunningAITask || viewModel.primaryPhoto == nil)
+                }
+
+            case .outpaint:
+                Button("預覽 AI 擴圖 (+12%)") { viewModel.applyAIOutpaint() }
+                    .controlSize(.mini)
+                    .buttonStyle(.bordered)
+                    .disabled(viewModel.isRunningAITask || viewModel.primaryPhoto == nil)
+
+            case .styleTransfer:
+                HStack(spacing: 8) {
+                    Picker("風格", selection: $viewModel.selectedAIStyleLook) {
+                        ForEach(MasterLook.allCases) { look in
+                            Text(look.rawValue).tag(look)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .controlSize(.mini)
+                    .frame(width: 120)
+                    .onChange(of: viewModel.selectedAIStyleLook) { _, _ in
+                        viewModel.applyAIStyleTransfer()
+                    }
+                    Button("預覽風格") { viewModel.applyAIStyleTransfer() }
+                        .controlSize(.mini)
+                        .buttonStyle(.bordered)
+                        .disabled(viewModel.isRunningAITask || viewModel.primaryPhoto == nil)
+                }
+
+            case .colorMatch:
+                HStack(spacing: 8) {
+                    Menu {
+                        ForEach(viewModel.filteredPhotos.filter { $0.id != viewModel.primaryPhotoID }) { candidate in
+                            Button(candidate.fileName) {
+                                viewModel.setAsReference(candidate.id)
+                            }
+                        }
+                    } label: {
+                        Text(viewModel.referencePhoto.map { "參考：\($0.fileName)" } ?? "選擇參考照片...")
+                            .font(.caption2)
+                            .lineLimit(1)
+                    }
+                    .controlSize(.mini)
+                    .frame(maxWidth: 150)
+
+                    Text("強度 \(Int(viewModel.colorMatchStrength * 100))%")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Slider(value: $viewModel.colorMatchStrength, in: 0.0...1.0, step: 0.05)
+                        .frame(width: 85)
+                        .controlSize(.mini)
+                        .onChange(of: viewModel.colorMatchStrength) { _, _ in
+                            if viewModel.hasStagedAIEdits, viewModel.referencePhoto != nil {
+                                viewModel.applyColorMatch()
+                            }
+                        }
+                    Toggle("保留亮度", isOn: $viewModel.colorMatchPreserveLuminance)
+                        .controlSize(.mini)
+                        .font(.caption2)
+                        .onChange(of: viewModel.colorMatchPreserveLuminance) { _, _ in
+                            if viewModel.hasStagedAIEdits, viewModel.referencePhoto != nil {
+                                viewModel.applyColorMatch()
+                            }
+                        }
+                    Button(viewModel.isMeasuringColorMatch ? "分析中..." : "預覽匹配") {
+                        viewModel.applyColorMatch()
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.bordered)
+                    .disabled(
+                        viewModel.referencePhoto == nil
+                            || viewModel.referencePhotoID == viewModel.primaryPhotoID
+                            || viewModel.primaryPhoto == nil
+                            || viewModel.isMeasuringColorMatch
+                    )
+                }
+
+            case .none:
+                EmptyView()
+            }
+
+            Spacer(minLength: 4)
+
+            if viewModel.hasStagedAIEdits {
+                Text(viewModel.stagedAIActionLabels.joined(separator: " + "))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Button("確認套用") { viewModel.commitStagedAIEdits() }
+                    .controlSize(.mini)
+                    .buttonStyle(.borderedProminent)
+                Button("取消") { viewModel.cancelStagedAIEdits() }
+                    .controlSize(.mini)
+                    .buttonStyle(.bordered)
+            }
+
+            Button {
+                viewModel.activeAITool = .none
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("關閉 AI 工具列")
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(.regularMaterial)
+    }
+
+    private func iconForTool(_ mode: AIToolMode) -> String {
+        switch mode {
+        case .none: return "sparkles"
+        case .inpaint: return "eraser"
+        case .denoise: return "sparkles"
+        case .outpaint: return "arrow.up.left.and.arrow.down.right"
+        case .styleTransfer: return "paintpalette"
+        case .colorMatch: return "eyedropper.halffull"
+        }
+    }
+}
+
+struct ToastHUDView: View {
+    let message: String?
+    let icon: String?
+
+    var body: some View {
+        Group {
+            if let message, !message.isEmpty {
+                HStack(spacing: 7) {
+                    if let icon, !icon.isEmpty {
+                        Image(systemName: icon)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.primary)
+                    }
+                    Text(message)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .stroke(Color.white.opacity(0.18), lineWidth: 0.75)
+                )
+                .shadow(color: .black.opacity(0.28), radius: 10, x: 0, y: 4)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.28, dampingFraction: 0.85), value: message)
+        .allowsHitTesting(false)
     }
 }
 
@@ -700,6 +926,8 @@ struct FilmstripCell: View {
     let isSelected: Bool
     let isPrimary: Bool
     let isReference: Bool
+    let hasToneColorStyle: Bool
+    let hasGeometryCrop: Bool
 
     var body: some View {
         VStack(spacing: 4) {
@@ -731,6 +959,35 @@ struct FilmstripCell: View {
                         .padding(4)
                 }
             }
+            .overlay(alignment: .topLeading) {
+                if hasToneColorStyle || hasGeometryCrop {
+                    HStack(spacing: 3) {
+                        if hasToneColorStyle {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 4.5)
+                                .padding(.vertical, 2.5)
+                                .background(Color.orange.opacity(0.92), in: Capsule())
+                                .shadow(color: .black.opacity(0.45), radius: 1.5, x: 0, y: 1)
+                                .help(L("已調整風格／光影／色彩", "Tone, Color, or Style Adjusted"))
+                                .accessibilityLabel(L("已調整風格／光影／色彩", "Tone, Color, or Style Adjusted"))
+                        }
+                        if hasGeometryCrop {
+                            Image(systemName: "crop.rotate")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 4.5)
+                                .padding(.vertical, 2.5)
+                                .background(Color.cyan.opacity(0.92), in: Capsule())
+                                .shadow(color: .black.opacity(0.45), radius: 1.5, x: 0, y: 1)
+                                .help(L("已調整裁切／空間校正", "Crop or Geometry Adjusted"))
+                                .accessibilityLabel(L("已調整裁切／空間校正", "Crop or Geometry Adjusted"))
+                        }
+                    }
+                    .padding(4)
+                }
+            }
             .clipShape(RoundedRectangle(cornerRadius: 5))
             .overlay(
                 RoundedRectangle(cornerRadius: 5)
@@ -756,29 +1013,388 @@ struct FilmstripCell: View {
     }
 }
 
+struct ToolbarStarFilterView: View {
+    @Bindable var viewModel: LibraryViewModel
+
+    var body: some View {
+        HStack(spacing: 3) {
+            ForEach(0...5, id: \.self) { star in
+                let isSelected = viewModel.minimumRating == star
+                Button {
+                    viewModel.minimumRating = star
+                } label: {
+                    Text(star == 0 ? L("全部", "All") : "★\(star)+")
+                        .font(.system(size: 10, weight: isSelected ? .semibold : .regular))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(isSelected ? Color.accentColor : Color.clear, in: Capsule())
+                        .foregroundStyle(isSelected ? Color.white : Color.primary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            Divider()
+                .frame(height: 11)
+                .padding(.horizontal, 2)
+
+            Text("\(viewModel.filteredPhotos.count)/\(viewModel.photos.count)")
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .padding(.trailing, 2)
+        }
+        .padding(.horizontal, 7)
+        .frame(height: 24)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.75), in: Capsule())
+        .overlay(
+            Capsule()
+                .stroke(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.6)
+        )
+        .help(L("依星等篩選照片（顯示 \(viewModel.filteredPhotos.count) / \(viewModel.photos.count) 張）", "Filter photos by star rating (showing \(viewModel.filteredPhotos.count) / \(viewModel.photos.count))"))
+    }
+}
+
+struct ToolbarPerfMonitorView: View {
+    private let monitor = SystemPerformanceMonitor.shared
+
+    private var cpuFraction: Double {
+        min(1.0, max(0.0, monitor.cpuPercent / 100.0))
+    }
+
+    private var gpuFraction: Double {
+        min(1.0, max(0.0, monitor.gpuPercent / 100.0))
+    }
+
+    private var npuFraction: Double {
+        if monitor.npuActive { return 1.0 }
+        if monitor.npuPercent > 1.0 { return min(1.0, max(0.45, monitor.npuPercent / 100.0)) }
+        return 0.06
+    }
+
+    private var totalMemoryGB: Double {
+        Double(ProcessInfo.processInfo.physicalMemory) / (1024.0 * 1024.0 * 1024.0)
+    }
+
+    private var memFraction: Double {
+        let physical = Double(ProcessInfo.processInfo.physicalMemory)
+        guard physical > 0 else { return 0.0 }
+        return min(1.0, max(0.0, (monitor.memoryMB * 1024.0 * 1024.0) / physical))
+    }
+
+    private var memPercent: Double {
+        memFraction * 100.0
+    }
+
+    private var cpuColor: Color {
+        if monitor.cpuPercent > 75 { return .red }
+        if monitor.cpuPercent >= 40 { return .orange }
+        return .green
+    }
+
+    private var gpuColor: Color {
+        if monitor.gpuPercent > 75 { return .red }
+        if monitor.gpuPercent >= 40 { return .orange }
+        return .cyan
+    }
+
+    private var npuColor: Color {
+        (monitor.npuActive || monitor.npuPercent > 1.0) ? .purple : Color.purple.opacity(0.55)
+    }
+
+    private var memColor: Color {
+        if memPercent > 75 { return .red }
+        if memPercent >= 40 { return .orange }
+        return .mint
+    }
+
+    var body: some View {
+        HStack(spacing: 7) {
+            metricBar(label: "CPU", fraction: cpuFraction, color: cpuColor)
+            metricBar(label: "GPU", fraction: gpuFraction, color: gpuColor)
+            metricBar(label: "NPU", fraction: npuFraction, color: npuColor)
+            metricBar(label: "MEM", fraction: memFraction, color: memColor, suffix: String(format: "%.0f%%", memPercent))
+
+            Divider()
+                .frame(height: 11)
+
+            Text(String(format: "%.0fms", monitor.lastRenderMs))
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 9)
+        .frame(height: 24)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.75), in: Capsule())
+        .overlay(
+            Capsule()
+                .stroke(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.6)
+        )
+        .help(
+            String(
+                format: "CPU %.1f%% · GPU (%@) %.0f%% (%.0f MB VRAM) · NPU %@ · Memory %.0f MB / %.0f GB (%.1f%%) · Render %.1f ms",
+                monitor.cpuPercent,
+                monitor.gpuName,
+                monitor.gpuPercent,
+                monitor.gpuAllocatedMB,
+                monitor.npuStatus,
+                monitor.memoryMB,
+                totalMemoryGB,
+                memPercent,
+                monitor.lastRenderMs
+            )
+        )
+    }
+
+    @ViewBuilder
+    private func metricBar(label: String, fraction: Double, color: Color, suffix: String? = nil) -> some View {
+        let clamped = min(1.0, max(0.0, fraction))
+        let barWidth: CGFloat = 34
+        let barHeight: CGFloat = 6
+
+        HStack(spacing: 3.5) {
+            Text(label)
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.primary.opacity(0.14))
+                    .frame(width: barWidth, height: barHeight)
+
+                Capsule()
+                    .fill(color)
+                    .frame(width: max(2.5, barWidth * CGFloat(clamped)), height: barHeight)
+            }
+            .animation(.easeOut(duration: 0.25), value: clamped)
+
+            if let suffix {
+                Text(suffix)
+                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(color)
+            }
+        }
+    }
+}
+
+struct ExpandedCaptionMetadataPanel: View {
+    let photo: PhotoAsset
+    let fileSizeText: String?
+    @Binding var caption: String
+    let editSummary: [String]
+    let onCollapse: () -> Void
+
+    private static let captureDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        f.locale = Locale(identifier: "en_US_POSIX")
+        return f
+    }()
+
+    private var fileFormatLabel: String {
+        let ext = (photo.fileName as NSString).pathExtension.uppercased()
+        return ext.isEmpty ? "RAW" : ext
+    }
+
+    private var exposureLine: String {
+        var parts: [String] = []
+        if let focal = photo.focalLength {
+            parts.append(String(format: "%.0fmm", focal))
+        }
+        if let aperture = photo.aperture {
+            parts.append(String(format: "f/%.1f", aperture))
+        }
+        if let shutter = photo.shutterSpeed {
+            parts.append(shutter)
+        }
+        if let iso = photo.iso {
+            parts.append("ISO \(iso)")
+        }
+        return parts.isEmpty ? "—" : parts.joined(separator: " · ")
+    }
+
+    private var dimensionsLabel: String {
+        (photo.width > 0 && photo.height > 0) ? "\(photo.width)×\(photo.height)" : "—"
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Divider()
+            GeometryReader { geo in
+                let totalW = max(360, geo.size.width - 24 - 18) // horizontal padding + 2 dividers/spacings
+                let leftW = totalW * 0.27
+                let midW = totalW * 0.46
+                let rightW = totalW * 0.27
+
+                HStack(alignment: .top, spacing: 8) {
+                    // Left Column (27%): Metadata
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 5) {
+                            Text(Self.captureDateFormatter.string(from: photo.captureDate))
+                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Text(fileFormatLabel)
+                                .font(.system(size: 9, weight: .bold))
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 3))
+                                .foregroundStyle(Color.accentColor)
+                            if let fileSizeText {
+                                Text(fileSizeText)
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 0)
+                        }
+
+                        Text([photo.cameraModel ?? "Canon EOS R5", photo.lensModel].compactMap { $0 }.joined(separator: " · "))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        HStack(spacing: 4) {
+                            Text(exposureLine)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.primary.opacity(0.9))
+                                .lineLimit(1)
+                            Spacer(minLength: 2)
+                            Text(dimensionsLabel)
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .frame(width: leftW, alignment: .leading)
+
+                    Divider()
+
+                    // Middle Column (46%): 3-line Photo Caption Editor
+                    ZStack(alignment: .topLeading) {
+                        TextEditor(text: $caption)
+                            .font(.system(size: 12))
+                            .scrollContentBackground(.hidden)
+                            .padding(.leading, 6)
+                            .padding(.trailing, 22)
+                            .padding(.vertical, 4)
+
+                        if caption.isEmpty {
+                            Text(L("輸入照片說明（匯出時將寫入 IPTC / EXIF Metadata）...", "Enter photo caption (embedded into IPTC / EXIF metadata on export)..."))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.tertiary)
+                                .padding(.leading, 11)
+                                .padding(.trailing, 24)
+                                .padding(.vertical, 5)
+                                .allowsHitTesting(false)
+                        }
+
+                        HStack {
+                            Spacer()
+                            Button(action: onCollapse) {
+                                Image(systemName: "chevron.down.circle.fill")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .padding(5)
+                            .help(L("收合回單條精簡版（雙擊照片亦可切換）", "Collapse to compact bar (or double-click photo)"))
+                        }
+                    }
+                    .frame(width: midW, height: 64)
+                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color.accentColor.opacity(0.45), lineWidth: 1)
+                    )
+
+                    Divider()
+
+                    // Right Column (27%): Edit Parameters Summary
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(L("編輯參數", "Edit Parameters"))
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+
+                        if editSummary.isEmpty {
+                            Text(L("尚未編輯", "No Edits"))
+                                .font(.system(size: 11))
+                                .foregroundStyle(.tertiary)
+                                .padding(.top, 2)
+                        } else {
+                            ScrollView(.vertical, showsIndicators: false) {
+                                Text(editSummary.joined(separator: " · "))
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(.primary.opacity(0.9))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    .frame(width: rightW, alignment: .leading)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+            }
+            .frame(height: 78)
+            .background(.bar)
+        }
+    }
+}
+
+struct PhotoCaptionEditorBar: View {
+    @Binding var text: String
+    let width: CGFloat
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            TextEditor(text: $text)
+                .font(.system(size: 12))
+                .scrollContentBackground(.hidden)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+
+            if text.isEmpty {
+                Text(L("輸入照片說明（匯出時將寫入 IPTC / EXIF Metadata）...", "Enter photo caption (embedded into IPTC / EXIF metadata on export)..."))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.tertiary)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5)
+                    .allowsHitTesting(false)
+            }
+        }
+        .frame(width: width, height: 58)
+        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(Color.accentColor.opacity(0.45), lineWidth: 1)
+        )
+    }
+}
+
 struct DebugMonitorPanel: View {
+    var compact: Bool = false
     private let monitor = SystemPerformanceMonitor.shared
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: compact ? 3 : 6) {
             HStack {
                 Text("CPU (App)")
-                    .font(.caption2)
+                    .font(compact ? .system(size: 9) : .caption2)
                     .foregroundStyle(.secondary)
                 Spacer()
                 Text(String(format: "%.1f %%", monitor.cpuPercent))
-                    .font(.caption2.monospacedDigit().bold())
+                    .font((compact ? Font.system(size: 9) : .caption2).monospacedDigit().bold())
             }
             ProgressView(value: min(1.0, monitor.cpuPercent / 100.0))
                 .controlSize(.mini)
 
             HStack {
                 Text("GPU (\(monitor.gpuName))")
-                    .font(.caption2)
+                    .font(compact ? .system(size: 9) : .caption2)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 Spacer()
                 Text(String(format: "%.0f %% • %.0f MB", monitor.gpuPercent, monitor.gpuAllocatedMB))
-                    .font(.caption2.monospacedDigit().bold())
+                    .font((compact ? Font.system(size: 9) : .caption2).monospacedDigit().bold())
             }
             ProgressView(value: min(1.0, monitor.gpuPercent / 100.0))
                 .tint(.green)
@@ -786,29 +1402,31 @@ struct DebugMonitorPanel: View {
 
             HStack {
                 Text("NPU (ANE)")
-                    .font(.caption2)
+                    .font(compact ? .system(size: 9) : .caption2)
                     .foregroundStyle(.secondary)
                 Spacer()
                 Text(String(format: "%.0f %% • %@", monitor.npuPercent, monitor.npuStatus))
-                    .font(.caption2.monospacedDigit().bold())
+                    .font((compact ? Font.system(size: 9) : .caption2).monospacedDigit().bold())
                     .lineLimit(1)
             }
             ProgressView(value: min(1.0, monitor.npuPercent / 100.0))
                 .tint(.purple)
                 .controlSize(.mini)
 
-            Divider()
+            if !compact {
+                Divider()
+            }
 
             HStack {
-                Text("記憶體 / 渲染耗時")
-                    .font(.caption2)
+                Text("記憶體 / 渲染")
+                    .font(compact ? .system(size: 9) : .caption2)
                     .foregroundStyle(.secondary)
                 Spacer()
                 Text(String(format: "%.0f MB • %.1f ms", monitor.memoryMB, monitor.lastRenderMs))
-                    .font(.caption2.monospacedDigit())
+                    .font((compact ? Font.system(size: 9) : .caption2).monospacedDigit())
             }
         }
-        .padding(8)
+        .padding(compact ? 5 : 8)
         .background(Color.black.opacity(0.22), in: RoundedRectangle(cornerRadius: 6))
     }
 }
@@ -856,5 +1474,59 @@ final class HorizontalFilmstripScrollNSView: NSView {
 
     deinit {
         if let monitor { NSEvent.removeMonitor(monitor) }
+    }
+}
+
+/// Unified left-click handler for filmstrip cells:
+/// - Plain click -> select single photo (sets anchor)
+/// - Shift+Click -> range select from anchor to clicked photo
+/// - Cmd+Click / Ctrl+Click -> toggle individual selection without opening context menu
+/// Right-click passes through untouched so SwiftUI's `.contextMenu` opens cleanly.
+struct FilmstripClickOverlay: NSViewRepresentable {
+    var onPlainClick: () -> Void
+    var onShiftClick: () -> Void
+    var onToggleClick: () -> Void
+
+    func makeNSView(context: Context) -> FilmstripClickNSView {
+        let view = FilmstripClickNSView()
+        view.onPlainClick = onPlainClick
+        view.onShiftClick = onShiftClick
+        view.onToggleClick = onToggleClick
+        return view
+    }
+
+    func updateNSView(_ nsView: FilmstripClickNSView, context: Context) {
+        nsView.onPlainClick = onPlainClick
+        nsView.onShiftClick = onShiftClick
+        nsView.onToggleClick = onToggleClick
+    }
+}
+
+final class FilmstripClickNSView: NSView {
+    var onPlainClick: (() -> Void)?
+    var onShiftClick: (() -> Void)?
+    var onToggleClick: (() -> Void)?
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let event = NSApp.currentEvent,
+              event.type == .leftMouseDown else {
+            return nil
+        }
+        return super.hitTest(point)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags.contains(.shift) {
+            onShiftClick?()
+        } else if flags.contains(.command) || flags.contains(.control) {
+            onToggleClick?()
+        } else {
+            onPlainClick?()
+        }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        nil
     }
 }

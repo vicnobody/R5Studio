@@ -1,7 +1,13 @@
 import SwiftUI
 
+enum DevelopInspectorLayoutMode {
+    case singleColumn
+    case dualScreenSpread
+}
+
 struct DevelopInspectorView: View {
     @Bindable var viewModel: LibraryViewModel
+    var layoutMode: DevelopInspectorLayoutMode = .singleColumn
 
     @State private var expandLooks = true
     @State private var expandLight = true
@@ -10,42 +16,83 @@ struct DevelopInspectorView: View {
     @State private var expandDetail = false
     @State private var expandHDR = false
     @State private var expandGeometry = false
-    @State private var expandMetadata = false
-    @State private var expandHistory = false
+    @State private var showPastePopover = false
+    @State private var showSyncPopover = false
 
     var body: some View {
+        switch layoutMode {
+        case .singleColumn:
+            singleColumnBody
+        case .dualScreenSpread:
+            dualScreenSpreadBody
+        }
+    }
+
+    private var singleColumnBody: some View {
         ScrollView {
             if let photo = viewModel.primaryPhoto {
-                VStack(alignment: .leading, spacing: 12) {
-                    headerSection(photo: photo)
+                VStack(alignment: .leading, spacing: 10) {
+                    headerSection()
                     HistogramView(histogram: viewModel.histogram)
 
                     Divider()
 
-                    DisclosureGroup("色調風格與自動調整", isExpanded: $expandLooks) {
-                        looksSection(selectedLook: photo.edits.selectedLook)
-                            .padding(.top, 8)
+                    CollapsibleInspectorSection(
+                        title: L("色調風格與自動調整", "Looks & Auto Adjust"),
+                        isExpanded: $expandLooks,
+                        headerActions: {
+                            SectionHeaderActions(
+                                onAuto: { viewModel.applyAutoTone() },
+                                onReset: { viewModel.resetLookAndTone() }
+                            )
+                        }
+                    ) {
+                        looksSection()
                     }
 
                     Divider()
 
-                    DisclosureGroup("光影 (Light)", isExpanded: $expandLight) {
+                    CollapsibleInspectorSection(
+                        title: L("光影 (Light)", "Light"),
+                        isExpanded: $expandLight,
+                        headerActions: {
+                            SectionHeaderActions(
+                                onAuto: { viewModel.autoLight() },
+                                onReset: { viewModel.resetLight() }
+                            )
+                        }
+                    ) {
                         lightSection()
-                            .padding(.top, 8)
                     }
 
                     Divider()
 
-                    DisclosureGroup("色彩 (Color)", isExpanded: $expandColor) {
+                    CollapsibleInspectorSection(
+                        title: L("色彩 (Color)", "Color"),
+                        isExpanded: $expandColor,
+                        headerActions: {
+                            SectionHeaderActions(
+                                onAuto: { viewModel.autoColor() },
+                                onReset: { viewModel.resetColor() }
+                            )
+                        }
+                    ) {
                         colorSection()
-                            .padding(.top, 8)
                     }
 
                     Divider()
 
-                    DisclosureGroup("色階與 RGB 曲線", isExpanded: $expandCurveLevels) {
+                    CollapsibleInspectorSection(
+                        title: L("色階與 RGB 曲線", "Levels & RGB Curves"),
+                        isExpanded: $expandCurveLevels,
+                        headerActions: {
+                            SectionHeaderActions(
+                                onAuto: { viewModel.autoLevels() },
+                                onReset: { viewModel.resetLevelsAndCurve() }
+                            )
+                        }
+                    ) {
                         VStack(alignment: .leading, spacing: 12) {
-                            SectionActionRow(onAuto: { viewModel.autoLevels() }, onReset: { viewModel.resetLevelsAndCurve() })
                             levelsSection()
                             ToneCurveView(
                                 masterPoints: binding(\.curvePoints),
@@ -54,45 +101,56 @@ struct DevelopInspectorView: View {
                                 bluePoints: binding(\.curveBlue)
                             )
                         }
-                        .padding(.top, 8)
                     }
 
                     Divider()
 
-                    DisclosureGroup("細節與銳利度", isExpanded: $expandDetail) {
+                    CollapsibleInspectorSection(
+                        title: L("細節與銳利度", "Detail & Sharpness"),
+                        isExpanded: $expandDetail,
+                        headerActions: {
+                            SectionHeaderActions(
+                                onAuto: { viewModel.autoDetail() },
+                                onReset: { viewModel.resetDetail() }
+                            )
+                        }
+                    ) {
                         detailSection()
-                            .padding(.top, 8)
                     }
 
                     Divider()
 
-                    DisclosureGroup("HDR 動態範圍", isExpanded: $expandHDR) {
+                    CollapsibleInspectorSection(
+                        title: L("HDR 動態範圍", "HDR Dynamic Range"),
+                        isExpanded: $expandHDR,
+                        headerActions: {
+                            SectionHeaderActions(
+                                onAuto: nil,
+                                onReset: { viewModel.resetHDR() }
+                            )
+                        }
+                    ) {
                         hdrSection()
-                            .padding(.top, 8)
                     }
 
                     Divider()
 
-                    DisclosureGroup("空間校正、旋轉與裁切", isExpanded: $expandGeometry) {
-                        geometrySection(edits: photo.edits)
-                            .padding(.top, 8)
-                    }
-
-                    Divider()
-
-                    DisclosureGroup("照片資訊 (Metadata)", isExpanded: $expandMetadata) {
-                        metadataSection(photo: photo)
-                            .padding(.top, 8)
-                    }
-
-                    Divider()
-
-                    DisclosureGroup("編輯步驟圖譜 (History Graph)", isExpanded: $expandHistory) {
-                        historySection(photoID: photo.id)
-                            .padding(.top, 8)
+                    CollapsibleInspectorSection(
+                        title: L("空間校正、旋轉與裁切", "Geometry, Rotate & Crop"),
+                        isExpanded: $expandGeometry,
+                        headerActions: {
+                            SectionHeaderActions(
+                                autoTitle: viewModel.isComputingAutoGeometry ? L("分析中", "...") : L("自動", "Auto"),
+                                autoDisabled: viewModel.isComputingAutoGeometry || viewModel.primaryPhoto == nil,
+                                onAuto: { viewModel.applyAutoGeometry() },
+                                onReset: { viewModel.resetGeometry() }
+                            )
+                        }
+                    ) {
+                        geometrySection(photo: photo)
                     }
                 }
-                .padding(14)
+                .padding(10)
             } else {
                 ContentUnavailableView(
                     "未選取照片",
@@ -102,164 +160,331 @@ struct DevelopInspectorView: View {
                 .padding(.top, 60)
             }
         }
-        .frame(minWidth: 290, idealWidth: 320, maxWidth: 360)
+        .frame(minWidth: 210, idealWidth: 245, maxWidth: 420)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private var dualScreenSpreadBody: some View {
+        GeometryReader { geo in
+            let isTight = geo.size.height < 690
+            let colSpacing: CGFloat = isTight ? 6 : 8
+            let pad: CGFloat = isTight ? 6 : 10
+            let usableW = max(600, geo.size.width - pad * 2 - colSpacing * 2)
+            let col1W = usableW * 0.35
+            let col2W = usableW * 0.33
+            let col3W = usableW * 0.32
+
+            if let photo = viewModel.primaryPhoto {
+                HStack(alignment: .top, spacing: colSpacing) {
+                    // Column 1: Header, Histogram, 2x5 Style Grid, Levels & Tone Curve
+                    VStack(alignment: .leading, spacing: isTight ? 5 : 7) {
+                        headerSection(compact: true)
+                        HistogramView(histogram: viewModel.histogram)
+
+                        CompactSectionCard(
+                            title: L("色調風格與自動調整", "Looks & Auto Adjust"),
+                            compact: isTight,
+                            headerActions: {
+                                SectionHeaderActions(
+                                    onAuto: { viewModel.applyAutoTone() },
+                                    onReset: { viewModel.resetLookAndTone() }
+                                )
+                            }
+                        ) {
+                            looksSection(compact: true)
+                        }
+
+                        CompactSectionCard(
+                            title: L("色階與 RGB 曲線", "Levels & RGB Curves"),
+                            compact: isTight,
+                            headerActions: {
+                                SectionHeaderActions(
+                                    onAuto: { viewModel.autoLevels() },
+                                    onReset: { viewModel.resetLevelsAndCurve() }
+                                )
+                            }
+                        ) {
+                            VStack(alignment: .leading, spacing: isTight ? 4 : 6) {
+                                levelsSection(compact: true)
+                                ToneCurveView(
+                                    masterPoints: binding(\.curvePoints),
+                                    redPoints: binding(\.curveRed),
+                                    greenPoints: binding(\.curveGreen),
+                                    bluePoints: binding(\.curveBlue)
+                                )
+                            }
+                        }
+
+                        Spacer(minLength: 0)
+                    }
+                    .frame(width: col1W, alignment: .topLeading)
+
+                    // Column 2: Light, Color, Detail & HDR
+                    VStack(alignment: .leading, spacing: isTight ? 5 : 7) {
+                        CompactSectionCard(
+                            title: L("光影 (Light)", "Light"),
+                            compact: isTight,
+                            headerActions: {
+                                SectionHeaderActions(
+                                    onAuto: { viewModel.autoLight() },
+                                    onReset: { viewModel.resetLight() }
+                                )
+                            }
+                        ) {
+                            lightSection(compact: true)
+                        }
+
+                        CompactSectionCard(
+                            title: L("色彩 (Color)", "Color"),
+                            compact: isTight,
+                            headerActions: {
+                                SectionHeaderActions(
+                                    onAuto: { viewModel.autoColor() },
+                                    onReset: { viewModel.resetColor() }
+                                )
+                            }
+                        ) {
+                            colorSection(compact: true)
+                        }
+
+                        CompactSectionCard(
+                            title: L("細節與 HDR", "Detail & HDR"),
+                            compact: isTight,
+                            headerActions: {
+                                SectionHeaderActions(
+                                    onAuto: { viewModel.autoDetail() },
+                                    onReset: {
+                                        viewModel.resetDetail()
+                                        viewModel.resetHDR()
+                                    }
+                                )
+                            }
+                        ) {
+                            VStack(alignment: .leading, spacing: isTight ? 4 : 6) {
+                                detailSection(compact: true)
+                                Divider()
+                                hdrSection(compact: true)
+                            }
+                        }
+
+                        Spacer(minLength: 0)
+                    }
+                    .frame(width: col2W, alignment: .topLeading)
+
+                    // Column 3: Geometry
+                    VStack(alignment: .leading, spacing: isTight ? 5 : 7) {
+                        CompactSectionCard(
+                            title: L("空間校正、旋轉與裁切", "Geometry, Rotate & Crop"),
+                            compact: isTight,
+                            headerActions: {
+                                SectionHeaderActions(
+                                    autoTitle: viewModel.isComputingAutoGeometry ? L("分析中", "...") : L("自動", "Auto"),
+                                    autoDisabled: viewModel.isComputingAutoGeometry || viewModel.primaryPhoto == nil,
+                                    onAuto: { viewModel.applyAutoGeometry() },
+                                    onReset: { viewModel.resetGeometry() }
+                                )
+                            }
+                        ) {
+                            geometrySection(photo: photo, compact: true)
+                        }
+
+                        Spacer(minLength: 0)
+                    }
+                    .frame(width: col3W, alignment: .topLeading)
+                }
+                .padding(pad)
+                .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+            } else {
+                ContentUnavailableView(
+                    "未選取照片",
+                    systemImage: "photo.on.rectangle.angled",
+                    description: Text("請從上方「檔案」選單匯入 Canon R5 RAW 照片")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
     @ViewBuilder
-    private func headerSection(photo: PhotoAsset) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(photo.fileName)
-                    .font(.headline)
-                    .lineLimit(1)
-                Spacer()
-                Button("重設全部") {
-                    viewModel.resetPrimaryEdits()
+    private func headerSection(compact: Bool = false) -> some View {
+        HStack(spacing: 4) {
+            Button(L("複製", "Copy")) {
+                viewModel.copyEditsFromPrimary()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .lineLimit(1)
+            .help(L("複製目前照片的編輯參數", "Copy current photo edits"))
+
+            if viewModel.copiedEdits != nil {
+                Button(L("貼上", "Paste")) {
+                    showPastePopover = true
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-
-            HStack(spacing: 4) {
-                Text("星等")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                ForEach(1...5, id: \.self) { star in
-                    Button {
-                        viewModel.setRating(photo.rating == star ? 0 : star)
-                    } label: {
-                        Image(systemName: star <= photo.rating ? "star.fill" : "star")
-                            .foregroundStyle(star <= photo.rating ? .yellow : .secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-
-            HStack(spacing: 6) {
-                Button("複製參數") {
-                    viewModel.copyEditsFromPrimary()
-                }
-                .controlSize(.small)
-
-                Button("貼上") {
-                    viewModel.pasteEditsToSelected()
-                }
-                .controlSize(.small)
-                .disabled(viewModel.copiedEdits == nil)
-
-                Button("批次同步 (\(viewModel.selectedPhotoIDs.count))") {
-                    viewModel.syncPrimaryEditsToSelected()
-                }
-                .controlSize(.small)
-                .buttonStyle(.borderedProminent)
-                .disabled(viewModel.selectedPhotoIDs.count < 2)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func looksSection(selectedLook: MasterLook?) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
-                ForEach(MasterLook.allCases) { look in
-                    if selectedLook == look {
-                        Button(look.rawValue) {
-                            viewModel.applyMasterLook(look)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .frame(maxWidth: .infinity)
-                    } else {
-                        Button(look.rawValue) {
-                            viewModel.applyMasterLook(look)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .frame(maxWidth: .infinity)
-                    }
-                }
-                Button("自動曝光 (Vic)") {
-                    viewModel.applyAutoTone()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .frame(maxWidth: .infinity)
-            }
-
-            HStack {
-                Spacer()
-                Button("重設風格與色調") {
-                    viewModel.resetLookAndTone()
-                }
                 .controlSize(.mini)
+                .lineLimit(1)
+                .help(L("選擇要貼上的參數分類並套用至所選照片", "Choose edit categories to paste to selected photos"))
+                .popover(isPresented: $showPastePopover, arrowEdge: .bottom) {
+                    SelectiveSyncPopover(
+                        title: L("選擇性貼上參數", "Selective Paste"),
+                        options: $viewModel.syncOptions,
+                        targetCount: max(1, viewModel.selectedPhotoIDs.count)
+                    ) {
+                        viewModel.pasteEditsToSelected()
+                        showPastePopover = false
+                    }
+                }
+            }
+
+            if viewModel.selectedPhotoIDs.count > 1 {
+                Button(L("同步 (\(viewModel.selectedPhotoIDs.count))", "Sync (\(viewModel.selectedPhotoIDs.count))")) {
+                    showSyncPopover = true
+                }
                 .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .lineLimit(1)
+                .help(L("選擇要同步的參數分類並批次套用至所有已選照片", "Choose edit categories to sync to all selected photos"))
+                .popover(isPresented: $showSyncPopover, arrowEdge: .bottom) {
+                    SelectiveSyncPopover(
+                        title: L("選擇性批次同步", "Selective Batch Sync"),
+                        options: $viewModel.syncOptions,
+                        targetCount: viewModel.selectedPhotoIDs.count
+                    ) {
+                        viewModel.syncPrimaryEditsToSelected()
+                        showSyncPopover = false
+                    }
+                }
+            }
+
+            Spacer(minLength: 2)
+
+            Button(L("重設全部", "Reset All")) {
+                viewModel.resetPrimaryEdits()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .lineLimit(1)
+        }
+    }
+
+    @ViewBuilder
+    private func looksSection(compact: Bool = false) -> some View {
+        let columns = [
+            GridItem(.flexible(), spacing: 4),
+            GridItem(.flexible(), spacing: 4)
+        ]
+        let activeID = viewModel.activeStyleButtonID
+        let lang = AppLanguageManager.shared.language
+
+        LazyVGrid(columns: columns, spacing: 4) {
+            styleGridButton(title: L("無風格", "None"), isActive: activeID == "none", compact: compact) {
+                viewModel.resetLookAndTone()
+            }
+            styleGridButton(title: L("AI 建議", "AI Suggest"), isActive: activeID == "aiRecommend", compact: compact) {
+                viewModel.applyAIRecommendation()
+            }
+            ForEach(MasterLook.allCases) { look in
+                styleGridButton(
+                    title: look.localizedTitle(for: lang),
+                    isActive: activeID == look.rawValue,
+                    compact: compact
+                ) {
+                    viewModel.applyMasterLook(look)
+                }
             }
         }
     }
 
     @ViewBuilder
-    private func lightSection() -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            SectionActionRow(onAuto: { viewModel.autoLight() }, onReset: { viewModel.resetLight() })
+    private func styleGridButton(title: String, isActive: Bool, compact: Bool, action: @escaping () -> Void) -> some View {
+        let height: CGFloat = compact ? 22 : 26
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: compact ? 10 : 11, weight: isActive ? .semibold : .regular))
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .foregroundStyle(isActive ? Color.white : Color.primary)
+                .frame(maxWidth: .infinity, minHeight: height, maxHeight: height)
+                .padding(.horizontal, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 5)
+                        .fill(isActive ? Color.accentColor : Color(nsColor: .controlBackgroundColor))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5)
+                        .stroke(isActive ? Color.accentColor : Color(nsColor: .separatorColor).opacity(0.7), lineWidth: 0.8)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func lightSection(compact: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: compact ? 4 : 10) {
             GradientEditSlider(
                 title: "曝光 (EV)",
                 value: binding(\.exposure),
                 range: -4.0...4.0,
                 step: 0.05,
                 format: "%.2f",
-                gradient: [.black, .gray, .white]
+                gradient: [.black, .gray, .white],
+                compact: compact
             )
             GradientEditSlider(
                 title: "對比",
                 value: binding(\.contrast),
                 range: -1.0...1.0,
                 step: 0.02,
-                gradient: [Color(white: 0.45), Color(white: 0.2), .white]
+                gradient: [Color(white: 0.45), Color(white: 0.2), .white],
+                compact: compact
             )
             GradientEditSlider(
-                title: "亮部 (Highlights)",
+                title: "亮部 (亮 ← → 暗)",
                 value: binding(\.highlights),
                 range: -1.0...1.0,
                 step: 0.02,
-                gradient: [Color(white: 0.55), Color(white: 0.95)]
+                gradient: [Color(white: 0.98), Color(white: 0.72), Color(white: 0.42)],
+                compact: compact
             )
             GradientEditSlider(
-                title: "陰影 (Shadows)",
+                title: "暗部 (亮 ← → 暗)",
                 value: binding(\.shadows),
                 range: -1.0...1.0,
                 step: 0.02,
-                gradient: [.black, Color(white: 0.45)]
+                gradient: [Color(white: 0.58), Color(white: 0.28), .black],
+                compact: compact
             )
             GradientEditSlider(
                 title: "白色 (Whites)",
                 value: binding(\.whites),
                 range: -1.0...1.0,
                 step: 0.02,
-                gradient: [Color(white: 0.7), .white]
+                gradient: [Color(white: 0.7), .white],
+                compact: compact
             )
             GradientEditSlider(
                 title: "黑色 (Blacks)",
                 value: binding(\.blacks),
                 range: -1.0...1.0,
                 step: 0.02,
-                gradient: [.black, Color(white: 0.3)]
+                gradient: [.black, Color(white: 0.3)],
+                compact: compact
             )
         }
     }
 
     @ViewBuilder
-    private func colorSection() -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            SectionActionRow(onAuto: { viewModel.autoColor() }, onReset: { viewModel.resetColor() })
+    private func colorSection(compact: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: compact ? 4 : 10) {
             GradientEditSlider(
                 title: "色溫 (Temperature)",
                 value: binding(\.temperatureShift),
                 range: -2000...2000,
                 step: 25,
                 format: "%.0f K",
-                gradient: [.blue, Color(white: 0.85), .orange]
+                gradient: [.blue, Color(white: 0.85), .orange],
+                compact: compact
             )
             GradientEditSlider(
                 title: "色調 (Tint)",
@@ -267,34 +492,48 @@ struct DevelopInspectorView: View {
                 range: -150...150,
                 step: 2,
                 format: "%.0f",
-                gradient: [.green, Color(white: 0.85), .pink]
+                gradient: [.green, Color(white: 0.85), .pink],
+                compact: compact
             )
             GradientEditSlider(
                 title: "鮮豔度 (Vibrance)",
                 value: binding(\.vibrance),
                 range: -1.0...1.0,
                 step: 0.02,
-                gradient: [.gray, .teal, .orange]
+                gradient: [.gray, .teal, .orange],
+                compact: compact
             )
             GradientEditSlider(
                 title: "飽和度 (Saturation)",
                 value: binding(\.saturation),
                 range: -1.0...1.0,
                 step: 0.02,
-                gradient: [.gray, .red, .yellow, .green, .blue]
+                gradient: [.gray, .red, .yellow, .green, .blue],
+                compact: compact
+            )
+            GradientEditSlider(
+                title: L("色相旋轉 (Hue)", "Hue"),
+                value: binding(\.hueRotation),
+                range: -180.0...180.0,
+                step: 1.0,
+                format: "%+.0f°",
+                defaultValue: 0.0,
+                gradient: [.cyan, .blue, .purple, .pink, .red, .orange, .yellow, .green, .cyan],
+                compact: compact
             )
         }
     }
 
     @ViewBuilder
-    private func levelsSection() -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+    private func levelsSection(compact: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: compact ? 4 : 10) {
             GradientEditSlider(
                 title: "黑階 (Black Point)",
                 value: binding(\.levelsBlack),
                 range: 0.0...0.4,
                 step: 0.01,
-                gradient: [.black, .gray]
+                gradient: [.black, .gray],
+                compact: compact
             )
             GradientEditSlider(
                 title: "中間調 (Gamma)",
@@ -302,7 +541,8 @@ struct DevelopInspectorView: View {
                 range: 0.5...2.0,
                 step: 0.02,
                 defaultValue: 1.0,
-                gradient: [Color(white: 0.25), Color(white: 0.55), Color(white: 0.85)]
+                gradient: [Color(white: 0.25), Color(white: 0.55), Color(white: 0.85)],
+                compact: compact
             )
             GradientEditSlider(
                 title: "白階 (White Point)",
@@ -310,27 +550,27 @@ struct DevelopInspectorView: View {
                 range: 0.6...1.0,
                 step: 0.01,
                 defaultValue: 1.0,
-                gradient: [.gray, .white]
+                gradient: [.gray, .white],
+                compact: compact
             )
         }
     }
 
     @ViewBuilder
-    private func detailSection() -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            SectionActionRow(onAuto: { viewModel.autoDetail() }, onReset: { viewModel.resetDetail() })
-            GradientEditSlider(title: "清晰度 (Clarity)", value: binding(\.clarity), range: -1.0...1.0, step: 0.02)
-            GradientEditSlider(title: "銳利度 (Sharpness)", value: binding(\.sharpness), range: 0.0...1.0, step: 0.02, defaultValue: 0.35)
+    private func detailSection(compact: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: compact ? 4 : 10) {
+            GradientEditSlider(title: "清晰度 (Clarity)", value: binding(\.clarity), range: -1.0...1.0, step: 0.02, compact: compact)
+            GradientEditSlider(title: "銳利度 (Sharpness)", value: binding(\.sharpness), range: 0.0...1.0, step: 0.02, defaultValue: 0.35, compact: compact)
         }
     }
 
     @ViewBuilder
-    private func hdrSection() -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            SectionActionRow(onAuto: nil, onReset: { viewModel.resetHDR() })
-            Toggle("EDR 螢幕 HDR 預覽", isOn: $viewModel.hdrPreviewEnabled)
+    private func hdrSection(compact: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: compact ? 4 : 10) {
+            Toggle("EDR HDR 預覽", isOn: $viewModel.hdrPreviewEnabled)
                 .toggleStyle(.switch)
-                .controlSize(.small)
+                .controlSize(compact ? .mini : .small)
+                .font(compact ? .system(size: 10) : .caption)
                 .onChange(of: viewModel.hdrPreviewEnabled) { _, _ in
                     viewModel.schedulePreviewRender()
                 }
@@ -341,29 +581,78 @@ struct DevelopInspectorView: View {
                 step: 0.1,
                 format: "%.1f",
                 defaultValue: 2.5,
-                gradient: [.gray, .white, .yellow]
+                gradient: [.gray, .white, .yellow],
+                compact: compact
             )
         }
     }
 
     @ViewBuilder
-    private func geometrySection(edits: EditParameters) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            SectionActionRow(onAuto: nil, onReset: { viewModel.resetGeometry() })
-            Toggle("顯示空間校正參考線 (可拖曳畫線)", isOn: $viewModel.showSpatialGuides)
-                .controlSize(.small)
+    private func geometrySection(photo: PhotoAsset, compact: Bool = false) -> some View {
+        let edits = photo.edits
+        let matchedLens = LensProfileEngine.matchProfile(lensModel: photo.lensModel, focalLength: photo.focalLength)
+        VStack(alignment: .leading, spacing: compact ? 4 : 10) {
+            HStack(spacing: compact ? 4 : 6) {
+                if viewModel.showSpatialGuides {
+                    Button {
+                        viewModel.showSpatialGuides.toggle()
+                    } label: {
+                        Label(L("參考線校正", "Guided Line"), systemImage: "lines.measurement.horizontal")
+                            .lineLimit(1)
+                    }
+                    .controlSize(compact ? .mini : .small)
+                    .buttonStyle(.borderedProminent)
+                    .help(L("在畫面上拖曳畫線，自動偵測水平或垂直校正", "Drag a line on the photo to auto-detect horizontal or vertical alignment"))
+                } else {
+                    Button {
+                        viewModel.showSpatialGuides.toggle()
+                    } label: {
+                        Label(L("參考線校正", "Guided Line"), systemImage: "lines.measurement.horizontal")
+                            .lineLimit(1)
+                    }
+                    .controlSize(compact ? .mini : .small)
+                    .buttonStyle(.bordered)
+                    .help(L("在畫面上拖曳畫線，自動偵測水平或垂直校正", "Drag a line on the photo to auto-detect horizontal or vertical alignment"))
+                }
 
-            Toggle("自動鏡頭校正 (變形/色散)", isOn: binding(\.lensCorrectionEnabled))
-                .controlSize(.small)
+                Spacer(minLength: 2)
+            }
 
-            GradientEditSlider(title: "暗角補償", value: binding(\.lensVignette), range: -1.0...1.0, step: 0.02)
-            GradientEditSlider(title: "垂直透視 (Upright V)", value: binding(\.perspectiveVertical), range: -1.0...1.0, step: 0.02)
-            GradientEditSlider(title: "水平透視 (Upright H)", value: binding(\.perspectiveHorizontal), range: -1.0...1.0, step: 0.02)
-            GradientEditSlider(title: "水平拉直 / 旋轉 (°)", value: binding(\.rotationDegrees), range: -45...45, step: 0.2, format: "%.1f°")
+            Toggle(
+                compact ? L("自動鏡頭校正", "Auto Lens") : L("自動鏡頭校正 (變形/色散)", "Auto Lens Correction (Distortion/CA)"),
+                isOn: binding(\.lensCorrectionEnabled)
+            )
+            .controlSize(compact ? .mini : .small)
+            .font(compact ? .system(size: 10) : .caption)
 
-            HStack {
-                Text("90° 旋轉")
-                    .font(.caption)
+            if edits.lensCorrectionEnabled {
+                HStack(spacing: 4) {
+                    Image(systemName: matchedLens != nil ? "checkmark.seal.fill" : "camera.aperture")
+                        .font(.system(size: compact ? 9 : 10))
+                        .foregroundStyle(matchedLens != nil ? Color.green : Color.secondary)
+                    if let profile = matchedLens {
+                        Text(L("已套用鏡頭校正：\(profile.summary)", "Lens Profile: \(profile.summary)"))
+                            .font(compact ? .system(size: 9) : .caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    } else {
+                        Text(L("內建 RAW 鏡頭校正", "Built-in RAW Lens Correction"))
+                            .font(compact ? .system(size: 9) : .caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.leading, 2)
+            }
+
+            GradientEditSlider(title: "暗角補償", value: binding(\.lensVignette), range: -1.0...1.0, step: 0.02, compact: compact)
+            GradientEditSlider(title: "垂直透視 (Upright V)", value: binding(\.perspectiveVertical), range: -1.0...1.0, step: 0.02, compact: compact)
+            GradientEditSlider(title: "水平透視 (Upright H)", value: binding(\.perspectiveHorizontal), range: -1.0...1.0, step: 0.02, compact: compact)
+            GradientEditSlider(title: L("旋轉 (自動裁切)", "Rotation (Auto-Crop)"), value: binding(\.rotationDegrees), range: -45...45, step: 0.2, format: "%.1f°", compact: compact)
+
+            HStack(spacing: 4) {
+                Text("90°")
+                    .font(compact ? .system(size: 10) : .caption)
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button {
@@ -371,166 +660,48 @@ struct DevelopInspectorView: View {
                 } label: {
                     Label("左轉", systemImage: "rotate.left")
                 }
-                .controlSize(.small)
+                .controlSize(compact ? .mini : .small)
 
                 Button {
                     viewModel.updatePrimaryEdits { $0.quarterTurns = ($0.quarterTurns + 1) % 4 }
                 } label: {
                     Label("右轉", systemImage: "rotate.right")
                 }
-                .controlSize(.small)
+                .controlSize(compact ? .mini : .small)
             }
 
-            HStack {
-                Text("裁切比例")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
+            HStack(spacing: 4) {
                 Picker("", selection: binding(\.cropAspectRatio)) {
                     ForEach(CropAspectRatio.allCases) { ratio in
                         Text(ratio.rawValue).tag(ratio)
                     }
                 }
                 .labelsHidden()
-                .frame(width: 130)
+                .controlSize(.mini)
+                .frame(minWidth: 68, maxWidth: 112)
                 .onChange(of: edits.cropAspectRatio) { _, newRatio in
                     applyAspectCrop(newRatio)
                 }
-            }
 
-            HStack {
-                Button(viewModel.isCropping ? "完成裁切" : "開啟裁切框 (R)") {
+                Spacer(minLength: 2)
+
+                Button(viewModel.isCropping ? "完成" : "裁切 (R)") {
                     viewModel.isCropping.toggle()
                     viewModel.schedulePreviewRender()
                 }
-                .controlSize(.small)
+                .controlSize(.mini)
                 .buttonStyle(.borderedProminent)
+                .fixedSize()
 
                 if edits.cropRect != nil {
-                    Button("清除裁切") {
+                    Button("清除") {
                         viewModel.updatePrimaryEdits { $0.cropRect = nil }
                     }
-                    .controlSize(.small)
+                    .controlSize(.mini)
+                    .fixedSize()
                 }
             }
         }
-    }
-
-    @ViewBuilder
-    private func metadataSection(photo: PhotoAsset) -> some View {
-        let df: DateFormatter = {
-            let f = DateFormatter()
-            f.dateFormat = "yyyy-MM-dd HH:mm:ss"
-            return f
-        }()
-
-        VStack(alignment: .leading, spacing: 6) {
-            MetaRow(label: "檔案名稱", value: photo.fileName)
-            MetaRow(label: "路徑", value: photo.relativePath)
-            MetaRow(label: "尺寸", value: photo.width > 0 ? "\(photo.width) × \(photo.height) px" : "未知")
-            MetaRow(label: "拍攝時間", value: df.string(from: photo.captureDate))
-            MetaRow(label: "相機型號", value: photo.cameraModel ?? "Canon EOS R5")
-            MetaRow(label: "鏡頭", value: photo.lensModel ?? "—")
-            MetaRow(label: "焦距", value: photo.focalLength.map { String(format: "%.0f mm", $0) } ?? "—")
-            MetaRow(label: "快門", value: photo.shutterSpeed ?? "—")
-            MetaRow(label: "光圈", value: photo.aperture.map { String(format: "f/%.1f", $0) } ?? "—")
-            MetaRow(label: "ISO", value: photo.iso.map { "\($0)" } ?? "—")
-        }
-    }
-
-    @ViewBuilder
-    private func historySection(photoID: UUID) -> some View {
-        if let graph = viewModel.historyGraphs[photoID], !graph.nodes.isEmpty {
-            let flatTree = flattenHistoryGraph(graph)
-            let activeLineage = lineageSet(from: graph.activeTipNodeID, in: graph.nodes)
-
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Button("復原 (Cmd+Z)") { viewModel.undo() }
-                        .controlSize(.mini)
-                        .disabled(!viewModel.canUndo)
-                    Button("重做 (Cmd+Shift+Z)") { viewModel.redo() }
-                        .controlSize(.mini)
-                        .disabled(!viewModel.canRedo)
-                }
-                .padding(.bottom, 4)
-
-                ForEach(flatTree, id: \.node.id) { item in
-                    let isCurrent = item.node.id == graph.currentNodeID
-                    let isOnActiveBranch = activeLineage.contains(item.node.id)
-
-                    Button {
-                        viewModel.jumpToHistoryNode(item.node)
-                    } label: {
-                        HStack(spacing: 6) {
-                            if item.depth > 0 {
-                                HStack(spacing: 3) {
-                                    ForEach(0..<min(4, item.depth), id: \.self) { _ in
-                                        Rectangle()
-                                            .fill(isOnActiveBranch ? Color.accentColor.opacity(0.6) : Color.secondary.opacity(0.3))
-                                            .frame(width: 2, height: 14)
-                                    }
-                                }
-                            }
-
-                            Circle()
-                                .fill(isCurrent ? Color.accentColor : (isOnActiveBranch ? Color.white : Color.secondary.opacity(0.5)))
-                                .frame(width: isCurrent ? 8 : 6, height: isCurrent ? 8 : 6)
-
-                            Text(item.node.label)
-                                .font(.caption)
-                                .fontWeight(isCurrent ? .bold : .regular)
-                                .foregroundStyle(isCurrent ? Color.accentColor : (isOnActiveBranch ? .primary : .secondary))
-                                .lineLimit(1)
-
-                            Spacer()
-
-                            Text(item.node.timestamp, style: .time)
-                                .font(.system(size: 9))
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.vertical, 2)
-                        .padding(.horizontal, 4)
-                        .background(isCurrent ? Color.accentColor.opacity(0.14) : Color.clear, in: RoundedRectangle(cornerRadius: 4))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        } else {
-            Text("尚無編輯步驟紀錄")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    private func lineageSet(from tipID: UUID, in nodes: [HistoryNode]) -> Set<UUID> {
-        var set: Set<UUID> = []
-        var cursor: UUID? = tipID
-        while let cid = cursor, let node = nodes.first(where: { $0.id == cid }) {
-            set.insert(cid)
-            cursor = node.parentID
-        }
-        return set
-    }
-
-    private func flattenHistoryGraph(_ graph: PhotoHistoryGraph) -> [(node: HistoryNode, depth: Int)] {
-        var result: [(node: HistoryNode, depth: Int)] = []
-        let roots = graph.nodes.filter { $0.parentID == nil }
-
-        func dfs(_ node: HistoryNode, depth: Int) {
-            result.append((node, depth))
-            let children = graph.nodes.filter { $0.parentID == node.id }
-                .sorted { $0.timestamp < $1.timestamp }
-            for (idx, child) in children.enumerated() {
-                // First child continues at same depth; additional branches indent to visualize fork
-                dfs(child, depth: idx == 0 ? depth : depth + 1)
-            }
-        }
-
-        for r in roots {
-            dfs(r, depth: 0)
-        }
-        return result
     }
 
     private func binding<T>(_ keyPath: WritableKeyPath<EditParameters, T>) -> Binding<T> {
@@ -566,40 +737,201 @@ struct DevelopInspectorView: View {
     }
 }
 
-struct SectionActionRow: View {
-    var onAuto: (() -> Void)?
-    var onReset: () -> Void
+struct SelectiveSyncPopover: View {
+    let title: String
+    @Binding var options: EditSyncOptions
+    let targetCount: Int
+    let onApply: () -> Void
 
     var body: some View {
-        HStack(spacing: 6) {
-            Spacer()
-            if let onAuto {
-                Button("自動") { onAuto() }
-                    .controlSize(.mini)
-                    .buttonStyle(.borderedProminent)
-            }
-            Button("重設") { onReset() }
-                .controlSize(.mini)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                Spacer(minLength: 4)
+                Button(L("僅光影色彩", "Light & Color")) {
+                    options = .defaultLightAndColor
+                }
                 .buttonStyle(.bordered)
+                .controlSize(.mini)
+
+                Button(L("全選", "All")) {
+                    options = .all
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle(L("光影", "Light"), isOn: $options.light)
+                Toggle(L("色彩", "Color"), isOn: $options.color)
+                Toggle(L("風格與色彩匹配", "Looks & Color Match"), isOn: $options.styleAndLook)
+                Toggle(L("色階與曲線", "Levels & Curves"), isOn: $options.levelsAndCurves)
+                Toggle(L("細節與 HDR", "Detail & HDR"), isOn: $options.detailAndHDR)
+                Toggle(L("空間與裁切", "Geometry & Crop"), isOn: $options.geometryAndCrop)
+                Toggle(L("AI 效果", "AI Edits"), isOn: $options.aiEdits)
+            }
+            .toggleStyle(.checkbox)
+            .controlSize(.small)
+            .font(.caption)
+
+            Divider()
+
+            Button {
+                onApply()
+            } label: {
+                Text(L("套用至 \(targetCount) 張照片", "Apply to \(targetCount) Photo\(targetCount == 1 ? "" : "s")"))
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.regular)
+            .disabled(!options.hasAnySelection)
+        }
+        .padding(12)
+        .frame(width: 248)
+    }
+}
+
+struct SectionHeaderActions: View {
+    var autoTitle: String = L("自動", "Auto")
+    var autoDisabled: Bool = false
+    var onAuto: (() -> Void)? = nil
+    var onReset: (() -> Void)? = nil
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if let onAuto {
+                Button(autoTitle) { onAuto() }
+                    .controlSize(.mini)
+                    .buttonStyle(.bordered)
+                    .disabled(autoDisabled)
+            }
+            if let onReset {
+                Button(L("重設", "Reset")) { onReset() }
+                    .controlSize(.mini)
+                    .buttonStyle(.bordered)
+            }
+        }
+        .fixedSize()
+    }
+}
+
+private struct CollapsibleInspectorSection<Actions: View, Content: View>: View {
+    let title: String
+    @Binding var isExpanded: Bool
+    @ViewBuilder var headerActions: () -> Actions
+    @ViewBuilder var content: () -> Content
+
+    init(
+        title: String,
+        isExpanded: Binding<Bool>,
+        @ViewBuilder headerActions: @escaping () -> Actions,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.title = title
+        self._isExpanded = isExpanded
+        self.headerActions = headerActions
+        self.content = content
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 4) {
+                Button {
+                    isExpanded.toggle()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                            .frame(width: 12, height: 14)
+
+                        Text(title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        Spacer(minLength: 2)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(L("點擊標題列可立即收折／展開", "Click title bar to collapse/expand"))
+
+                headerActions()
+            }
+            .padding(.vertical, 4)
+
+            if isExpanded {
+                content()
+                    .padding(.top, 8)
+            }
         }
     }
 }
 
-struct MetaRow: View {
-    let label: String
-    let value: String
+private extension CollapsibleInspectorSection where Actions == EmptyView {
+    init(
+        title: String,
+        isExpanded: Binding<Bool>,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.init(title: title, isExpanded: isExpanded, headerActions: { EmptyView() }, content: content)
+    }
+}
+
+struct CompactSectionCard<Actions: View, Content: View>: View {
+    let title: String
+    var compact: Bool = false
+    @ViewBuilder var headerActions: () -> Actions
+    @ViewBuilder var content: () -> Content
+
+    init(
+        title: String,
+        compact: Bool = false,
+        @ViewBuilder headerActions: @escaping () -> Actions,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.title = title
+        self.compact = compact
+        self.headerActions = headerActions
+        self.content = content
+    }
 
     var body: some View {
-        HStack(alignment: .top) {
-            Text(label)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .frame(width: 68, alignment: .leading)
-            Text(value)
-                .font(.caption)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(alignment: .leading, spacing: compact ? 3 : 5) {
+            HStack(spacing: 4) {
+                Text(title)
+                    .font(.system(size: compact ? 10 : 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+                headerActions()
+            }
+            content()
         }
+        .padding(compact ? 6 : 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.65), in: RoundedRectangle(cornerRadius: 7))
+        .overlay(
+            RoundedRectangle(cornerRadius: 7)
+                .stroke(Color(nsColor: .separatorColor).opacity(0.55), lineWidth: 0.7)
+        )
+    }
+}
+
+extension CompactSectionCard where Actions == EmptyView {
+    init(
+        title: String,
+        compact: Bool = false,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.init(title: title, compact: compact, headerActions: { EmptyView() }, content: content)
     }
 }
 
@@ -611,24 +943,30 @@ struct GradientEditSlider: View {
     var format: String = "%.2f"
     var defaultValue: Double = 0.0
     var gradient: [Color]? = nil
+    var compact: Bool = false
 
     var body: some View {
         let span = max(0.0001, range.upperBound - range.lowerBound)
         let normalized = max(0, min(1, (value - range.lowerBound) / span))
+        let thumbSize: CGFloat = compact ? 10 : 13
+        let trackHeight: CGFloat = compact ? 4 : 6
 
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
+        VStack(alignment: .leading, spacing: compact ? 1 : 4) {
+            HStack(spacing: 4) {
                 Text(title)
-                    .font(.caption)
+                    .font(compact ? .system(size: 10) : .caption)
                     .foregroundStyle(.secondary)
-                    .onTapGesture(count: 2) {
-                        value = defaultValue
-                    }
-                    .help("雙擊重設為預設值")
-                Spacer()
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
                 Text(String(format: format, value))
-                    .font(.caption.monospacedDigit())
+                    .font((compact ? Font.system(size: 10) : .caption).monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .fixedSize()
+            }
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) {
+                value = defaultValue
             }
 
             GeometryReader { geo in
@@ -638,20 +976,20 @@ struct GradientEditSlider: View {
                 ZStack(alignment: .leading) {
                     if let gradient {
                         LinearGradient(colors: gradient, startPoint: .leading, endPoint: .trailing)
-                            .frame(height: 6)
+                            .frame(height: trackHeight)
                             .clipShape(Capsule())
                             .overlay(Capsule().stroke(Color.white.opacity(0.22), lineWidth: 0.5))
                     } else {
                         Capsule()
                             .fill(Color.white.opacity(0.18))
-                            .frame(height: 5)
+                            .frame(height: max(3.5, trackHeight - 1))
                     }
 
                     Circle()
                         .fill(Color.white)
-                        .frame(width: 13, height: 13)
-                        .shadow(color: .black.opacity(0.45), radius: 2, y: 1)
-                        .position(x: max(6.5, min(w - 6.5, thumbX)), y: geo.size.height / 2)
+                        .frame(width: thumbSize, height: thumbSize)
+                        .shadow(color: .black.opacity(0.45), radius: compact ? 1.5 : 2, y: 1)
+                        .position(x: max(thumbSize / 2, min(w - thumbSize / 2, thumbX)), y: geo.size.height / 2)
                 }
                 .contentShape(Rectangle())
                 .gesture(
@@ -663,8 +1001,15 @@ struct GradientEditSlider: View {
                             value = max(range.lowerBound, min(range.upperBound, stepped))
                         }
                 )
+                .simultaneousGesture(
+                    TapGesture(count: 2)
+                        .onEnded {
+                            value = defaultValue
+                        }
+                )
             }
-            .frame(height: 16)
+            .frame(height: compact ? 12 : 16)
         }
+        .help(L("雙擊歸零", "Double-click to reset"))
     }
 }

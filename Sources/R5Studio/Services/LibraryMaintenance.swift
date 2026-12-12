@@ -12,7 +12,342 @@ public struct LibraryCleanupReport: Sendable, Equatable {
     }
 }
 
+public struct DuplicateGroup: Identifiable, Sendable {
+    public var id: UUID { kept.id }
+    public let kept: PhotoAsset
+    public let keptFileSize: Int64
+    public let duplicates: [(asset: PhotoAsset, fileSize: Int64, reason: String)]
+
+    public init(
+        kept: PhotoAsset,
+        keptFileSize: Int64,
+        duplicates: [(asset: PhotoAsset, fileSize: Int64, reason: String)]
+    ) {
+        self.kept = kept
+        self.keptFileSize = keptFileSize
+        self.duplicates = duplicates
+    }
+}
+
+public struct DuplicateScanReport: Sendable {
+    public let groups: [DuplicateGroup]
+    public let totalScanned: Int
+
+    public init(groups: [DuplicateGroup], totalScanned: Int) {
+        self.groups = groups
+        self.totalScanned = totalScanned
+    }
+
+    public var duplicateCount: Int {
+        groups.reduce(0) { $0 + $1.duplicates.count }
+    }
+
+    public var reclaimableBytes: Int64 {
+        groups.reduce(0) { total, group in
+            total + group.duplicates.reduce(Int64(0)) { $0 + $1.fileSize }
+        }
+    }
+
+    public var isEmpty: Bool {
+        groups.isEmpty
+    }
+}
+
 public enum LibraryMaintenance {
+    /// Scans the catalog for duplicate photos:
+    /// 1) `_1`/`_2` suffix stripped base filename matches on the same date (e.g. `IMG_0001.JPG` & `IMG_0001_1.JPG`)
+    /// 2) Same `(captureDate ±1s, fileSize)`
+    /// 3) Visually identical thumbnail `dHash` (Hamming distance <= 6)
+    /// For each duplicate group, keeps the largest file (tie-breaking by non-`_N` filename, then higher rating).
+    public static func scanLibraryDuplicates(in catalog: CatalogStore) async -> DuplicateScanReport {
+        let photos = (try? await catalog.loadAllPhotos()) ?? []
+        guard photos.count > 1 else {
+            return DuplicateScanReport(groups: [], totalScanned: photos.count)
+        }
+        let fingerprints = (try? await catalog.loadFingerprints()) ?? []
+        let libraryRoot = catalog.libraryRoot
+        let thumbsDir = catalog.thumbnailsDirectory
+
+        return await Task.detached(priority: .userInitiated) {
+            let fpByID = Dictionary(uniqueKeysWithValues: fingerprints.map { ($0.id, $0) })
+            let dayFormatter = DateFormatter()
+            dayFormatter.dateFormat = "yyyy-MM-dd"
+            dayFormatter.locale = Locale(identifier: "en_US_POSIX")
+
+            struct ScanEntry {
+                let asset: PhotoAsset
+                let fileSize: Int64
+                let lowercasedFileName: String
+                let baseNameKey: String
+                let hasDuplicateSuffix: Bool
+                let captureDay: String
+                let captureSecond: Int64
+                let dHash: UInt64?
+            }
+
+            var entries: [ScanEntry] = []
+            entries.reserveCapacity(photos.count)
+
+            for asset in photos {
+                let fileURL = libraryRoot.appendingPathComponent(asset.relativePath)
+                let fp = fpByID[asset.id]
+
+                let diskSize = Int64(clamping: fileSize(at: fileURL))
+                let resolvedSize: Int64
+                if diskSize > 0 {
+                    resolvedSize = diskSize
+                } else if let fpSize = fp?.fileSize, fpSize > 0 {
+                    resolvedSize = Int64(clamping: fpSize)
+                } else {
+                    resolvedSize = 0
+                }
+
+                let resolvedDHash: UInt64?
+                if let persisted = fp?.thumbDHash {
+                    resolvedDHash = persisted
+                } else {
+                    let thumbURL = thumbsDir.appendingPathComponent("\(asset.id.uuidString).jpg")
+                    if FileManager.default.fileExists(atPath: thumbURL.path),
+                       let h = PhotoImporter.computeThumbnailDHash(from: thumbURL) {
+                        resolvedDHash = h
+                    } else if FileManager.default.fileExists(atPath: fileURL.path) {
+                        resolvedDHash = PhotoImporter.computeThumbnailDHash(from: fileURL)
+                    } else {
+                        resolvedDHash = nil
+                    }
+                }
+
+                let stripped = stripDuplicateSuffix(from: asset.fileName)
+                let captureDay = dayFormatter.string(from: asset.captureDate)
+                let captureSec = Int64(asset.captureDate.timeIntervalSince1970.rounded())
+
+                entries.append(ScanEntry(
+                    asset: asset,
+                    fileSize: resolvedSize,
+                    lowercasedFileName: asset.fileName.lowercased(),
+                    baseNameKey: stripped.baseKey,
+                    hasDuplicateSuffix: stripped.hasSuffix,
+                    captureDay: captureDay,
+                    captureSecond: captureSec,
+                    dHash: resolvedDHash
+                ))
+            }
+
+            let count = entries.count
+            var parent = Array(0..<count)
+            func find(_ x: Int) -> Int {
+                var cur = x
+                while parent[cur] != cur {
+                    parent[cur] = parent[parent[cur]]
+                    cur = parent[cur]
+                }
+                return cur
+            }
+            func union(_ a: Int, _ b: Int) {
+                let ra = find(a)
+                let rb = find(b)
+                if ra != rb {
+                    parent[rb] = ra
+                }
+            }
+
+            // 1) Base filename (stripping _1/_2 suffix) on same date
+            struct BaseNameDayKey: Hashable {
+                let baseNameKey: String
+                let captureDay: String
+            }
+            var byBaseNameDay: [BaseNameDayKey: [Int]] = [:]
+            for idx in 0..<count {
+                let key = BaseNameDayKey(baseNameKey: entries[idx].baseNameKey, captureDay: entries[idx].captureDay)
+                byBaseNameDay[key, default: []].append(idx)
+            }
+            for indices in byBaseNameDay.values where indices.count > 1 {
+                for iPos in 0..<indices.count {
+                    let i = indices[iPos]
+                    for jPos in (iPos + 1)..<indices.count {
+                        let j = indices[jPos]
+                        let a = entries[i]
+                        let b = entries[j]
+                        let closeInTime = abs(a.asset.captureDate.timeIntervalSince(b.asset.captureDate)) <= 1.0
+                        let exactSameName = (a.lowercasedFileName == b.lowercasedFileName)
+                        let oneSuffixedMatchingOriginal =
+                            (a.hasDuplicateSuffix && !b.hasDuplicateSuffix && a.baseNameKey == b.lowercasedFileName) ||
+                            (b.hasDuplicateSuffix && !a.hasDuplicateSuffix && b.baseNameKey == a.lowercasedFileName)
+                        let bothSuffixedCloseInTime = a.hasDuplicateSuffix && b.hasDuplicateSuffix && closeInTime
+                        if exactSameName || oneSuffixedMatchingOriginal || bothSuffixedCloseInTime {
+                            union(i, j)
+                        }
+                    }
+                }
+            }
+
+            // 2) Same (captureDate ±1s, fileSize)
+            struct DateSizeKey: Hashable {
+                let captureSecond: Int64
+                let fileSize: Int64
+            }
+            var byDateSize: [DateSizeKey: [Int]] = [:]
+            for idx in 0..<count {
+                let e = entries[idx]
+                guard e.fileSize > 0 else { continue }
+                for delta: Int64 in -1...1 {
+                    let key = DateSizeKey(captureSecond: e.captureSecond + delta, fileSize: e.fileSize)
+                    if let existing = byDateSize[key] {
+                        for other in existing {
+                            if abs(e.asset.captureDate.timeIntervalSince(entries[other].asset.captureDate)) <= 1.0 {
+                                union(idx, other)
+                            }
+                        }
+                    }
+                }
+                byDateSize[DateSizeKey(captureSecond: e.captureSecond, fileSize: e.fileSize), default: []].append(idx)
+            }
+
+            // 3) Visually identical thumbnail dHash (<= 6)
+            var hashEntries: [(index: Int, hash: UInt64)] = []
+            hashEntries.reserveCapacity(count)
+            for idx in 0..<count {
+                if let h = entries[idx].dHash {
+                    hashEntries.append((idx, h))
+                }
+            }
+            let threshold = PhotoImporter.maxDHashHammingDistance
+            if hashEntries.count > 1 {
+                for iPos in 0..<hashEntries.count {
+                    let (idxA, hashA) = hashEntries[iPos]
+                    for jPos in (iPos + 1)..<hashEntries.count {
+                        let (idxB, hashB) = hashEntries[jPos]
+                        if find(idxA) != find(idxB) && PhotoImporter.hammingDistance(hashA, hashB) <= threshold {
+                            union(idxA, idxB)
+                        }
+                    }
+                }
+            }
+
+            var components: [Int: [Int]] = [:]
+            for idx in 0..<count {
+                components[find(idx), default: []].append(idx)
+            }
+
+            var groups: [DuplicateGroup] = []
+            for component in components.values where component.count > 1 {
+                // Pick largest fileSize; tie-break by non-_N filename, then higher rating, then earlier importDate
+                let bestIdx = component.max { lhs, rhs in
+                    let a = entries[lhs]
+                    let b = entries[rhs]
+                    if a.fileSize != b.fileSize {
+                        return a.fileSize < b.fileSize
+                    }
+                    if a.hasDuplicateSuffix != b.hasDuplicateSuffix {
+                        return a.hasDuplicateSuffix && !b.hasDuplicateSuffix
+                    }
+                    if a.asset.rating != b.asset.rating {
+                        return a.asset.rating < b.asset.rating
+                    }
+                    if a.asset.importDate != b.asset.importDate {
+                        return a.asset.importDate > b.asset.importDate
+                    }
+                    return a.asset.fileName > b.asset.fileName
+                }!
+
+                let keeper = entries[bestIdx]
+                var duplicates: [(asset: PhotoAsset, fileSize: Int64, reason: String)] = []
+                for idx in component where idx != bestIdx {
+                    let dup = entries[idx]
+                    let reason: String
+                    if dup.baseNameKey == keeper.baseNameKey && dup.hasDuplicateSuffix {
+                        reason = "重複副本檔名（保留較大原檔）"
+                    } else if dup.baseNameKey == keeper.baseNameKey {
+                        reason = "同日重複檔名（保留較大檔）"
+                    } else if dup.fileSize > 0 && dup.fileSize == keeper.fileSize &&
+                              abs(dup.asset.captureDate.timeIntervalSince(keeper.asset.captureDate)) <= 1.0 {
+                        reason = "拍攝時間與檔案大小相同"
+                    } else if let ha = dup.dHash, let hb = keeper.dHash,
+                              PhotoImporter.hammingDistance(ha, hb) <= threshold {
+                        reason = "畫面內容重複（縮圖比對）"
+                    } else {
+                        reason = "重複照片（保留較大檔）"
+                    }
+                    duplicates.append((asset: dup.asset, fileSize: dup.fileSize, reason: reason))
+                }
+
+                duplicates.sort { $0.asset.fileName < $1.asset.fileName }
+                groups.append(DuplicateGroup(
+                    kept: keeper.asset,
+                    keptFileSize: keeper.fileSize,
+                    duplicates: duplicates
+                ))
+            }
+
+            groups.sort {
+                if $0.kept.captureDate != $1.kept.captureDate {
+                    return $0.kept.captureDate < $1.kept.captureDate
+                }
+                return $0.kept.fileName < $1.kept.fileName
+            }
+
+            return DuplicateScanReport(groups: groups, totalScanned: count)
+        }.value
+    }
+
+    /// Safely moves redundant duplicate photo files to Trash (falling back to removeItem only if Trash
+    /// fails in temporary/unsupported directories), deletes them from the catalog, and cleans up orphaned artifacts.
+    public static func resolveDuplicates(
+        _ report: DuplicateScanReport,
+        in catalog: CatalogStore
+    ) async -> (removedCount: Int, reclaimedBytes: Int64) {
+        var removedCount = 0
+        var reclaimedBytes: Int64 = 0
+
+        for group in report.groups {
+            for dup in group.duplicates {
+                let fileURL = await catalog.fileURL(for: dup.asset)
+                let actualSize = Int64(clamping: fileSize(at: fileURL))
+                let effectiveSize = actualSize > 0 ? actualSize : dup.fileSize
+
+                if FileManager.default.fileExists(atPath: fileURL.path) {
+                    do {
+                        try FileManager.default.trashItem(at: fileURL, resultingItemURL: nil)
+                    } catch {
+                        try? FileManager.default.removeItem(at: fileURL)
+                    }
+                }
+
+                try? await catalog.deletePhoto(id: dup.asset.id)
+                removedCount += 1
+                reclaimedBytes += effectiveSize
+            }
+        }
+
+        _ = await cleanupOrphanedArtifacts(in: catalog)
+        return (removedCount, reclaimedBytes)
+    }
+
+    /// Strips trailing `_1`, `_2`, ... duplicate suffixes (1-3 digits, no leading zero, matching
+    /// `uniqueDestinationURL`) from a filename stem so Canon camera numbers like `IMG_0001.JPG` are preserved.
+    internal static func stripDuplicateSuffix(from fileName: String) -> (baseKey: String, hasSuffix: Bool) {
+        let url = URL(fileURLWithPath: fileName)
+        let ext = url.pathExtension.lowercased()
+        let stem = url.deletingPathExtension().lastPathComponent
+        let lowerStem = stem.lowercased()
+
+        if let underscoreIdx = lowerStem.lastIndex(of: "_"),
+           underscoreIdx > lowerStem.startIndex {
+            let suffixStart = lowerStem.index(after: underscoreIdx)
+            let suffix = lowerStem[suffixStart...]
+            if (1...3).contains(suffix.count),
+               suffix.first != "0",
+               suffix.allSatisfy({ $0.isASCII && $0.isNumber }) {
+                let baseStem = String(lowerStem[..<underscoreIdx])
+                let key = ext.isEmpty ? baseStem : "\(baseStem).\(ext)"
+                return (key, true)
+            }
+        }
+
+        let key = ext.isEmpty ? lowerStem : "\(lowerStem).\(ext)"
+        return (key, false)
+    }
+
     /// Removes orphaned thumbnail/proxy/metadata files whose UUID is no longer in `catalog`,
     /// clears stale files in `.r5studio/temp`, and returns the reclaimed + remaining cache bytes.
     public static func cleanupOrphanedArtifacts(in catalog: CatalogStore) async -> LibraryCleanupReport {

@@ -1,8 +1,8 @@
 import Foundation
 
 public enum AppInfo {
-    public static let version = "0.4.1"
-    public static let build = "2026.12.11.3"
+    public static let version = "0.6.0"
+    public static let build = "2026.12.12.1"
     public static var displayVersion: String { "v\(version) (\(build))" }
 }
 
@@ -105,6 +105,7 @@ public enum MasterLook: String, CaseIterable, Identifiable, Codable, Sendable {
     case sonyCrisp = "Sony 通透"
     case fujiChrome = "富士正片"
     case dramaticHDR = "高動態 HDR"
+    case blackAndWhite = "黑白"
 
     public var id: String { rawValue }
 }
@@ -121,6 +122,7 @@ public struct EditParameters: Codable, Equatable, Sendable {
     public var tintShift: Double = 0.0         // -150 ... +150
     public var vibrance: Double = 0.0          // -1.0 ... +1.0
     public var saturation: Double = 0.0        // -1.0 ... +1.0
+    public var hueRotation: Double = 0.0       // -180.0 ... +180.0 degrees
 
     // Levels (色階) & RGB Tone Curves (曲線) & Detail
     public var levelsBlack: Double = 0.0       // 0.0 ... 0.5
@@ -155,13 +157,290 @@ public struct EditParameters: Codable, Equatable, Sendable {
     public var aiInpaintBrushNormalized: Double = 0.025
     public var aiOutpaintPadding: Double = 0.0 // 0.0 ... 0.20
 
-    // Future Apple Silicon Core ML / AI Hooks
+    // Reference Color Match (MKL color transfer; target statistics are embedded so export
+    // never depends on the reference photo still existing)
     public var aiColorMatchSourceId: UUID? = nil
+    // Optional so catalogs/sidecars written before v0.5.0 still decode (missing key -> nil)
+    public var aiColorMatch: ColorMatchSettings? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case exposure
+        case contrast
+        case highlights
+        case shadows
+        case whites
+        case blacks
+        case temperatureShift
+        case tintShift
+        case vibrance
+        case saturation
+        case hueRotation
+        case levelsBlack
+        case levelsGamma
+        case levelsWhite
+        case curvePoints
+        case curveRed
+        case curveGreen
+        case curveBlue
+        case clarity
+        case sharpness
+        case selectedLook
+        case hdrHeadroom
+        case lensCorrectionEnabled
+        case lensDistortion
+        case lensVignette
+        case perspectiveVertical
+        case perspectiveHorizontal
+        case rotationDegrees
+        case quarterTurns
+        case cropRect
+        case cropAspectRatio
+        case aiDenoiseStrength
+        case aiInpaintRegions
+        case aiInpaintStrokes
+        case aiInpaintBrushNormalized
+        case aiOutpaintPadding
+        case aiColorMatchSourceId
+        case aiColorMatch
+    }
 
     public init() {}
 
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = EditParameters()
+        self.exposure = try c.decodeIfPresent(Double.self, forKey: .exposure) ?? d.exposure
+        self.contrast = try c.decodeIfPresent(Double.self, forKey: .contrast) ?? d.contrast
+        self.highlights = try c.decodeIfPresent(Double.self, forKey: .highlights) ?? d.highlights
+        self.shadows = try c.decodeIfPresent(Double.self, forKey: .shadows) ?? d.shadows
+        self.whites = try c.decodeIfPresent(Double.self, forKey: .whites) ?? d.whites
+        self.blacks = try c.decodeIfPresent(Double.self, forKey: .blacks) ?? d.blacks
+        self.temperatureShift = try c.decodeIfPresent(Double.self, forKey: .temperatureShift) ?? d.temperatureShift
+        self.tintShift = try c.decodeIfPresent(Double.self, forKey: .tintShift) ?? d.tintShift
+        self.vibrance = try c.decodeIfPresent(Double.self, forKey: .vibrance) ?? d.vibrance
+        self.saturation = try c.decodeIfPresent(Double.self, forKey: .saturation) ?? d.saturation
+        self.hueRotation = try c.decodeIfPresent(Double.self, forKey: .hueRotation) ?? d.hueRotation
+        self.levelsBlack = try c.decodeIfPresent(Double.self, forKey: .levelsBlack) ?? d.levelsBlack
+        self.levelsGamma = try c.decodeIfPresent(Double.self, forKey: .levelsGamma) ?? d.levelsGamma
+        self.levelsWhite = try c.decodeIfPresent(Double.self, forKey: .levelsWhite) ?? d.levelsWhite
+        self.curvePoints = try c.decodeIfPresent([CurvePoint].self, forKey: .curvePoints) ?? d.curvePoints
+        self.curveRed = try c.decodeIfPresent([CurvePoint].self, forKey: .curveRed) ?? d.curveRed
+        self.curveGreen = try c.decodeIfPresent([CurvePoint].self, forKey: .curveGreen) ?? d.curveGreen
+        self.curveBlue = try c.decodeIfPresent([CurvePoint].self, forKey: .curveBlue) ?? d.curveBlue
+        self.clarity = try c.decodeIfPresent(Double.self, forKey: .clarity) ?? d.clarity
+        self.sharpness = try c.decodeIfPresent(Double.self, forKey: .sharpness) ?? d.sharpness
+        self.selectedLook = try c.decodeIfPresent(MasterLook.self, forKey: .selectedLook)
+        self.hdrHeadroom = try c.decodeIfPresent(Double.self, forKey: .hdrHeadroom) ?? d.hdrHeadroom
+        self.lensCorrectionEnabled = try c.decodeIfPresent(Bool.self, forKey: .lensCorrectionEnabled) ?? d.lensCorrectionEnabled
+        self.lensDistortion = try c.decodeIfPresent(Double.self, forKey: .lensDistortion) ?? d.lensDistortion
+        self.lensVignette = try c.decodeIfPresent(Double.self, forKey: .lensVignette) ?? d.lensVignette
+        self.perspectiveVertical = try c.decodeIfPresent(Double.self, forKey: .perspectiveVertical) ?? d.perspectiveVertical
+        self.perspectiveHorizontal = try c.decodeIfPresent(Double.self, forKey: .perspectiveHorizontal) ?? d.perspectiveHorizontal
+        self.rotationDegrees = try c.decodeIfPresent(Double.self, forKey: .rotationDegrees) ?? d.rotationDegrees
+        self.quarterTurns = try c.decodeIfPresent(Int.self, forKey: .quarterTurns) ?? d.quarterTurns
+        self.cropRect = try c.decodeIfPresent(NormalizedRect.self, forKey: .cropRect)
+        self.cropAspectRatio = try c.decodeIfPresent(CropAspectRatio.self, forKey: .cropAspectRatio) ?? d.cropAspectRatio
+        self.aiDenoiseStrength = try c.decodeIfPresent(Double.self, forKey: .aiDenoiseStrength) ?? d.aiDenoiseStrength
+        self.aiInpaintRegions = try c.decodeIfPresent([NormalizedRect].self, forKey: .aiInpaintRegions) ?? d.aiInpaintRegions
+        self.aiInpaintStrokes = try c.decodeIfPresent([[[Double]]].self, forKey: .aiInpaintStrokes) ?? d.aiInpaintStrokes
+        self.aiInpaintBrushNormalized = try c.decodeIfPresent(Double.self, forKey: .aiInpaintBrushNormalized) ?? d.aiInpaintBrushNormalized
+        self.aiOutpaintPadding = try c.decodeIfPresent(Double.self, forKey: .aiOutpaintPadding) ?? d.aiOutpaintPadding
+        self.aiColorMatchSourceId = try c.decodeIfPresent(UUID.self, forKey: .aiColorMatchSourceId)
+        self.aiColorMatch = try c.decodeIfPresent(ColorMatchSettings.self, forKey: .aiColorMatch)
+    }
+
     public var isDefault: Bool {
         self == EditParameters()
+    }
+
+    public var hasToneColorOrStyleEdits: Bool {
+        selectedLook != nil
+            || abs(exposure) > 0.001
+            || abs(contrast) > 0.001
+            || abs(highlights) > 0.001
+            || abs(shadows) > 0.001
+            || abs(whites) > 0.001
+            || abs(blacks) > 0.001
+            || abs(temperatureShift) > 1.0
+            || abs(tintShift) > 0.5
+            || abs(vibrance) > 0.001
+            || abs(saturation) > 0.001
+            || abs(hueRotation) > 0.1
+            || abs(clarity) > 0.005
+            || abs(sharpness - 0.35) > 0.005
+            || abs(levelsBlack) > 0.001
+            || abs(levelsGamma - 1.0) > 0.005
+            || abs(levelsWhite - 1.0) > 0.001
+            || curvePoints != CurvePoint.defaultPoints
+            || curveRed != CurvePoint.defaultPoints
+            || curveGreen != CurvePoint.defaultPoints
+            || curveBlue != CurvePoint.defaultPoints
+            || abs(hdrHeadroom - 2.5) > 0.01
+            || aiColorMatch != nil
+    }
+
+    public var hasGeometryOrCropEdits: Bool {
+        cropRect != nil
+            || ((quarterTurns % 4) + 4) % 4 != 0
+            || abs(rotationDegrees) > 0.01
+            || abs(perspectiveVertical) > 0.001
+            || abs(perspectiveHorizontal) > 0.001
+            || abs(lensDistortion) > 0.001
+            || abs(lensVignette) > 0.001
+            || !lensCorrectionEnabled
+    }
+
+    public func applying(_ source: EditParameters, options: EditSyncOptions) -> EditParameters {
+        var result = self
+
+        if options.light {
+            result.exposure = source.exposure
+            result.contrast = source.contrast
+            result.highlights = source.highlights
+            result.shadows = source.shadows
+            result.whites = source.whites
+            result.blacks = source.blacks
+        }
+
+        if options.color {
+            result.temperatureShift = source.temperatureShift
+            result.tintShift = source.tintShift
+            result.vibrance = source.vibrance
+            result.saturation = source.saturation
+            result.hueRotation = source.hueRotation
+        }
+
+        if options.styleAndLook {
+            result.selectedLook = source.selectedLook
+            result.aiColorMatchSourceId = source.aiColorMatchSourceId
+            result.aiColorMatch = source.aiColorMatch
+        }
+
+        if options.levelsAndCurves {
+            result.levelsBlack = source.levelsBlack
+            result.levelsGamma = source.levelsGamma
+            result.levelsWhite = source.levelsWhite
+            result.curvePoints = source.curvePoints
+            result.curveRed = source.curveRed
+            result.curveGreen = source.curveGreen
+            result.curveBlue = source.curveBlue
+        }
+
+        if options.detailAndHDR {
+            result.clarity = source.clarity
+            result.sharpness = source.sharpness
+            result.hdrHeadroom = source.hdrHeadroom
+        }
+
+        if options.geometryAndCrop {
+            result.lensCorrectionEnabled = source.lensCorrectionEnabled
+            result.lensDistortion = source.lensDistortion
+            result.lensVignette = source.lensVignette
+            result.perspectiveVertical = source.perspectiveVertical
+            result.perspectiveHorizontal = source.perspectiveHorizontal
+            result.rotationDegrees = source.rotationDegrees
+            result.quarterTurns = source.quarterTurns
+            result.cropRect = source.cropRect
+            result.cropAspectRatio = source.cropAspectRatio
+        }
+
+        if options.aiEdits {
+            result.aiDenoiseStrength = source.aiDenoiseStrength
+            result.aiInpaintRegions = source.aiInpaintRegions
+            result.aiInpaintStrokes = source.aiInpaintStrokes
+            result.aiInpaintBrushNormalized = source.aiInpaintBrushNormalized
+            result.aiOutpaintPadding = source.aiOutpaintPadding
+        }
+
+        return result
+    }
+}
+
+public struct EditSyncOptions: Codable, Equatable, Sendable {
+    public var light: Bool = true
+    public var color: Bool = true
+    public var styleAndLook: Bool = true
+    public var levelsAndCurves: Bool = false
+    public var detailAndHDR: Bool = false
+    public var geometryAndCrop: Bool = false
+    public var aiEdits: Bool = false
+
+    public init(
+        light: Bool = true,
+        color: Bool = true,
+        styleAndLook: Bool = true,
+        levelsAndCurves: Bool = false,
+        detailAndHDR: Bool = false,
+        geometryAndCrop: Bool = false,
+        aiEdits: Bool = false
+    ) {
+        self.light = light
+        self.color = color
+        self.styleAndLook = styleAndLook
+        self.levelsAndCurves = levelsAndCurves
+        self.detailAndHDR = detailAndHDR
+        self.geometryAndCrop = geometryAndCrop
+        self.aiEdits = aiEdits
+    }
+
+    public static let defaultLightAndColor = EditSyncOptions()
+
+    public static let all = EditSyncOptions(
+        light: true,
+        color: true,
+        styleAndLook: true,
+        levelsAndCurves: true,
+        detailAndHDR: true,
+        geometryAndCrop: true,
+        aiEdits: true
+    )
+
+    public var hasAnySelection: Bool {
+        light || color || styleAndLook || levelsAndCurves || detailAndHDR || geometryAndCrop || aiEdits
+    }
+
+    public var isAllSelected: Bool {
+        light && color && styleAndLook && levelsAndCurves && detailAndHDR && geometryAndCrop && aiEdits
+    }
+}
+
+/// Mean and covariance of perceptual (gamma-encoded) RGB, measured at a small proxy size.
+public struct ColorMatchStats: Codable, Equatable, Sendable {
+    public var mean: [Double]        // [R, G, B]
+    public var covariance: [Double]  // 3x3 row-major
+    public var sampleCount: Int
+
+    public init(mean: [Double], covariance: [Double], sampleCount: Int) {
+        self.mean = mean
+        self.covariance = covariance
+        self.sampleCount = sampleCount
+    }
+
+    public var isValid: Bool {
+        mean.count == 3 && covariance.count == 9 && sampleCount > 0
+            && mean.allSatisfy(\.isFinite) && covariance.allSatisfy(\.isFinite)
+    }
+}
+
+public struct ColorMatchSettings: Codable, Equatable, Sendable {
+    public var referencePhotoID: UUID
+    public var referenceName: String
+    public var target: ColorMatchStats
+    public var strength: Double          // 0.0 ... 1.0
+    public var preserveLuminance: Bool
+
+    public init(
+        referencePhotoID: UUID,
+        referenceName: String,
+        target: ColorMatchStats,
+        strength: Double = 0.8,
+        preserveLuminance: Bool = false
+    ) {
+        self.referencePhotoID = referencePhotoID
+        self.referenceName = referenceName
+        self.target = target
+        self.strength = max(0, min(1, strength))
+        self.preserveLuminance = preserveLuminance
     }
 }
 
@@ -181,6 +460,26 @@ public struct PhotoAsset: Identifiable, Codable, Equatable, Sendable {
     public var width: Int
     public var height: Int
     public var edits: EditParameters
+    public var caption: String = ""
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case relativePath
+        case fileName
+        case captureDate
+        case importDate
+        case rating
+        case cameraModel
+        case lensModel
+        case iso
+        case shutterSpeed
+        case aperture
+        case focalLength
+        case width
+        case height
+        case edits
+        case caption
+    }
 
     public init(
         id: UUID = UUID(),
@@ -197,7 +496,8 @@ public struct PhotoAsset: Identifiable, Codable, Equatable, Sendable {
         focalLength: Double? = nil,
         width: Int = 0,
         height: Int = 0,
-        edits: EditParameters = EditParameters()
+        edits: EditParameters = EditParameters(),
+        caption: String = ""
     ) {
         self.id = id
         self.relativePath = relativePath
@@ -214,6 +514,27 @@ public struct PhotoAsset: Identifiable, Codable, Equatable, Sendable {
         self.width = width
         self.height = height
         self.edits = edits
+        self.caption = caption
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(UUID.self, forKey: .id)
+        self.relativePath = try c.decode(String.self, forKey: .relativePath)
+        self.fileName = try c.decode(String.self, forKey: .fileName)
+        self.captureDate = try c.decode(Date.self, forKey: .captureDate)
+        self.importDate = try c.decode(Date.self, forKey: .importDate)
+        self.rating = min(5, max(0, try c.decode(Int.self, forKey: .rating)))
+        self.cameraModel = try c.decodeIfPresent(String.self, forKey: .cameraModel)
+        self.lensModel = try c.decodeIfPresent(String.self, forKey: .lensModel)
+        self.iso = try c.decodeIfPresent(Int.self, forKey: .iso)
+        self.shutterSpeed = try c.decodeIfPresent(String.self, forKey: .shutterSpeed)
+        self.aperture = try c.decodeIfPresent(Double.self, forKey: .aperture)
+        self.focalLength = try c.decodeIfPresent(Double.self, forKey: .focalLength)
+        self.width = try c.decode(Int.self, forKey: .width)
+        self.height = try c.decode(Int.self, forKey: .height)
+        self.edits = try c.decode(EditParameters.self, forKey: .edits)
+        self.caption = try c.decodeIfPresent(String.self, forKey: .caption) ?? ""
     }
 }
 

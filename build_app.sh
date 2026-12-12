@@ -27,6 +27,8 @@ APP_DIR="R5Studio.app"
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS"
 mkdir -p "$APP_DIR/Contents/Resources"
+mkdir -p "$APP_DIR/Contents/Resources/zh-Hant.lproj"
+mkdir -p "$APP_DIR/Contents/Resources/en.lproj"
 
 cp ".build/release/R5Studio" "$APP_DIR/Contents/MacOS/R5Studio"
 if [[ -f "Resources/AppIcon.icns" ]]; then
@@ -38,6 +40,13 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>zh-Hant</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>zh-Hant</string>
+        <string>en</string>
+    </array>
     <key>CFBundleExecutable</key>
     <string>R5Studio</string>
     <key>CFBundleIconFile</key>
@@ -49,9 +58,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.4.1</string>
+    <string>0.6.0</string>
     <key>CFBundleVersion</key>
-    <string>2026.12.11.3</string>
+    <string>2026.12.12.1</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>NSHighResolutionCapable</key>

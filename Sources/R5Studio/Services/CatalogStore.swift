@@ -3,6 +3,40 @@ import SQLite3
 
 private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
+public struct PhotoFingerprint: Sendable, Equatable {
+    public let id: UUID
+    public let relativePath: String
+    public let fileName: String
+    public let captureDate: Date
+    public let width: Int
+    public let height: Int
+    public let cameraModel: String?
+    public let fileSize: UInt64?
+    public let thumbDHash: UInt64?
+
+    public init(
+        id: UUID,
+        relativePath: String,
+        fileName: String,
+        captureDate: Date,
+        width: Int,
+        height: Int,
+        cameraModel: String?,
+        fileSize: UInt64?,
+        thumbDHash: UInt64?
+    ) {
+        self.id = id
+        self.relativePath = relativePath
+        self.fileName = fileName
+        self.captureDate = captureDate
+        self.width = width
+        self.height = height
+        self.cameraModel = cameraModel
+        self.fileSize = fileSize
+        self.thumbDHash = thumbDHash
+    }
+}
+
 public actor CatalogStore {
     public let libraryRoot: URL
     public let catalogDirectory: URL
@@ -78,7 +112,10 @@ public actor CatalogStore {
             focal_length REAL,
             width INTEGER NOT NULL DEFAULT 0,
             height INTEGER NOT NULL DEFAULT 0,
-            edits_json TEXT NOT NULL
+            edits_json TEXT NOT NULL,
+            file_size INTEGER,
+            thumb_dhash INTEGER,
+            caption TEXT NOT NULL DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS idx_photos_capture_date ON photos(capture_date DESC);
         CREATE INDEX IF NOT EXISTS idx_photos_rating ON photos(rating);
@@ -105,6 +142,45 @@ public actor CatalogStore {
             sqlite3_free(errMsg)
             throw NSError(domain: "R5Studio.Catalog", code: 2, userInfo: [NSLocalizedDescriptionKey: msg])
         }
+        try migrateSchemaIfNeeded(on: db)
+    }
+
+    private static func tableColumns(on db: OpaquePointer, table: String) -> Set<String> {
+        var cols: Set<String> = []
+        var stmt: OpaquePointer?
+        let sql = "PRAGMA table_info(\(table));"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return cols }
+        defer { sqlite3_finalize(stmt) }
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let namePtr = sqlite3_column_text(stmt, 1) {
+                cols.insert(String(cString: namePtr))
+            }
+        }
+        return cols
+    }
+
+    private static func migrateSchemaIfNeeded(on db: OpaquePointer) throws {
+        let cols = tableColumns(on: db, table: "photos")
+        var migrations: [String] = []
+        if !cols.contains("file_size") {
+            migrations.append("ALTER TABLE photos ADD COLUMN file_size INTEGER;")
+        }
+        if !cols.contains("thumb_dhash") {
+            migrations.append("ALTER TABLE photos ADD COLUMN thumb_dhash INTEGER;")
+        }
+        if !cols.contains("caption") {
+            migrations.append("ALTER TABLE photos ADD COLUMN caption TEXT NOT NULL DEFAULT '';")
+        }
+        migrations.append("CREATE INDEX IF NOT EXISTS idx_photos_file_name_size ON photos(file_name, file_size);")
+
+        for stmtSQL in migrations {
+            var errMsg: UnsafeMutablePointer<CChar>?
+            if sqlite3_exec(db, stmtSQL, nil, nil, &errMsg) != SQLITE_OK {
+                let msg = errMsg.map { String(cString: $0) } ?? "Schema migration failed"
+                sqlite3_free(errMsg)
+                throw NSError(domain: "R5Studio.Catalog", code: 2, userInfo: [NSLocalizedDescriptionKey: msg])
+            }
+        }
     }
 
     public func fileURL(for asset: PhotoAsset) -> URL {
@@ -119,7 +195,7 @@ public actor CatalogStore {
         let sql = """
         SELECT id, relative_path, file_name, capture_date, import_date, rating,
                camera_model, lens_model, iso, shutter_speed, aperture, focal_length,
-               width, height, edits_json
+               width, height, edits_json, caption
         FROM photos
         ORDER BY capture_date ASC, file_name ASC;
         """
@@ -158,6 +234,7 @@ public actor CatalogStore {
 
             let editsStr = String(cString: editsCStr)
             let edits = (try? decoder.decode(EditParameters.self, from: Data(editsStr.utf8))) ?? EditParameters()
+            let caption = columnString(stmt, index: 15) ?? ""
 
             results.append(PhotoAsset(
                 id: id,
@@ -174,19 +251,20 @@ public actor CatalogStore {
                 focalLength: focalLength,
                 width: width,
                 height: height,
-                edits: edits
+                edits: edits,
+                caption: caption
             ))
         }
         return results
     }
 
-    public func upsertPhoto(_ asset: PhotoAsset) throws {
+    public func upsertPhoto(_ asset: PhotoAsset, fileSize: UInt64? = nil, thumbDHash: UInt64? = nil) throws {
         let sql = """
         INSERT INTO photos (
             id, relative_path, file_name, capture_date, import_date, rating,
             camera_model, lens_model, iso, shutter_speed, aperture, focal_length,
-            width, height, edits_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            width, height, edits_json, file_size, thumb_dhash, caption
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(relative_path) DO UPDATE SET
             file_name = excluded.file_name,
             capture_date = excluded.capture_date,
@@ -199,7 +277,10 @@ public actor CatalogStore {
             focal_length = excluded.focal_length,
             width = excluded.width,
             height = excluded.height,
-            edits_json = excluded.edits_json;
+            edits_json = excluded.edits_json,
+            file_size = COALESCE(excluded.file_size, photos.file_size),
+            thumb_dhash = COALESCE(excluded.thumb_dhash, photos.thumb_dhash),
+            caption = excluded.caption;
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -225,6 +306,17 @@ public actor CatalogStore {
         sqlite3_bind_int(stmt, 13, Int32(asset.width))
         sqlite3_bind_int(stmt, 14, Int32(asset.height))
         sqlite3_bind_text(stmt, 15, editsJSON, -1, SQLITE_TRANSIENT)
+        if let fileSize {
+            sqlite3_bind_int64(stmt, 16, Int64(clamping: fileSize))
+        } else {
+            sqlite3_bind_null(stmt, 16)
+        }
+        if let thumbDHash {
+            sqlite3_bind_int64(stmt, 17, Int64(bitPattern: thumbDHash))
+        } else {
+            sqlite3_bind_null(stmt, 17)
+        }
+        sqlite3_bind_text(stmt, 18, asset.caption, -1, SQLITE_TRANSIENT)
 
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw lastSQLiteError()
@@ -233,8 +325,119 @@ public actor CatalogStore {
             id: asset.id,
             relativePath: asset.relativePath,
             rating: asset.rating,
-            edits: asset.edits
+            edits: asset.edits,
+            caption: asset.caption
         )
+    }
+
+    public func updateFingerprint(id: UUID, fileSize: UInt64?, thumbDHash: UInt64?) throws {
+        let sql = """
+        UPDATE photos
+        SET file_size = COALESCE(?, file_size),
+            thumb_dhash = COALESCE(?, thumb_dhash)
+        WHERE id = ?;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw lastSQLiteError()
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        if let fileSize {
+            sqlite3_bind_int64(stmt, 1, Int64(clamping: fileSize))
+        } else {
+            sqlite3_bind_null(stmt, 1)
+        }
+        if let thumbDHash {
+            sqlite3_bind_int64(stmt, 2, Int64(bitPattern: thumbDHash))
+        } else {
+            sqlite3_bind_null(stmt, 2)
+        }
+        sqlite3_bind_text(stmt, 3, id.uuidString, -1, SQLITE_TRANSIENT)
+
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw lastSQLiteError()
+        }
+    }
+
+    public func loadFingerprints() throws -> [PhotoFingerprint] {
+        Self.readFingerprints(from: db)
+    }
+
+    /// Fast read-only snapshot of stored photo fingerprints for duplicate detection during import scanning.
+    public static func loadFingerprintsReadOnly(libraryRoot: URL) -> [PhotoFingerprint] {
+        let dbURL = libraryRoot
+            .appendingPathComponent(".r5studio", isDirectory: true)
+            .appendingPathComponent("catalog.sqlite")
+        guard FileManager.default.fileExists(atPath: dbURL.path) else {
+            return []
+        }
+
+        var handle: OpaquePointer?
+        guard sqlite3_open_v2(dbURL.path, &handle, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
+              let dbHandle = handle else {
+            if let handle { sqlite3_close(handle) }
+            return []
+        }
+        defer { sqlite3_close(dbHandle) }
+        sqlite3_busy_timeout(dbHandle, 500)
+        return readFingerprints(from: dbHandle)
+    }
+
+    private static func readFingerprints(from db: OpaquePointer) -> [PhotoFingerprint] {
+        let cols = tableColumns(on: db, table: "photos")
+        let hasFileSize = cols.contains("file_size")
+        let hasThumbDHash = cols.contains("thumb_dhash")
+
+        let sql = """
+        SELECT id, relative_path, file_name, capture_date, width, height, camera_model,
+               \(hasFileSize ? "file_size" : "NULL"),
+               \(hasThumbDHash ? "thumb_dhash" : "NULL")
+        FROM photos;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            return []
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        var results: [PhotoFingerprint] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard
+                let idCStr = sqlite3_column_text(stmt, 0),
+                let id = UUID(uuidString: String(cString: idCStr)),
+                let relPathCStr = sqlite3_column_text(stmt, 1),
+                let fileNameCStr = sqlite3_column_text(stmt, 2)
+            else { continue }
+
+            let relPath = String(cString: relPathCStr)
+            let fileName = String(cString: fileNameCStr)
+            let captureDate = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 3))
+            let width = Int(sqlite3_column_int(stmt, 4))
+            let height = Int(sqlite3_column_int(stmt, 5))
+            let cameraModel: String? = sqlite3_column_type(stmt, 6) == SQLITE_NULL
+                ? nil
+                : sqlite3_column_text(stmt, 6).map { String(cString: $0) }
+            let fileSize: UInt64? = sqlite3_column_type(stmt, 7) == SQLITE_NULL
+                ? nil
+                : UInt64(max(0, sqlite3_column_int64(stmt, 7)))
+            let thumbDHash: UInt64? = sqlite3_column_type(stmt, 8) == SQLITE_NULL
+                ? nil
+                : UInt64(bitPattern: sqlite3_column_int64(stmt, 8))
+
+            results.append(PhotoFingerprint(
+                id: id,
+                relativePath: relPath,
+                fileName: fileName,
+                captureDate: captureDate,
+                width: width,
+                height: height,
+                cameraModel: cameraModel,
+                fileSize: fileSize,
+                thumbDHash: thumbDHash
+            ))
+        }
+        return results
     }
 
     public func updateRating(id: UUID, rating: Int) throws {
@@ -275,6 +478,46 @@ public actor CatalogStore {
         syncMetadataSidecarFromDB(id: id)
     }
 
+    public func updateCaption(id: UUID, caption: String) throws {
+        let sql = "UPDATE photos SET caption = ? WHERE id = ?;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw lastSQLiteError()
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_text(stmt, 1, caption, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, id.uuidString, -1, SQLITE_TRANSIENT)
+
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw lastSQLiteError()
+        }
+        syncMetadataSidecarFromDB(id: id)
+    }
+
+    public func deletePhoto(id: UUID) throws {
+        let statements = [
+            "DELETE FROM photos WHERE id = ?;",
+            "DELETE FROM history_nodes WHERE photo_id = ?;",
+            "DELETE FROM history_state WHERE photo_id = ?;"
+        ]
+        for sql in statements {
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw lastSQLiteError()
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, id.uuidString, -1, SQLITE_TRANSIENT)
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                throw lastSQLiteError()
+            }
+        }
+        let sidecarURL = metadataDirectory.appendingPathComponent("\(id.uuidString).json")
+        if FileManager.default.fileExists(atPath: sidecarURL.path) {
+            try? FileManager.default.removeItem(at: sidecarURL)
+        }
+    }
+
     public func allPhotoIDs() throws -> Set<UUID> {
         let sql = "SELECT id FROM photos;"
         var stmt: OpaquePointer?
@@ -298,15 +541,40 @@ public actor CatalogStore {
         let relativePath: String
         let rating: Int
         let edits: EditParameters
+        let caption: String
         let updatedAt: Date
+
+        private enum CodingKeys: String, CodingKey {
+            case id, relativePath, rating, edits, caption, updatedAt
+        }
+
+        init(id: UUID, relativePath: String, rating: Int, edits: EditParameters, caption: String, updatedAt: Date) {
+            self.id = id
+            self.relativePath = relativePath
+            self.rating = rating
+            self.edits = edits
+            self.caption = caption
+            self.updatedAt = updatedAt
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.id = try c.decode(UUID.self, forKey: .id)
+            self.relativePath = try c.decode(String.self, forKey: .relativePath)
+            self.rating = try c.decode(Int.self, forKey: .rating)
+            self.edits = try c.decode(EditParameters.self, forKey: .edits)
+            self.caption = try c.decodeIfPresent(String.self, forKey: .caption) ?? ""
+            self.updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+        }
     }
 
-    private func writeMetadataSidecar(id: UUID, relativePath: String, rating: Int, edits: EditParameters) {
+    private func writeMetadataSidecar(id: UUID, relativePath: String, rating: Int, edits: EditParameters, caption: String) {
         let sidecar = MetadataSidecar(
             id: id,
             relativePath: relativePath,
             rating: rating,
             edits: edits,
+            caption: caption,
             updatedAt: Date()
         )
         let encoder = JSONEncoder()
@@ -318,7 +586,7 @@ public actor CatalogStore {
     }
 
     private func syncMetadataSidecarFromDB(id: UUID) {
-        let sql = "SELECT relative_path, rating, edits_json FROM photos WHERE id = ? LIMIT 1;"
+        let sql = "SELECT relative_path, rating, edits_json, caption FROM photos WHERE id = ? LIMIT 1;"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
         defer { sqlite3_finalize(stmt) }
@@ -332,7 +600,8 @@ public actor CatalogStore {
         let rating = Int(sqlite3_column_int(stmt, 1))
         let editsStr = String(cString: editsPtr)
         let edits = (try? JSONDecoder().decode(EditParameters.self, from: Data(editsStr.utf8))) ?? EditParameters()
-        writeMetadataSidecar(id: id, relativePath: relativePath, rating: rating, edits: edits)
+        let caption = columnString(stmt, index: 3) ?? ""
+        writeMetadataSidecar(id: id, relativePath: relativePath, rating: rating, edits: edits, caption: caption)
     }
 
     public func exists(relativePath: String) -> Bool {

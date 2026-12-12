@@ -7,7 +7,7 @@ struct ImportSheetView: View {
 
     @State private var skipExisting: Bool = true
     @State private var hideExisting: Bool = false
-    @State private var autoApplyVicStyle: Bool = true
+    @State private var autoApplyVicStyle: Bool = false
 
     private let columns = [
         GridItem(.adaptive(minimum: 148, maximum: 170), spacing: 12)
@@ -34,15 +34,29 @@ struct ImportSheetView: View {
         viewModel.importCandidates.filter { $0.alreadyExists }.count
     }
 
+    private var thumbnailMatchCount: Int {
+        viewModel.importCandidates.filter { $0.duplicateMatch == .thumbnailPerceptual }.count
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             // Header
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("選擇要匯入的照片")
-                        .font(.title3.bold())
+                    HStack(spacing: 8) {
+                        Text("選擇要匯入的照片")
+                            .font(.title3.bold())
+                        Text("快速比對：Metadata + 縮圖")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.secondary.opacity(0.12))
+                            .clipShape(Capsule())
+                    }
                     if let source = viewModel.importSourceURL {
-                        Text("來源：\(source.path)（共 \(viewModel.importCandidates.count) 張：新照片 \(newCount) 張，已存在 \(existingCount) 張）")
+                        let visualNote = thumbnailMatchCount > 0 ? "，含畫面相似 \(thumbnailMatchCount) 張" : ""
+                        Text("來源：\(source.path)（共 \(viewModel.importCandidates.count) 張：新照片 \(newCount) 張，已存在 \(existingCount) 張\(visualNote)）")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -111,7 +125,7 @@ struct ImportSheetView: View {
             if viewModel.isScanningImport {
                 VStack(spacing: 12) {
                     ProgressView()
-                    Text("正在掃描照片與比對 ~/Pictures/R5Studio 現有檔案...")
+                    Text("正在並行掃描照片（快速 Metadata 與縮圖畫面比對）...")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
@@ -199,13 +213,15 @@ struct ImportCandidateCell: View {
                     .padding(6)
 
                 if candidate.alreadyExists {
-                    Text("已存在")
+                    let isPerceptual = candidate.duplicateMatch == .thumbnailPerceptual
+                    Text(isPerceptual ? "畫面重複" : "已存在")
                         .font(.system(size: 10, weight: .semibold))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(Color.green.opacity(0.85))
+                        .background((isPerceptual ? Color.orange : Color.green).opacity(0.85))
                         .foregroundStyle(.white)
                         .clipShape(RoundedRectangle(cornerRadius: 4))
+                        .help(isPerceptual ? "透過縮圖畫面比對偵測為重複照片" : "透過檔案與 Metadata 快速比對偵測為已存在")
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
                         .padding(6)
                 }
