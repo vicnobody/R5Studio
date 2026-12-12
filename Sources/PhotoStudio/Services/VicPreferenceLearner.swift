@@ -66,7 +66,7 @@ public final class VicPreferenceLearner: @unchecked Sendable {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
         return appSupport
-            .appendingPathComponent("R5Studio", isDirectory: true)
+            .appendingPathComponent("PhotoStudio", isDirectory: true)
             .appendingPathComponent("vic_learned_profile.json")
     }
 

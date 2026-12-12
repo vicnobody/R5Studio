@@ -1,5 +1,5 @@
 .build/
 .swiftpm/
-R5Studio.app/
+PhotoStudio.app/
 *.zip
 .DS_Store

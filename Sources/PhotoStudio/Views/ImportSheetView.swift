@@ -231,7 +231,7 @@ struct ImportSheetView: View {
             // Footer
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("已勾選 \(selectedCount) 張準備匯入至 ~/Pictures/R5Studio")
+                    Text("已勾選 \(selectedCount) 張準備匯入至 ~/Pictures/PhotoStudio")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     if let etaText = estimatedImportTimeText {

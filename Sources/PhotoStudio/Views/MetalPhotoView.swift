@@ -476,8 +476,8 @@ struct MetalPhotoView: NSViewRepresentable {
                 return
             }
             commandBuffer.label = request.mipmapped
-                ? "R5Studio.TextureBake.Mipmapped"
-                : "R5Studio.TextureBake.Interactive"
+                ? "PhotoStudio.TextureBake.Mipmapped"
+                : "PhotoStudio.TextureBake.Interactive"
 
             let destination = CIRenderDestination(
                 width: texWidth,
@@ -630,7 +630,7 @@ struct MetalPhotoView: NSViewRepresentable {
                   let drawable = view.currentDrawable else {
                 return
             }
-            commandBuffer.label = "R5Studio.PhotoDisplay"
+            commandBuffer.label = "PhotoStudio.PhotoDisplay"
 
             let drawableWidth = view.drawableSize.width
             let drawableHeight = view.drawableSize.height

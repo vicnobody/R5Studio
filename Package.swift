@@ -2,17 +2,17 @@
 import PackageDescription
 
 let package = Package(
-    name: "R5Studio",
+    name: "PhotoStudio",
     platforms: [
         .macOS(.v15)
     ],
     products: [
-        .executable(name: "R5Studio", targets: ["R5Studio"])
+        .executable(name: "PhotoStudio", targets: ["PhotoStudio"])
     ],
     targets: [
         .target(
-            name: "R5StudioCore",
-            path: "Sources/R5Studio",
+            name: "PhotoStudioCore",
+            path: "Sources/PhotoStudio",
             linkerSettings: [
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("AppKit"),
@@ -28,14 +28,14 @@ let package = Package(
             ]
         ),
         .executableTarget(
-            name: "R5Studio",
-            dependencies: ["R5StudioCore"],
-            path: "Sources/R5StudioApp"
+            name: "PhotoStudio",
+            dependencies: ["PhotoStudioCore"],
+            path: "Sources/PhotoStudioApp"
         ),
         .executableTarget(
-            name: "R5StudioVerify",
-            dependencies: ["R5StudioCore"],
-            path: "Sources/R5StudioVerify"
+            name: "PhotoStudioVerify",
+            dependencies: ["PhotoStudioCore"],
+            path: "Sources/PhotoStudioVerify"
         )
     ]
 )

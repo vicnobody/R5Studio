@@ -1,9 +1,9 @@
 import AppKit
-import R5StudioCore
+import PhotoStudioCore
 import SwiftUI
 
 @main
-struct R5StudioApp: App {
+struct PhotoStudioApp: App {
     @State private var viewModel = LibraryViewModel()
     @State private var showKeyboardShortcuts = false
     @State private var showAIFeaturesGuide = false
@@ -300,14 +300,14 @@ enum AppMenuLocalizer {
 
     private static let itemPairs: [(zh: String, en: String)] = [
         // App menu
-        ("關於 R5Studio", "About R5Studio"),
+        ("關於 PhotoStudio", "About PhotoStudio"),
         ("設定…", "Settings…"),
         ("偏好設定…", "Preferences…"),
         ("服務", "Services"),
-        ("隱藏 R5Studio", "Hide R5Studio"),
+        ("隱藏 PhotoStudio", "Hide PhotoStudio"),
         ("隱藏其他", "Hide Others"),
         ("顯示全部", "Show All"),
-        ("結束 R5Studio", "Quit R5Studio"),
+        ("結束 PhotoStudio", "Quit PhotoStudio"),
         // File menu
         ("新增視窗", "New Window"),
         ("新增標籤頁", "New Tab"),
@@ -358,7 +358,7 @@ enum AppMenuLocalizer {
         ("合併所有視窗", "Merge All Windows"),
         ("將此程式所有視窗移至最前", "Bring All to Front"),
         // Help menu
-        ("R5Studio 輔助說明", "R5Studio Help"),
+        ("PhotoStudio 輔助說明", "PhotoStudio Help"),
     ]
 
     static func scheduleApply(for language: AppLanguage) {
@@ -518,7 +518,7 @@ struct KeyboardShortcutsSheet: View {
         VStack(spacing: 0) {
             HStack {
                 Label(
-                    L("R5Studio 快捷鍵總覽", "R5Studio Keyboard Shortcuts"),
+                    L("PhotoStudio 快捷鍵總覽", "PhotoStudio Keyboard Shortcuts"),
                     systemImage: "keyboard"
                 )
                 .font(.title3.weight(.semibold))
@@ -709,7 +709,7 @@ struct AIFeaturesGuideSheet: View {
         VStack(spacing: 0) {
             HStack {
                 Label(
-                    L("R5Studio AI 功能使用指南", "R5Studio AI Features Guide"),
+                    L("PhotoStudio AI 功能使用指南", "PhotoStudio AI Features Guide"),
                     systemImage: "sparkles"
                 )
                 .font(.title3.weight(.semibold))
@@ -853,7 +853,7 @@ struct AppSettingsView: View {
 
             Section(L("關於", "About")) {
                 HStack {
-                    Text("R5Studio")
+                    Text("PhotoStudio")
                         .fontWeight(.medium)
                     Spacer()
                     Text(AppInfo.displayVersion)

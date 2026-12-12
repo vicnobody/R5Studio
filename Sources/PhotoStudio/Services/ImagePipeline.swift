@@ -60,7 +60,7 @@ public final class ImagePipeline: @unchecked Sendable {
     public let displayP3ColorSpace: CGColorSpace
     public let srgbColorSpace: CGColorSpace
 
-    public static let cacheLimitUserDefaultsKey = "R5Studio.CacheLimitGB"
+    public static let cacheLimitUserDefaultsKey = "PhotoStudio.CacheLimitGB"
     public static let defaultCacheLimitGB: Double = 2.0
     public static let minCacheLimitGB: Double = 0.5
     public static let maxCacheLimitGB: Double = 16.0
@@ -1958,7 +1958,7 @@ public final class ImagePipeline: @unchecked Sendable {
             focalLength: asset.focalLength,
             maskDirectory: maskDirectory
         ) else {
-            throw NSError(domain: "R5Studio.Export", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to render \(asset.fileName)"])
+            throw NSError(domain: "PhotoStudio.Export", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to render \(asset.fileName)"])
         }
 
         if options.superResScale != .none {

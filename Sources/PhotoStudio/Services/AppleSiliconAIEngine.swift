@@ -46,7 +46,7 @@ public final class AppleSiliconAIEngine: @unchecked Sendable {
 
     private init() {
         let appSupport = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/R5Studio/Models", isDirectory: true)
+            .appendingPathComponent("Library/Application Support/PhotoStudio/Models", isDirectory: true)
         self.modelsDirectory = appSupport
         self.pythonExecutable = appSupport.appendingPathComponent(".venv/bin/python")
         self.runnerScript = appSupport.appendingPathComponent("r5_ai_runner.py")
@@ -597,7 +597,7 @@ public final class AppleSiliconAIEngine: @unchecked Sendable {
 
     private func makeTempDirectory() -> URL {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("R5StudioAI_\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("PhotoStudioAI_\(UUID().uuidString)", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }

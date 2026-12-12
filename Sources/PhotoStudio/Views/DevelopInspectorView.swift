@@ -521,7 +521,7 @@ struct DevelopInspectorView: View {
                 .help(
                     viewModel.isVicLUTAvailable
                         ? "套用個人化 Vic 3D LUT Core ML 模型"
-                        : "無法啟動：找不到 VicIA3DLUT.mlpackage 或 vic_basis_luts.bin，請放置於 ~/Library/Application Support/R5Studio/Models/vic_ia3dlut/"
+                        : "無法啟動：找不到 VicIA3DLUT.mlpackage 或 vic_basis_luts.bin，請放置於 ~/Library/Application Support/PhotoStudio/Models/vic_ia3dlut/"
                 )
                 styleGridButton(title: "現實", isActive: activeID == MasterLook.natural.rawValue, metrics: metrics) {
                     viewModel.applyMasterLook(.natural)

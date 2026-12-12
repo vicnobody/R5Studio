@@ -20,7 +20,7 @@ public enum AppLanguage: String, CaseIterable, Identifiable, Codable, Sendable {
 public final class AppLanguageManager {
     public static let shared = AppLanguageManager()
 
-    private static let storageKey = "R5Studio.AppLanguage"
+    private static let storageKey = "PhotoStudio.AppLanguage"
 
     public var language: AppLanguage {
         didSet {

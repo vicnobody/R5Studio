@@ -40,7 +40,7 @@ public final class ThumbnailMemoryCache: @unchecked Sendable {
 @MainActor
 @Observable
 public final class LibraryViewModel {
-    private static let lastPrimaryPhotoDefaultsKey = "R5Studio.LastPrimaryPhotoID"
+    private static let lastPrimaryPhotoDefaultsKey = "PhotoStudio.LastPrimaryPhotoID"
 
     public var catalog: CatalogStore?
     public var libraryRoot: URL = CatalogStore.defaultLibraryRoot

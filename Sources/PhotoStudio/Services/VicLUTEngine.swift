@@ -27,7 +27,7 @@ public final class VicLUTEngine: @unchecked Sendable {
 
     private init() {
         let dir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/R5Studio/Models/vic_ia3dlut", isDirectory: true)
+            .appendingPathComponent("Library/Application Support/PhotoStudio/Models/vic_ia3dlut", isDirectory: true)
         self.modelDirectory = dir
         self.packageURL = dir.appendingPathComponent("VicIA3DLUT.mlpackage", isDirectory: true)
         self.compiledURL = dir.appendingPathComponent("VicIA3DLUT.mlmodelc", isDirectory: true)

@@ -1,6 +1,6 @@
-# AGENTS.md — R5Studio Engineering Log & Architecture Guide
+# AGENTS.md — PhotoStudio Engineering Log & Architecture Guide
 
-This document is the technical reference for AI agents and contributors working on **R5Studio** (`/Users/hsucw/.gemini/antigravity/scratch/R5Studio`).
+This document is the technical reference for AI agents and contributors working on **PhotoStudio** (`/Users/hsucw/.gemini/antigravity/scratch/PhotoStudio`).
 
 ---
 
@@ -8,7 +8,7 @@ This document is the technical reference for AI agents and contributors working 
 
 `Package.swift` defines three targets on `macOS(.v15)` (`swift-tools-version: 6.0`):
 
-- **`R5StudioCore`** (`Sources/R5Studio/`):
+- **`PhotoStudioCore`** (`Sources/PhotoStudio/`):
   - `Models/Models.swift` — Core data models (`PhotoAsset`, `EditParameters`, `EditSyncOptions`, `MasterLook`, `HistoryNode`, `ExportOptions`, `InpaintTier`, `SuperResScale`, `AppInfo` v0.7.0) with selective batch sync (`EditParameters.applying(_:options:)`) and backward-compatible `Codable` decoding.
   - `Services/CatalogStore.swift` — Actor-isolated SQLite (`sqlite3`) catalog, branching history graph persistence, caption storage, and `.r5studio/metadata/<photoID>.json` sidecar writer.
   - `Services/LibraryMaintenance.swift` — `LibraryCleanupReport`, `cleanupOrphanedArtifacts(in:)`, and library-wide duplicate scan/resolution.
@@ -37,8 +37,8 @@ This document is the technical reference for AI agents and contributors working 
   - `Views/HistogramAndCurveView.swift` — 64-bin SDR/HDR RGB histogram and interactive 4-channel PCHIP tone curve editor.
   - `Views/ImportSheetView.swift` — Card/folder import modal with `autoApplyVicStyle` toggle (default OFF).
   - `Views/ExportSheetView.swift` — Export modal for HDR Gain Map JPEG, SDR JPEG, PNG, and 16-bit TIFF.
-- **`R5Studio`** (`Sources/R5StudioApp/R5StudioApp.swift`) — `@main` SwiftUI app entry point (`NSApplication.shared.setActivationPolicy(.regular)`).
-- **`R5StudioVerify`** (`Sources/R5StudioVerify/main.swift`) — End-to-end headless verification CLI.
+- **`PhotoStudio`** (`Sources/PhotoStudioApp/PhotoStudioApp.swift`) — `@main` SwiftUI app entry point (`NSApplication.shared.setActivationPolicy(.regular)`).
+- **`PhotoStudioVerify`** (`Sources/PhotoStudioVerify/main.swift`) — End-to-end headless verification CLI.
 
 ---
 
@@ -65,13 +65,13 @@ This document is the technical reference for AI agents and contributors working 
 
 ### E. `Vic-IA-3DLUT` Core ML Training & Tensor Layout
 - Trained on 140 matched `(CIRAWFilter neutral CR3, Lightroom JPG)` pairs from `/Volumes/photo/2026` (`13.97 dB -> 18.78 dB` hold-out validation PSNR, `+4.81 dB` gain).
-- Model files live at `~/Library/Application Support/R5Studio/Models/vic_ia3dlut/`:
+- Model files live at `~/Library/Application Support/PhotoStudio/Models/vic_ia3dlut/`:
   - `VicIA3DLUT.mlpackage` (`504 KB` FP16): input `image` `[1, 3, 256, 256]` Float32 `[0..1]` NCHW sRGB -> output `weights` `[1, 5]` Float32 softmax.
   - `vic_basis_luts.bin` (`2,156,220` bytes): Float32 C-order `[5, 33, 33, 33, 3]` in `[0..1]` RGB.
 - When building `CIColorCubeWithColorSpace` `cubeData` (`33*33*33*4` Float32 RGBA), iterate **B outermost, G middle, R innermost**: `cubeIdx = (b * 33 * 33 + g * 33 + r) * 4`.
 
 ### F. Standalone `R5AIApps` Testbed
-- Four standalone macOS SwiftUI comparison apps live under `/Users/hsucw/.gemini/antigravity/scratch/R5AIApps/` (`R5AI-Inpaint`, `R5AI-Denoise`, `R5AI-Style`, `R5AI-Outpaint`) for isolated A/B testing of AI models vs Core Image baselines. Keep them independent of `R5Studio`.
+- Four standalone macOS SwiftUI comparison apps live under `/Users/hsucw/.gemini/antigravity/scratch/R5AIApps/` (`R5AI-Inpaint`, `R5AI-Denoise`, `R5AI-Style`, `R5AI-Outpaint`) for isolated A/B testing of AI models vs Core Image baselines. Keep them independent of `PhotoStudio`.
 
 ---
 
@@ -79,7 +79,7 @@ This document is the technical reference for AI agents and contributors working 
 
 1. **Swift 6 Concurrency**: Respect `@MainActor` isolation on `LibraryViewModel` and `actor` isolation on `CatalogStore`. Keep heavy `CIRAWFilter` / `CoreML` work off `MainActor`.
 2. **SwiftPM in Sandboxed Terminals**: Always pass `--disable-sandbox` to `swift build` / `swift run` when running inside sandboxed agent shells.
-3. **Version Bumps**: Before any release, update `AppInfo.version` / `AppInfo.build` in `Sources/R5Studio/Models/Models.swift` **and** `CFBundleShortVersionString` / `CFBundleVersion` in `build_app.sh`.
+3. **Version Bumps**: Before any release, update `AppInfo.version` / `AppInfo.build` in `Sources/PhotoStudio/Models/Models.swift` **and** `CFBundleShortVersionString` / `CFBundleVersion` in `build_app.sh`.
 4. **Pre-Release Verification**:
-   - Run `swift run --disable-sandbox R5StudioVerify` and confirm `ALL VERIFICATION CHECKS PASSED!`.
-   - Run `./build_app.sh` and confirm `R5Studio.app` and `~/Desktop/R5Studio.app` update cleanly.
+   - Run `swift run --disable-sandbox PhotoStudioVerify` and confirm `ALL VERIFICATION CHECKS PASSED!`.
+   - Run `./build_app.sh` and confirm `PhotoStudio.app` and `~/Desktop/PhotoStudio.app` update cleanly.

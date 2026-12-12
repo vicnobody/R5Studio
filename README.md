@@ -1,15 +1,15 @@
-# R5Studio
+# PhotoStudio
 
-**R5Studio** is a native macOS 15+ (Apple Silicon M1/M4) RAW photo management, color-grading, and HDR Gain Map studio built specifically for **Canon EOS R5 (`.CR3`)** workflows and personalized color science.
+**PhotoStudio** is a native macOS 15+ (Apple Silicon M1/M4) RAW photo management, color-grading, and HDR Gain Map studio built specifically for **Canon EOS R5 (`.CR3`)** workflows and personalized color science.
 
-Built with **Swift 6**, **SwiftUI**, **Metal (`MTKView`)**, **Core Image (`CIRAWFilter`)**, **Core ML**, and **SQLite**, R5Studio delivers Lightroom-class responsiveness without Electron, bloated catalogs, or destructive edits.
+Built with **Swift 6**, **SwiftUI**, **Metal (`MTKView`)**, **Core Image (`CIRAWFilter`)**, **Core ML**, and **SQLite**, PhotoStudio delivers Lightroom-class responsiveness without Electron, bloated catalogs, or destructive edits.
 
 ---
 
 ## Key Features
 
 ### 1. Date-Organized Library & Fast Hash-Map Import
-- **Automatic Date Hierarchy**: Organizes imported `.CR3`, `.CR2`, `.DNG`, `.JPG`, `.HEIF`, `.PNG`, and `.TIFF` files into `~/Pictures/R5Studio/YYYY/YYYY-MM-DD/`.
+- **Automatic Date Hierarchy**: Organizes imported `.CR3`, `.CR2`, `.DNG`, `.JPG`, `.HEIF`, `.PNG`, and `.TIFF` files into `~/Pictures/PhotoStudio/YYYY/YYYY-MM-DD/`.
 - **Memory Card & Volume Detection**: Automatically surfaces mounted camera cards and external volumes in the import sheet.
 - **O(1) Hash-Map Duplicate Detection & Parallel Import (`PhotoImporter.swift`)**:
   - Skips ImageIO completely on already-imported `(fileName, fileSize)` files via O(1) catalog hash maps (`byNameAndSize`, `byDateSecond ±1s`, `byLowerName`, `byDimensions`).
@@ -66,7 +66,7 @@ Built with **Swift 6**, **SwiftUI**, **Metal (`MTKView`)**, **Core Image (`CIRAW
 ## Requirements
 - **macOS 15.0+** on **Apple Silicon** (M1 / M2 / M3 / M4)
 - **Xcode / Swift 6.0+** (`swift --version`)
-- *(Optional, for local Python AI sidecar tools)* Python environment at `~/Library/Application Support/R5Studio/Models/.venv/bin/python` with `r5_ai_runner.py` and weights, plus `~/Library/Application Support/R5Studio/Models/vic_ia3dlut/` (`VicIA3DLUT.mlpackage` and `vic_basis_luts.bin`) for `Vic AI 3D LUT`.
+- *(Optional, for local Python AI sidecar tools)* Python environment at `~/Library/Application Support/PhotoStudio/Models/.venv/bin/python` with `r5_ai_runner.py` and weights, plus `~/Library/Application Support/PhotoStudio/Models/vic_ia3dlut/` (`VicIA3DLUT.mlpackage` and `vic_basis_luts.bin`) for `Vic AI 3D LUT`.
 
 ---
 
@@ -81,16 +81,16 @@ swift build --disable-sandbox
 ```bash
 ./build_app.sh
 ```
-This compiles the release binary, generates `Resources/AppIcon.icns`, creates `R5Studio.app`, and updates `~/Desktop/R5Studio.app` via `ln -sfn`. Launch with:
+This compiles the release binary, generates `Resources/AppIcon.icns`, creates `PhotoStudio.app`, and updates `~/Desktop/PhotoStudio.app` via `ln -sfn`. Launch with:
 ```bash
-open R5Studio.app
+open PhotoStudio.app
 ```
 
-### Run Verification Suite (`R5StudioVerify`)
+### Run Verification Suite (`PhotoStudioVerify`)
 ```bash
-swift run --disable-sandbox R5StudioVerify
+swift run --disable-sandbox PhotoStudioVerify
 ```
-`R5StudioVerify` runs 21 end-to-end verification suites covering:
+`PhotoStudioVerify` runs 21 end-to-end verification suites covering:
 - `CatalogStore` SQLite CRUD, edit/caption persistence & branching History Graph across reopen
 - `ImagePipeline` exports (HDR Gain Map JPEG, SDR JPEG with IPTC/TIFF captions, PNG, 16-bit TIFF)
 - `PhotoImporter` O(1) hash-map duplicate detection, lazy perceptual `dHash`, intra-batch & library-wide deduplication, and parallel batch import

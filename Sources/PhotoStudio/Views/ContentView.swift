@@ -3,7 +3,7 @@ import SwiftUI
 
 public struct ContentView: View {
     @Bindable var viewModel: LibraryViewModel
-    @AppStorage("R5Studio.InspectorWidth") private var inspectorWidth: Double = 210.0
+    @AppStorage("PhotoStudio.InspectorWidth") private var inspectorWidth: Double = 210.0
     @State private var sidebarHideTask: Task<Void, Never>?
     @State private var centerWorkspaceWidth: CGFloat = 700
 
@@ -37,7 +37,7 @@ public struct ContentView: View {
             WindowKeyboardShortcutMonitor(viewModel: viewModel)
                 .allowsHitTesting(false)
         )
-        .navigationTitle("R5Studio \(AppInfo.displayVersion)")
+        .navigationTitle("PhotoStudio \(AppInfo.displayVersion)")
         .toolbar {
             ToolbarItem(placement: .principal) {
                 HStack(spacing: 8) {
@@ -435,7 +435,7 @@ public struct ContentView: View {
                 }
 
                 Section {
-                    Text("R5Studio \(AppInfo.displayVersion)")
+                    Text("PhotoStudio \(AppInfo.displayVersion)")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
