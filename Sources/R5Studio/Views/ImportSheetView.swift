@@ -6,9 +6,25 @@ private final class ImportThumbnailCache: @unchecked Sendable {
     static let shared = ImportThumbnailCache()
     private let cache: NSCache<NSURL, NSImage> = {
         let c = NSCache<NSURL, NSImage>()
-        c.countLimit = 600
+        c.countLimit = 2500
         return c
     }()
+    private let prefetchQueue = DispatchQueue(label: "com.r5studio.import.thumb-prefetch", qos: .userInitiated, attributes: .concurrent)
+
+    func prefetchAll(urls: [URL], maxPixelSize: Int = 320) {
+        let missing = urls.filter { cache.object(forKey: $0 as NSURL) == nil }
+        guard !missing.isEmpty else { return }
+        prefetchQueue.async {
+            let workers = min(6, max(2, ProcessInfo.processInfo.activeProcessorCount))
+            DispatchQueue.concurrentPerform(iterations: workers) { workerIdx in
+                var i = workerIdx
+                while i < missing.count {
+                    _ = self.thumbnail(for: missing[i], maxPixelSize: maxPixelSize)
+                    i += workers
+                }
+            }
+        }
+    }
 
     func thumbnail(for url: URL, maxPixelSize: Int = 320) -> NSImage? {
         let key = url as NSURL
@@ -243,10 +259,17 @@ struct ImportSheetView: View {
         .onAppear {
             if viewModel.importExtensionFilter != extensionFilter {
                 viewModel.rescanImport(extensionFilter: extensionFilter)
+            } else if !viewModel.importCandidates.isEmpty {
+                ImportThumbnailCache.shared.prefetchAll(urls: viewModel.importCandidates.map(\.sourceURL))
             }
         }
         .onChange(of: extensionFilter) { _, newValue in
             viewModel.rescanImport(extensionFilter: newValue)
+        }
+        .onChange(of: viewModel.importCandidates.count) { _, _ in
+            if !viewModel.importCandidates.isEmpty {
+                ImportThumbnailCache.shared.prefetchAll(urls: viewModel.importCandidates.map(\.sourceURL))
+            }
         }
     }
 }
@@ -295,15 +318,21 @@ struct ImportCandidateCell: View {
                     .padding(6)
 
                 if candidate.alreadyExists {
+                    let isIntraBatch = candidate.duplicateMatch == .intraBatchDuplicate
                     let isPerceptual = candidate.duplicateMatch == .thumbnailPerceptual
-                    Text(isPerceptual ? "畫面重複" : "已存在")
+                    let badgeText = isIntraBatch ? "資料夾重複" : (isPerceptual ? "畫面重複" : "資料庫已存在")
+                    let badgeColor: Color = isIntraBatch ? .blue : (isPerceptual ? .orange : .green)
+                    let helpText = isIntraBatch
+                        ? "同一匯入資料夾內有重複檔案（保留較大檔）"
+                        : (isPerceptual ? "透過縮圖畫面比對偵測為資料庫重複照片" : "資料庫中已存在相同檔案")
+                    Text(badgeText)
                         .font(.system(size: 10, weight: .semibold))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background((isPerceptual ? Color.orange : Color.green).opacity(0.85))
+                        .background(badgeColor.opacity(0.85))
                         .foregroundStyle(.white)
                         .clipShape(RoundedRectangle(cornerRadius: 4))
-                        .help(isPerceptual ? "透過縮圖畫面比對偵測為重複照片" : "透過檔案與 Metadata 快速比對偵測為已存在")
+                        .help(helpText)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
                         .padding(6)
                 }
@@ -331,7 +360,7 @@ struct ImportCandidateCell: View {
         }
         .task(id: candidate.sourceURL) {
             let url = candidate.sourceURL
-            let img = await Task.detached(priority: .utility) {
+            let img = await Task.detached(priority: .userInitiated) {
                 ImportThumbnailCache.shared.thumbnail(for: url, maxPixelSize: 320)
             }.value
             self.thumbnail = img

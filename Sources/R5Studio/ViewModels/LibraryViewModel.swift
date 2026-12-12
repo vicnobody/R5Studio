@@ -355,7 +355,7 @@ public final class LibraryViewModel {
         maintenanceTask?.cancel()
         maintenanceTask = Task {
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1800))
+                try? await Task.sleep(for: .seconds(600))
                 guard !Task.isCancelled else { return }
                 runLibraryCleanup(silent: true)
             }
@@ -366,20 +366,43 @@ public final class LibraryViewModel {
         guard let catalog, !isCleaningLibrary else { return }
         isCleaningLibrary = true
         Task {
+            let reconciliation = await LibraryMaintenance.reconcileLibraryWithDisk(in: catalog)
+            if reconciliation.didChange {
+                if let reloaded = try? await catalog.loadAllPhotos() {
+                    self.photos = reloaded
+                    self.rebuildPhotoCollections()
+                    if self.primaryPhotoID == nil, let first = self.filteredPhotos.first {
+                        self.selectSinglePhoto(first.id)
+                    }
+                }
+            }
+
             let report = await LibraryMaintenance.cleanupOrphanedArtifacts(in: catalog)
             let cacheMB = Double(report.totalCacheBytes) / (1024.0 * 1024.0)
             self.libraryCacheMB = cacheMB
+
+            var notes: [String] = []
+            if reconciliation.addedFromDisk > 0 {
+                notes.append("補登 \(reconciliation.addedFromDisk) 張磁碟照片")
+            }
+            if reconciliation.removedMissingFromDisk > 0 {
+                notes.append("移除 \(reconciliation.removedMissingFromDisk) 筆失蹤紀錄")
+            }
             if report.removedFiles > 0 {
                 let reclaimedMB = Double(report.reclaimedBytes) / (1024.0 * 1024.0)
-                let summary = String(format: "已清理 %d 個孤立檔案 (釋放 %.1f MB)", report.removedFiles, reclaimedMB)
+                notes.append(String(format: "清理 %d 個孤立檔案 (釋放 %.1f MB)", report.removedFiles, reclaimedMB))
+            }
+
+            if !notes.isEmpty {
+                let summary = notes.joined(separator: "、")
                 self.lastCleanupSummary = summary
-                if !silent {
+                if !silent || reconciliation.didChange {
                     self.statusMessage = String(format: "%@，目前快取 %.1f MB", summary, cacheMB)
                 }
             } else {
-                self.lastCleanupSummary = "無孤立快取檔案"
+                self.lastCleanupSummary = "目錄與資料庫一致（\(reconciliation.diskFileCount) 張）"
                 if !silent {
-                    self.statusMessage = String(format: "圖庫快取已整理（目前 %.1f MB）", cacheMB)
+                    self.statusMessage = String(format: "圖庫與資料夾一致（%d 張），快取 %.1f MB", reconciliation.diskFileCount, cacheMB)
                 }
             }
             self.isCleaningLibrary = false
@@ -2321,8 +2344,31 @@ public final class LibraryViewModel {
         isImporting = false
         importProgress = nil
         importCandidates = []
-        statusMessage = "已取消匯入"
+        statusMessage = "已取消匯入（已同步部分匯入照片）"
         showToast("已取消匯入", icon: "xmark.circle")
+        refreshCatalogAfterPartialImport()
+    }
+
+    private func refreshCatalogAfterPartialImport() {
+        guard let catalog else { return }
+        Task {
+            _ = await LibraryMaintenance.reconcileLibraryWithDisk(in: catalog)
+            if let reloaded = try? await catalog.loadAllPhotos() {
+                self.photos = reloaded
+                if self.viewingTrash {
+                    self.viewingTrash = false
+                }
+                self.rebuildPhotoCollections()
+                if let latestDay = self.dateFolders.last,
+                   self.selectedDateFolder == nil || !self.dateFolders.contains(self.selectedDateFolder!) {
+                    self.selectedDateFolder = latestDay
+                    self.rebuildPhotoCollections()
+                }
+                if self.primaryPhotoID == nil, let first = self.filteredPhotos.first {
+                    self.selectSinglePhoto(first.id)
+                }
+            }
+        }
     }
 
     public func executeSelectedImport(skipExisting: Bool, autoApplyVicStyle: Bool = false) {
@@ -2381,12 +2427,14 @@ public final class LibraryViewModel {
                 }
             } catch is CancellationError {
                 self.statusMessage = "已取消匯入"
+                self.refreshCatalogAfterPartialImport()
             } catch {
                 if Task.isCancelled {
                     self.statusMessage = "已取消匯入"
                 } else {
                     self.statusMessage = "匯入失敗：\(error.localizedDescription)"
                 }
+                self.refreshCatalogAfterPartialImport()
             }
             if !Task.isCancelled {
                 self.isImporting = false

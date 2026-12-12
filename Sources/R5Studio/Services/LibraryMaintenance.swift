@@ -12,6 +12,24 @@ public struct LibraryCleanupReport: Sendable, Equatable {
     }
 }
 
+public struct LibraryReconciliationReport: Sendable, Equatable {
+    public let addedFromDisk: Int
+    public let removedMissingFromDisk: Int
+    public let diskFileCount: Int
+    public let catalogCount: Int
+
+    public init(addedFromDisk: Int, removedMissingFromDisk: Int, diskFileCount: Int, catalogCount: Int) {
+        self.addedFromDisk = addedFromDisk
+        self.removedMissingFromDisk = removedMissingFromDisk
+        self.diskFileCount = diskFileCount
+        self.catalogCount = catalogCount
+    }
+
+    public var didChange: Bool {
+        addedFromDisk > 0 || removedMissingFromDisk > 0
+    }
+}
+
 public struct DuplicateGroup: Identifiable, Sendable {
     public var id: UUID { kept.id }
     public let kept: PhotoAsset
@@ -558,6 +576,105 @@ public enum LibraryMaintenance {
             let fm = FileManager.default
             return dirs.reduce(UInt64(0)) { $0 + directoryOrFileSize(at: $1, fm: fm) }
         }.value
+    }
+
+    /// Reconciles image files in `libraryRoot` (e.g. `YYYY/YYYY-MM-DD/*`, skipping `.r5studio`)
+    /// with `CatalogStore`, registering any untracked disk files (such as partial/interrupted imports)
+    /// and pruning stale non-trashed catalog rows whose source files are missing on disk.
+    public static func reconcileLibraryWithDisk(in catalog: CatalogStore) async -> LibraryReconciliationReport {
+        let libraryRoot = catalog.libraryRoot
+        let existingPhotos = (try? await catalog.loadAllPhotos()) ?? []
+        let thumbsDir = catalog.thumbnailsDirectory
+
+        let scanResult = await Task.detached(priority: .utility) {
+            scanDiskReconciliation(
+                libraryRoot: libraryRoot,
+                thumbsDir: thumbsDir,
+                existingPhotos: existingPhotos
+            )
+        }.value
+
+        for (asset, fSize, dHash) in scanResult.newEntries {
+            try? await catalog.upsertPhoto(asset, fileSize: fSize, thumbDHash: dHash)
+        }
+
+        var removedCount = 0
+        for asset in existingPhotos where !asset.isTrashed {
+            if scanResult.diskFilesByRelPath[asset.relativePath] == nil {
+                try? await catalog.deletePhoto(id: asset.id)
+                removedCount += 1
+            }
+        }
+
+        let addedCount = scanResult.newEntries.count
+        let finalCount = existingPhotos.count + addedCount - removedCount
+        return LibraryReconciliationReport(
+            addedFromDisk: addedCount,
+            removedMissingFromDisk: removedCount,
+            diskFileCount: scanResult.diskFilesByRelPath.count,
+            catalogCount: finalCount
+        )
+    }
+
+    private static func scanDiskReconciliation(
+        libraryRoot: URL,
+        thumbsDir: URL,
+        existingPhotos: [PhotoAsset]
+    ) -> (diskFilesByRelPath: [String: URL], newEntries: [(PhotoAsset, UInt64?, UInt64?)]) {
+        let fm = FileManager.default
+        let rootStdPath = libraryRoot.standardizedFileURL.path
+        let rootPrefix = rootStdPath.hasSuffix("/") ? rootStdPath : rootStdPath + "/"
+        let r5DirPath = libraryRoot.appendingPathComponent(".r5studio", isDirectory: true).standardizedFileURL.path
+
+        var diskFilesByRelPath: [String: URL] = [:]
+        if let enumerator = fm.enumerator(
+            at: libraryRoot,
+            includingPropertiesForKeys: [.isRegularFileKey, .isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for case let fileURL as URL in enumerator {
+                let stdPath = fileURL.standardizedFileURL.path
+                if stdPath == r5DirPath || stdPath.hasPrefix(r5DirPath + "/") {
+                    enumerator.skipDescendants()
+                    continue
+                }
+                let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey])
+                guard vals?.isRegularFile == true else { continue }
+                let ext = fileURL.pathExtension.lowercased()
+                guard PhotoImporter.supportedExtensions.contains(ext) else { continue }
+                if stdPath.hasPrefix(rootPrefix) {
+                    let relPath = String(stdPath.dropFirst(rootPrefix.count))
+                    diskFilesByRelPath[relPath] = fileURL
+                }
+            }
+        }
+
+        let catalogByRelPath = Dictionary(uniqueKeysWithValues: existingPhotos.map { ($0.relativePath, $0) })
+        var newEntries: [(PhotoAsset, UInt64?, UInt64?)] = []
+
+        for (relPath, fileURL) in diskFilesByRelPath where catalogByRelPath[relPath] == nil {
+            let meta = PhotoImporter.extractMetadata(from: fileURL)
+            let asset = PhotoAsset(
+                relativePath: relPath,
+                fileName: fileURL.lastPathComponent,
+                captureDate: meta.captureDate,
+                cameraModel: meta.cameraModel,
+                lensModel: meta.lensModel,
+                iso: meta.iso,
+                shutterSpeed: meta.shutterSpeed,
+                aperture: meta.aperture,
+                focalLength: meta.focalLength,
+                width: meta.width,
+                height: meta.height
+            )
+            let thumbURL = thumbsDir.appendingPathComponent("\(asset.id.uuidString).jpg")
+            PhotoImporter.generateThumbnail(from: fileURL, to: thumbURL, maxPixelSize: 480)
+            let fSize = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize.map { UInt64(max(0, $0)) }
+            let dHash = (fm.fileExists(atPath: thumbURL.path) ? PhotoImporter.computeThumbnailDHash(from: thumbURL) : nil)
+                ?? PhotoImporter.computeThumbnailDHash(from: fileURL)
+            newEntries.append((asset, fSize, dHash))
+        }
+        return (diskFilesByRelPath, newEntries)
     }
 
     private static func extractLeadingUUID(from stem: String) -> UUID? {

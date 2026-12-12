@@ -407,7 +407,34 @@ struct VerifyMain {
         print("27. Testing Idempotent Auto Light & 強化/現實 Style Tuning...")
         try verifyIdempotentAutoToneAndStyleTuning(tempRoot: tempRoot)
 
+        print("28. Testing Disk <-> Catalog Reconciliation (Partial Import Sync)...")
+        try await verifyDiskCatalogReconciliation(tempRoot: tempRoot, sampleImageURL: pngURL)
+
         print("ALL VERIFICATION CHECKS PASSED!")
+    }
+
+    static func verifyDiskCatalogReconciliation(tempRoot: URL, sampleImageURL: URL) async throws {
+        let root = tempRoot.appendingPathComponent("ReconcileLib", isDirectory: true)
+        let dayFolder = root.appendingPathComponent("2026/2026-12-12", isDirectory: true)
+        try FileManager.default.createDirectory(at: dayFolder, withIntermediateDirectories: true)
+
+        let catalog = try CatalogStore(libraryRoot: root)
+        let orphanDiskPhoto = dayFolder.appendingPathComponent("IMG_PARTIAL.png")
+        try FileManager.default.copyItem(at: sampleImageURL, to: orphanDiskPhoto)
+
+        let report1 = await LibraryMaintenance.reconcileLibraryWithDisk(in: catalog)
+        check(report1.addedFromDisk == 1 && report1.removedMissingFromDisk == 0 && report1.diskFileCount == 1,
+              "Expected 1 untracked disk photo synced to catalog, got added=\(report1.addedFromDisk)")
+        let loaded = try await catalog.loadAllPhotos()
+        check(loaded.count == 1 && loaded[0].fileName == "IMG_PARTIAL.png", "Catalog must contain IMG_PARTIAL.png after reconciliation")
+
+        try FileManager.default.removeItem(at: orphanDiskPhoto)
+        let report2 = await LibraryMaintenance.reconcileLibraryWithDisk(in: catalog)
+        check(report2.removedMissingFromDisk == 1 && report2.diskFileCount == 0,
+              "Expected stale missing row pruned from catalog, got removed=\(report2.removedMissingFromDisk)")
+        let afterPrune = try await catalog.loadAllPhotos()
+        check(afterPrune.isEmpty, "Catalog must be empty after missing file pruned")
+        print("   Disk <-> Catalog reconciliation OK (addedFromDisk=1, removedMissingFromDisk=1)")
     }
 
     static func measureMeanLuma(url: URL, edits: EditParameters) -> Double {
