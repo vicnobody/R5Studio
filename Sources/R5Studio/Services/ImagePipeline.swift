@@ -1,6 +1,8 @@
 import AppKit
 import CoreImage
 import CoreImage.CIFilterBuiltins
+import CoreML
+import CryptoKit
 import Foundation
 import ImageIO
 import Metal
@@ -58,9 +60,61 @@ public final class ImagePipeline: @unchecked Sendable {
     public let displayP3ColorSpace: CGColorSpace
     public let srgbColorSpace: CGColorSpace
 
+    public static let cacheLimitUserDefaultsKey = "R5Studio.CacheLimitGB"
+    public static let defaultCacheLimitGB: Double = 2.0
+    public static let minCacheLimitGB: Double = 0.5
+    public static let maxCacheLimitGB: Double = 16.0
+
+    public static var cacheLimitGB: Double {
+        get {
+            guard let raw = UserDefaults.standard.object(forKey: cacheLimitUserDefaultsKey) as? NSNumber else {
+                return defaultCacheLimitGB
+            }
+            let val = raw.doubleValue
+            guard val.isFinite, val > 0 else {
+                return defaultCacheLimitGB
+            }
+            return min(maxCacheLimitGB, max(minCacheLimitGB, val))
+        }
+        set {
+            let clamped = min(maxCacheLimitGB, max(minCacheLimitGB, newValue))
+            UserDefaults.standard.set(clamped, forKey: cacheLimitUserDefaultsKey)
+            shared.refreshCacheBudget()
+        }
+    }
+
+    public static var maxCacheBytes: Int64 {
+        Int64((cacheLimitGB * 1024.0 * 1024.0 * 1024.0).rounded())
+    }
+
+    private static let r5ProxyMagic: UInt32 = 0x52355058 // "R5PX"
+    private static let r5ProxyHeaderSize = 24
+    private static let maxSingleProxyBytes = 128 * 1024 * 1024
+
     private let baseCache = NSCache<NSString, CIImage>()
     private let colorMatchStatsLock = NSLock()
     private var colorMatchSourceStatsCache: [String: ColorMatchStats] = [:]
+
+    private let proxyCacheLock = NSLock()
+    private var _proxyCacheDirectory: URL?
+    private var inFlightProxyWrites: Set<String> = []
+    private let proxyWriteQueue = DispatchQueue(label: "com.r5studio.proxyCacheWrite", qos: .utility)
+
+    public var proxyCacheDirectory: URL? {
+        get {
+            proxyCacheLock.lock()
+            defer { proxyCacheLock.unlock() }
+            return _proxyCacheDirectory
+        }
+        set {
+            proxyCacheLock.lock()
+            _proxyCacheDirectory = newValue
+            proxyCacheLock.unlock()
+            if let dir = newValue {
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+        }
+    }
 
     private init() {
         let device = MTLCreateSystemDefaultDevice()
@@ -88,10 +142,23 @@ public final class ImagePipeline: @unchecked Sendable {
         }
 
         baseCache.countLimit = 64
+        refreshCacheBudget()
+    }
+
+    public func configureDiskProxyCache(directory: URL?) {
+        proxyCacheDirectory = directory
+        refreshCacheBudget()
+    }
+
+    public func refreshCacheBudget(maxBytes: Int64 = ImagePipeline.maxCacheBytes) {
+        let clampedBytes = max(Int64(Self.minCacheLimitGB * 1024 * 1024 * 1024), maxBytes)
+        let ramLimit = min(1024 * 1024 * 1024, Int(clampedBytes / 4))
+        baseCache.totalCostLimit = max(64 * 1024 * 1024, ramLimit)
     }
 
     public func clearCache() {
         baseCache.removeAllObjects()
+        DepthBlurEngine.clearCache()
         colorMatchStatsLock.lock()
         colorMatchSourceStatsCache.removeAll()
         colorMatchStatsLock.unlock()
@@ -125,6 +192,30 @@ public final class ImagePipeline: @unchecked Sendable {
         )
     }
 
+    /// Samples the normalized depth (0 = near, 1 = far) at top-left normalized coordinates for Click-to-Focus.
+    public func sampleFocusDepth(
+        from url: URL,
+        at normalizedPoint: CGPoint,
+        lensCorrectionEnabled: Bool = true
+    ) -> Double? {
+        guard let base = loadBaseCIImage(
+            from: url,
+            maxLongEdge: 1400,
+            hdrEnabled: true,
+            lensCorrectionEnabled: lensCorrectionEnabled
+        ) else {
+            return nil
+        }
+        guard let depthMap = DepthBlurEngine.estimateDepthMap(
+            for: base,
+            context: context,
+            cacheKey: url.path
+        ) else {
+            return nil
+        }
+        return DepthBlurEngine.sampleDepth(at: normalizedPoint, in: depthMap, context: context)
+    }
+
     /// Renders a GPU-ready CIImage over the cached 2560px RGBA16F RAW proxy for zero-copy MTKView display.
     public func renderProxyCIImage(
         from url: URL,
@@ -132,7 +223,8 @@ public final class ImagePipeline: @unchecked Sendable {
         maxLongEdge: Int = 2560,
         hdrEnabled: Bool = true,
         lensModel: String? = nil,
-        focalLength: Double? = nil
+        focalLength: Double? = nil,
+        maskDirectory: URL? = nil
     ) -> CIImage? {
         renderCIImage(
             from: url,
@@ -140,7 +232,8 @@ public final class ImagePipeline: @unchecked Sendable {
             maxLongEdge: maxLongEdge,
             hdrEnabled: hdrEnabled,
             lensModel: lensModel,
-            focalLength: focalLength
+            focalLength: focalLength,
+            maskDirectory: maskDirectory
         )
     }
 
@@ -171,10 +264,29 @@ public final class ImagePipeline: @unchecked Sendable {
                 if let largerCached = baseCache.object(forKey: largerKey) {
                     let downsampled = scaleImage(largerCached, maxLongEdge: requestedEdge)
                         .insertingIntermediate(cache: true)
-                    baseCache.setObject(downsampled, forKey: cacheKey)
+                    baseCache.setObject(downsampled, forKey: cacheKey, cost: estimatedByteCost(for: downsampled))
                     return downsampled
                 }
             }
+        }
+
+        // Fast disk proxy cache path (.r5proxy RGBAh in workingColorSpace)
+        let diskProxyKey: String? = {
+            guard let edge = maxLongEdge, (320...4096).contains(edge) else { return nil }
+            return Self.makeDiskProxyKey(
+                url: url,
+                maxLongEdge: edge,
+                hdrEnabled: hdrEnabled,
+                lensCorrectionEnabled: lensCorrectionEnabled
+            )
+        }()
+
+        if let diskProxyKey,
+           let proxyDir = proxyCacheDirectory,
+           let diskCached = loadDiskProxy(key: diskProxyKey, in: proxyDir, hdrEnabled: hdrEnabled) {
+            let cachedGPU = diskCached.insertingIntermediate(cache: true)
+            baseCache.setObject(cachedGPU, forKey: cacheKey, cost: estimatedByteCost(for: cachedGPU))
+            return cachedGPU
         }
 
         let isRaw = Self.isRawURL(url)
@@ -210,10 +322,181 @@ public final class ImagePipeline: @unchecked Sendable {
 
         if let decoded {
             let cachedGPU = decoded.insertingIntermediate(cache: true)
-            baseCache.setObject(cachedGPU, forKey: cacheKey)
+            baseCache.setObject(cachedGPU, forKey: cacheKey, cost: estimatedByteCost(for: cachedGPU))
+            if let diskProxyKey, let proxyDir = proxyCacheDirectory {
+                scheduleDiskProxyWrite(
+                    image: decoded,
+                    key: diskProxyKey,
+                    in: proxyDir,
+                    hdrEnabled: hdrEnabled
+                )
+            }
             return cachedGPU
         }
         return nil
+    }
+
+    private func estimatedByteCost(for image: CIImage) -> Int {
+        let extent = image.extent
+        guard !extent.isNull, !extent.isInfinite, extent.width > 0, extent.height > 0 else {
+            return 16 * 1024 * 1024
+        }
+        let w = Int(extent.width.rounded(.up))
+        let h = Int(extent.height.rounded(.up))
+        return max(1, w * h * 8)
+    }
+
+    private static func makeDiskProxyKey(
+        url: URL,
+        maxLongEdge: Int,
+        hdrEnabled: Bool,
+        lensCorrectionEnabled: Bool
+    ) -> String {
+        let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+        let modTimestamp = vals?.contentModificationDate?.timeIntervalSince1970 ?? 0
+        let fileSize = vals?.fileSize ?? 0
+        let rawKey = "\(url.path)|\(modTimestamp)|\(fileSize)|\(maxLongEdge)|\(hdrEnabled)|\(lensCorrectionEnabled)"
+        let digest = SHA256.hash(data: Data(rawKey.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func loadDiskProxy(key: String, in directory: URL, hdrEnabled: Bool) -> CIImage? {
+        let fileURL = directory.appendingPathComponent("\(key).r5proxy")
+        guard FileManager.default.fileExists(atPath: fileURL.path),
+              let fileData = try? Data(contentsOf: fileURL),
+              fileData.count > Self.r5ProxyHeaderSize else {
+            return nil
+        }
+
+        let magic = readUInt32LE(from: fileData, offset: 0)
+        let width = Int(readUInt32LE(from: fileData, offset: 4))
+        let height = Int(readUInt32LE(from: fileData, offset: 8))
+        let hdrFlag = readUInt32LE(from: fileData, offset: 12)
+
+        guard magic == Self.r5ProxyMagic,
+              width > 0,
+              height > 0,
+              hdrFlag == (hdrEnabled ? 1 : 0) else {
+            return nil
+        }
+
+        let bytesPerRow = width * 8
+        let expectedPixelBytes = bytesPerRow * height
+        guard expectedPixelBytes > 0,
+              fileData.count == Self.r5ProxyHeaderSize + expectedPixelBytes else {
+            return nil
+        }
+
+        let pixelData = fileData.subdata(in: Self.r5ProxyHeaderSize..<(Self.r5ProxyHeaderSize + expectedPixelBytes))
+        let image = CIImage(
+            bitmapData: pixelData,
+            bytesPerRow: bytesPerRow,
+            size: CGSize(width: width, height: height),
+            format: .RGBAh,
+            colorSpace: workingColorSpace
+        )
+
+        proxyWriteQueue.async {
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: fileURL.path)
+        }
+        return image
+    }
+
+    private func scheduleDiskProxyWrite(
+        image: CIImage,
+        key: String,
+        in directory: URL,
+        hdrEnabled: Bool
+    ) {
+        let extent = image.extent
+        guard !extent.isNull, !extent.isInfinite else { return }
+        let width = Int(extent.width.rounded())
+        let height = Int(extent.height.rounded())
+        guard width > 0, height > 0 else { return }
+
+        let bytesPerRow = width * 8
+        let pixelByteCount = bytesPerRow * height
+        guard pixelByteCount > 0,
+              pixelByteCount <= Self.maxSingleProxyBytes,
+              Int64(pixelByteCount) <= max(Int64(64 * 1024 * 1024), Self.maxCacheBytes / 2) else {
+            return
+        }
+
+        proxyCacheLock.lock()
+        let alreadyInFlight = !inFlightProxyWrites.insert(key).inserted
+        proxyCacheLock.unlock()
+        if alreadyInFlight { return }
+
+        let renderSource: CIImage
+        if extent.origin != .zero {
+            renderSource = image.transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
+        } else {
+            renderSource = image
+        }
+
+        proxyWriteQueue.async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.proxyCacheLock.lock()
+                self.inFlightProxyWrites.remove(key)
+                self.proxyCacheLock.unlock()
+            }
+
+            let fileURL = directory.appendingPathComponent("\(key).r5proxy")
+            if FileManager.default.fileExists(atPath: fileURL.path) { return }
+
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+
+            let totalBytes = Self.r5ProxyHeaderSize + pixelByteCount
+            var output = Data(count: totalBytes)
+            let rendered: Bool = output.withUnsafeMutableBytes { rawBuffer in
+                guard let basePtr = rawBuffer.baseAddress else { return false }
+                self.writeUInt32LE(Self.r5ProxyMagic, to: basePtr, offset: 0)
+                self.writeUInt32LE(UInt32(width), to: basePtr, offset: 4)
+                self.writeUInt32LE(UInt32(height), to: basePtr, offset: 8)
+                self.writeUInt32LE(hdrEnabled ? 1 : 0, to: basePtr, offset: 12)
+                self.writeUInt64LE(0, to: basePtr, offset: 16)
+
+                let pixelPtr = basePtr.advanced(by: Self.r5ProxyHeaderSize)
+                self.context.render(
+                    renderSource,
+                    toBitmap: pixelPtr,
+                    rowBytes: bytesPerRow,
+                    bounds: CGRect(x: 0, y: 0, width: width, height: height),
+                    format: .RGBAh,
+                    colorSpace: self.workingColorSpace
+                )
+                return true
+            }
+
+            if rendered {
+                try? output.write(to: fileURL, options: .atomic)
+            }
+        }
+    }
+
+    private func readUInt32LE(from data: Data, offset: Int) -> UInt32 {
+        data.withUnsafeBytes { raw in
+            let ptr = raw.baseAddress!.advanced(by: offset).assumingMemoryBound(to: UInt8.self)
+            return UInt32(ptr[0])
+                | (UInt32(ptr[1]) << 8)
+                | (UInt32(ptr[2]) << 16)
+                | (UInt32(ptr[3]) << 24)
+        }
+    }
+
+    private func writeUInt32LE(_ value: UInt32, to basePtr: UnsafeMutableRawPointer, offset: Int) {
+        let le = value.littleEndian
+        withUnsafeBytes(of: le) { bytes in
+            basePtr.advanced(by: offset).copyMemory(from: bytes.baseAddress!, byteCount: 4)
+        }
+    }
+
+    private func writeUInt64LE(_ value: UInt64, to basePtr: UnsafeMutableRawPointer, offset: Int) {
+        let le = value.littleEndian
+        withUnsafeBytes(of: le) { bytes in
+            basePtr.advanced(by: offset).copyMemory(from: bytes.baseAddress!, byteCount: 8)
+        }
     }
 
     // MARK: - Core Rendering Pipeline
@@ -224,7 +507,8 @@ public final class ImagePipeline: @unchecked Sendable {
         maxLongEdge: Int? = nil,
         hdrEnabled: Bool = true,
         lensModel: String? = nil,
-        focalLength: Double? = nil
+        focalLength: Double? = nil,
+        maskDirectory: URL? = nil
     ) -> CIImage? {
         guard var current = loadBaseCIImage(
             from: url,
@@ -290,60 +574,10 @@ public final class ImagePipeline: @unchecked Sendable {
         }
 
         // 3b. Highlights & Shadows
-        // Convention:
-        //   Highlights (< 0 = LEFT = brighter highlights, > 0 = RIGHT = darker/recovered highlights)
-        //   Shadows    (< 0 = LEFT = brighter/lifted shadows, > 0 = RIGHT = darker/deeper shadows)
-        if abs(edits.highlights) > 0.001 || abs(edits.shadows) > 0.001 {
-            // Core Image highlightShadowAdjust:
-            //   highlightAmount in [0..1] (lower = darker/recovered highlights)
-            //   shadowAmount in [0..1]    (positive = lifted/brighter shadows)
-            // Note: negative shadowAmount in CIHighlightShadowAdjust lifts midtones/highlights on macOS,
-            // so shadow deepening (edits.shadows > 0) is handled purely by the smooth tone curve below.
-            let needHSAdjust = edits.highlights > 0.001 || edits.shadows < -0.001
-            if needHSAdjust {
-                let hs = CIFilter.highlightShadowAdjust()
-                hs.inputImage = current
-                hs.highlightAmount = edits.highlights > 0.001
-                    ? Float(max(0.0, min(1.0, 1.0 - edits.highlights * 0.85)))
-                    : 1.0
-                hs.shadowAmount = edits.shadows < -0.001
-                    ? Float(min(1.0, -edits.shadows))
-                    : 0.0
-                if let out = hs.outputImage { current = out }
-            }
-
-            // Smooth tone-curve shaping for:
-            //   1) Negative highlights (brightening upper tones smoothly without harsh clipping)
-            //   2) Positive shadows (strictly darkening shadows/lower-mids with zero midtone lift)
-            if edits.highlights < -0.001 || edits.shadows > 0.001 {
-                let boostH = edits.highlights < -0.001 ? min(1.0, -edits.highlights) : 0.0
-                let deepenS = edits.shadows > 0.001 ? min(1.0, edits.shadows) : 0.0
-                let curve = CIFilter.toneCurve()
-                curve.inputImage = current
-                curve.point0 = CGPoint(x: 0.0, y: 0.0)
-                curve.point1 = CGPoint(x: 0.25, y: max(0.04, 0.25 - deepenS * 0.16))
-                curve.point2 = CGPoint(x: 0.50, y: max(0.36, min(0.62, 0.50 + boostH * 0.06 - deepenS * 0.06)))
-                curve.point3 = CGPoint(x: 0.75, y: min(0.96, 0.75 + boostH * 0.16 - deepenS * 0.01))
-                curve.point4 = CGPoint(x: 1.0, y: 1.0)
-                if let out = curve.outputImage { current = out }
-            }
-        }
+        current = applyHighlightsAndShadows(to: current, highlights: edits.highlights, shadows: edits.shadows)
 
         // 4. Whites & Blacks
-        if abs(edits.whites) > 0.001 || abs(edits.blacks) > 0.001 {
-            let curve = CIFilter.toneCurve()
-            curve.inputImage = current
-            let blackY = max(0.0, min(0.15, edits.blacks * 0.12))
-            let blackX = max(0.0, min(0.15, -edits.blacks * 0.10))
-            let whiteY = min(1.0, max(0.85, 1.0 + edits.whites * 0.12))
-            let whiteX = min(1.0, max(0.85, 1.0 - edits.whites * 0.10))
-            curve.point0 = CGPoint(x: blackX, y: blackY)
-            curve.point1 = CGPoint(x: 0.25, y: 0.25 + edits.blacks * 0.04)
-            curve.point2 = CGPoint(x: 0.5, y: 0.5)
-            curve.point3 = CGPoint(x: 0.75, y: 0.75 + edits.whites * 0.04)
-            curve.point4 = CGPoint(x: whiteX, y: whiteY)
-            if let out = curve.outputImage { current = out }
-        }
+        current = applyWhitesAndBlacks(to: current, whites: edits.whites, blacks: edits.blacks)
 
         // 5. Levels (色階: Black, Gamma, White)
         if abs(edits.levelsBlack) > 0.001 || abs(edits.levelsWhite - 1.0) > 0.001 {
@@ -413,6 +647,17 @@ public final class ImagePipeline: @unchecked Sendable {
             if let out = hue.outputImage { current = out }
         }
 
+        // 8c. AI Depth Lens Blur / Bokeh (before sharpening & geometry)
+        if edits.lensBlur.enabled && edits.lensBlur.blurAmount > 0.005,
+           let depthMap = DepthBlurEngine.estimateDepthMap(for: current, context: context, cacheKey: url.path) {
+            current = DepthBlurEngine.applyLensBlur(
+                to: current,
+                depthMap: depthMap,
+                config: edits.lensBlur,
+                context: context
+            )
+        }
+
         // 9. Clarity & Sharpness
         if abs(edits.clarity) > 0.005 {
             let clarityFilter = CIFilter.unsharpMask()
@@ -427,6 +672,15 @@ public final class ImagePipeline: @unchecked Sendable {
             sharp.inputImage = current
             sharp.sharpness = Float(edits.sharpness * 1.2)
             if let out = sharp.outputImage { current = out }
+        }
+
+        // 9a. Local Mask Layers (perceptual tone/color adjustments blended via CIBlendWithMask)
+        if let maskDir = maskDirectory, !edits.maskLayers.isEmpty {
+            current = applyMaskLayers(
+                edits.maskLayers,
+                to: current,
+                maskDirectory: maskDir
+            )
         }
 
         // Convert back from perceptual tone curve -> extended linear working space
@@ -464,25 +718,208 @@ public final class ImagePipeline: @unchecked Sendable {
     }
 
     private func applyExposureAndWhiteBalance(to image: CIImage, edits: EditParameters) -> CIImage {
+        applyExposureAndWhiteBalance(
+            to: image,
+            exposure: edits.exposure,
+            temperatureShift: edits.temperatureShift,
+            tintShift: edits.tintShift
+        )
+    }
+
+    private func applyExposureAndWhiteBalance(
+        to image: CIImage,
+        exposure: Double,
+        temperatureShift: Double,
+        tintShift: Double
+    ) -> CIImage {
         var current = image
-        if abs(edits.exposure) > 0.001 {
+        if abs(exposure) > 0.001 {
             let expFilter = CIFilter.exposureAdjust()
             expFilter.inputImage = current
-            expFilter.ev = Float(edits.exposure)
+            expFilter.ev = Float(exposure)
             if let out = expFilter.outputImage { current = out }
         }
 
-        if abs(edits.temperatureShift) > 1.0 || abs(edits.tintShift) > 0.5 {
+        if abs(temperatureShift) > 1.0 || abs(tintShift) > 0.5 {
             let wb = CIFilter.temperatureAndTint()
             wb.inputImage = current
             wb.neutral = CIVector(x: 6500, y: 0)
             wb.targetNeutral = CIVector(
-                x: max(2000, min(12000, 6500 - edits.temperatureShift)),
-                y: max(-150, min(150, -edits.tintShift))
+                x: max(2000, min(12000, 6500 - temperatureShift)),
+                y: max(-150, min(150, -tintShift))
             )
             if let out = wb.outputImage { current = out }
         }
         return current
+    }
+
+    private func applyHighlightsAndShadows(to image: CIImage, highlights: Double, shadows: Double) -> CIImage {
+        guard abs(highlights) > 0.001 || abs(shadows) > 0.001 else { return image }
+        var current = image
+
+        // Convention:
+        //   Highlights (< 0 = LEFT = brighter highlights, > 0 = RIGHT = darker/recovered highlights)
+        //   Shadows    (< 0 = LEFT = brighter/lifted shadows, > 0 = RIGHT = darker/deeper shadows)
+        let needHSAdjust = highlights > 0.001 || shadows < -0.001
+        if needHSAdjust {
+            let hs = CIFilter.highlightShadowAdjust()
+            hs.inputImage = current
+            hs.highlightAmount = highlights > 0.001
+                ? Float(max(0.0, min(1.0, 1.0 - highlights * 0.85)))
+                : 1.0
+            hs.shadowAmount = shadows < -0.001
+                ? Float(min(1.0, -shadows))
+                : 0.0
+            if let out = hs.outputImage { current = out }
+        }
+
+        if highlights < -0.001 || shadows > 0.001 {
+            let boostH = highlights < -0.001 ? min(1.0, -highlights) : 0.0
+            let deepenS = shadows > 0.001 ? min(1.0, shadows) : 0.0
+            let curve = CIFilter.toneCurve()
+            curve.inputImage = current
+            curve.point0 = CGPoint(x: 0.0, y: 0.0)
+            curve.point1 = CGPoint(x: 0.25, y: max(0.04, 0.25 - deepenS * 0.16))
+            curve.point2 = CGPoint(x: 0.50, y: max(0.36, min(0.62, 0.50 + boostH * 0.06 - deepenS * 0.06)))
+            curve.point3 = CGPoint(x: 0.75, y: min(0.96, 0.75 + boostH * 0.16 - deepenS * 0.01))
+            curve.point4 = CGPoint(x: 1.0, y: 1.0)
+            if let out = curve.outputImage { current = out }
+        }
+        return current
+    }
+
+    private func applyWhitesAndBlacks(to image: CIImage, whites: Double, blacks: Double) -> CIImage {
+        guard abs(whites) > 0.001 || abs(blacks) > 0.001 else { return image }
+        let curve = CIFilter.toneCurve()
+        curve.inputImage = image
+        let blackY = max(0.0, min(0.15, blacks * 0.12))
+        let blackX = max(0.0, min(0.15, -blacks * 0.10))
+        let whiteY = min(1.0, max(0.85, 1.0 + whites * 0.12))
+        let whiteX = min(1.0, max(0.85, 1.0 - whites * 0.10))
+        curve.point0 = CGPoint(x: blackX, y: blackY)
+        curve.point1 = CGPoint(x: 0.25, y: 0.25 + blacks * 0.04)
+        curve.point2 = CGPoint(x: 0.5, y: 0.5)
+        curve.point3 = CGPoint(x: 0.75, y: 0.75 + whites * 0.04)
+        curve.point4 = CGPoint(x: whiteX, y: whiteY)
+        return curve.outputImage ?? image
+    }
+
+    private func applyMaskLayers(
+        _ layers: [MaskLayerConfig],
+        to image: CIImage,
+        maskDirectory: URL
+    ) -> CIImage {
+        var current = image
+        let targetExtent = current.extent
+        let longEdge = max(targetExtent.width, targetExtent.height)
+
+        for layer in layers where layer.enabled && layer.opacity > 0.005 && layer.tone.hasEdits {
+            guard var mask = VisionMaskService.loadMaskCIImage(fileName: layer.maskFileName, in: maskDirectory) else {
+                continue
+            }
+
+            let srcExtent = mask.extent
+            guard srcExtent.width > 0, srcExtent.height > 0 else { continue }
+            let sx = targetExtent.width / srcExtent.width
+            let sy = targetExtent.height / srcExtent.height
+            mask = mask
+                .transformed(by: CGAffineTransform(translationX: -srcExtent.minX, y: -srcExtent.minY))
+                .transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+                .transformed(by: CGAffineTransform(translationX: targetExtent.minX, y: targetExtent.minY))
+                .cropped(to: targetExtent)
+
+            if layer.invert {
+                mask = mask.applyingFilter("CIColorInvert").cropped(to: targetExtent)
+            }
+
+            if layer.feather > 0.1, longEdge > 0 {
+                let scaledRadius = layer.feather * Double(longEdge) / 2560.0
+                if scaledRadius > 0.2 {
+                    mask = mask
+                        .clampedToExtent()
+                        .applyingGaussianBlur(sigma: scaledRadius)
+                        .cropped(to: targetExtent)
+                }
+            }
+
+            let opacity = CGFloat(min(1.0, max(0.0, layer.opacity)))
+            if opacity < 0.999 {
+                let opFilter = CIFilter.colorMatrix()
+                opFilter.inputImage = mask
+                opFilter.rVector = CIVector(x: opacity, y: 0, z: 0, w: 0)
+                opFilter.gVector = CIVector(x: 0, y: opacity, z: 0, w: 0)
+                opFilter.bVector = CIVector(x: 0, y: 0, z: opacity, w: 0)
+                opFilter.aVector = CIVector(x: 0, y: 0, z: 0, w: 0)
+                opFilter.biasVector = CIVector(x: 0, y: 0, z: 0, w: 1)
+                if let out = opFilter.outputImage?.cropped(to: targetExtent) {
+                    mask = out
+                }
+            }
+
+            let adjusted = applyLocalTone(layer.tone, to: current)
+            let blend = CIFilter.blendWithMask()
+            blend.inputImage = adjusted
+            blend.backgroundImage = current
+            blend.maskImage = mask
+            if let blended = blend.outputImage?.cropped(to: targetExtent) {
+                current = blended
+            }
+        }
+
+        return current
+    }
+
+    private func applyLocalTone(_ tone: LocalToneParameters, to perceptualImage: CIImage) -> CIImage {
+        var branch = perceptualImage
+
+        if abs(tone.exposure) > 0.001 || abs(tone.temperatureShift) > 1.0 || abs(tone.tintShift) > 0.5 {
+            if let linear = branch.applyingFilter("CISRGBToneCurveToLinear") as CIImage? {
+                let gradedLinear = applyExposureAndWhiteBalance(
+                    to: linear,
+                    exposure: tone.exposure,
+                    temperatureShift: tone.temperatureShift,
+                    tintShift: tone.tintShift
+                )
+                if let backToPerceptual = gradedLinear.applyingFilter("CILinearToSRGBToneCurve") as CIImage? {
+                    branch = backToPerceptual
+                }
+            }
+        }
+
+        branch = applyHighlightsAndShadows(to: branch, highlights: tone.highlights, shadows: tone.shadows)
+        branch = applyWhitesAndBlacks(to: branch, whites: tone.whites, blacks: tone.blacks)
+
+        if abs(tone.contrast) > 0.001 || abs(tone.saturation) > 0.001 {
+            let cc = CIFilter.colorControls()
+            cc.inputImage = branch
+            cc.contrast = Float(1.0 + tone.contrast * 0.45)
+            cc.saturation = Float(max(0.0, 1.0 + tone.saturation))
+            if let out = cc.outputImage { branch = out }
+        }
+
+        if abs(tone.vibrance) > 0.001 {
+            let vib = CIFilter.vibrance()
+            vib.inputImage = branch
+            vib.amount = Float(tone.vibrance)
+            if let out = vib.outputImage { branch = out }
+        }
+
+        if abs(tone.clarity) > 0.005 {
+            let clarityFilter = CIFilter.unsharpMask()
+            clarityFilter.inputImage = branch
+            clarityFilter.radius = 24.0
+            clarityFilter.intensity = Float(tone.clarity * 0.45)
+            if let out = clarityFilter.outputImage { branch = out }
+        }
+
+        if tone.sharpness > 0.005 {
+            let sharp = CIFilter.sharpenLuminance()
+            sharp.inputImage = branch
+            sharp.sharpness = Float(tone.sharpness * 1.2)
+            if let out = sharp.outputImage { branch = out }
+        }
+
+        return branch.cropped(to: perceptualImage.extent)
     }
 
     private func extractLinearHDRExcess(from linearImage: CIImage) -> CIImage {
@@ -780,13 +1217,16 @@ public final class ImagePipeline: @unchecked Sendable {
             ]).cropped(to: ext)
         }
 
-        let inpaintKey = "\(cacheKeyPrefix)|r\(edits.aiInpaintRegions.count)|s\(edits.aiInpaintStrokes.count)"
-        if let lamaResult = AppleSiliconAIEngine.shared.inpaint(
+        let inpaintKey = "\(cacheKeyPrefix)|r\(edits.aiInpaintRegions.count)|s\(edits.aiInpaintStrokes.count)|t\(edits.inpaintTier.rawValue)|p\(edits.inpaintPrompt.hashValue)|seed\(edits.inpaintSeed)"
+        if let aiResult = AppleSiliconAIEngine.shared.inpaint(
             image: image,
             mask: maskCI,
+            tier: edits.inpaintTier,
+            prompt: edits.inpaintPrompt,
+            seed: edits.inpaintSeed,
             cacheKey: inpaintKey
         ) {
-            return lamaResult
+            return aiResult
         }
 
         // Fallback: multi-scale coarse-to-fine pyramid fill using surrounding pixels
@@ -798,6 +1238,11 @@ public final class ImagePipeline: @unchecked Sendable {
             kCIInputMaskImageKey: invMask
         ])
 
+        let featheredMask = maskCI
+            .clampedToExtent()
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 10.0])
+            .cropped(to: ext)
+
         for radius in [48.0, 24.0, 12.0, 5.0] {
             let blurred = zeroed
                 .clampedToExtent()
@@ -805,7 +1250,7 @@ public final class ImagePipeline: @unchecked Sendable {
                 .cropped(to: ext)
             filled = blurred.applyingFilter("CIBlendWithMask", parameters: [
                 kCIInputBackgroundImageKey: filled,
-                kCIInputMaskImageKey: maskCI.applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 2.0]).cropped(to: ext)
+                kCIInputMaskImageKey: featheredMask
             ])
         }
 
@@ -1022,7 +1467,8 @@ public final class ImagePipeline: @unchecked Sendable {
         maxLongEdge: Int? = 1400,
         hdrPreview: Bool = true,
         lensModel: String? = nil,
-        focalLength: Double? = nil
+        focalLength: Double? = nil,
+        maskDirectory: URL? = nil
     ) -> NSImage? {
         guard let ciImage = renderCIImage(
             from: url,
@@ -1030,7 +1476,8 @@ public final class ImagePipeline: @unchecked Sendable {
             maxLongEdge: maxLongEdge,
             hdrEnabled: hdrPreview,
             lensModel: lensModel,
-            focalLength: focalLength
+            focalLength: focalLength,
+            maskDirectory: maskDirectory
         ) else {
             return nil
         }
@@ -1045,8 +1492,18 @@ public final class ImagePipeline: @unchecked Sendable {
         return NSImage(cgImage: cgImage, size: NSSize(width: extent.width, height: extent.height))
     }
 
-    public func computeHistogram(from url: URL, edits: EditParameters) -> HistogramData {
-        guard let linearCI = renderCIImage(from: url, edits: edits, maxLongEdge: 256, hdrEnabled: true) else {
+    public func computeHistogram(
+        from url: URL,
+        edits: EditParameters,
+        maskDirectory: URL? = nil
+    ) -> HistogramData {
+        guard let linearCI = renderCIImage(
+            from: url,
+            edits: edits,
+            maxLongEdge: 256,
+            hdrEnabled: true,
+            maskDirectory: maskDirectory
+        ) else {
             return .empty
         }
         let extent = linearCI.extent.integral
@@ -1286,17 +1743,36 @@ public final class ImagePipeline: @unchecked Sendable {
     public func computeAIRecommendedEdits(
         from url: URL,
         metadata: PhotoImporter.ExtractedMetadata? = nil,
-        currentEdits: EditParameters
+        currentEdits: EditParameters,
+        hdrEnabled: Bool = true
     ) -> (edits: EditParameters, summary: String) {
+        let result = computeAIRecommendedEditsWithSceneBucket(
+            from: url,
+            metadata: metadata,
+            currentEdits: currentEdits,
+            hdrEnabled: hdrEnabled
+        )
+        return (result.edits, result.summary)
+    }
+
+    public func computeAIRecommendedEditsWithSceneBucket(
+        from url: URL,
+        metadata: PhotoImporter.ExtractedMetadata? = nil,
+        currentEdits: EditParameters,
+        hdrEnabled: Bool = true
+    ) -> (edits: EditParameters, summary: String, sceneBucket: String) {
         let recommendation = recommendAIStyleBaseline(
             from: url,
             metadata: metadata,
-            lensCorrectionEnabled: currentEdits.lensCorrectionEnabled
+            lensCorrectionEnabled: currentEdits.lensCorrectionEnabled,
+            hdrEnabled: hdrEnabled
         )
-        return AdaptiveStyleEngine.buildRecommendedEdits(
+        let result = AdaptiveStyleEngine.buildRecommendedEdits(
             recommendation: recommendation,
-            currentEdits: currentEdits
+            currentEdits: currentEdits,
+            hdrEnabled: hdrEnabled
         )
+        return (result.edits, result.summary, VicPreferenceLearner.sceneBucket(for: recommendation.stats))
     }
 
     /// Computes an MLXStudio-style AI baseline from the photo's actual pixel statistics, file type (RAW vs JPG/SDR),
@@ -1305,18 +1781,39 @@ public final class ImagePipeline: @unchecked Sendable {
         _ look: MasterLook,
         from url: URL,
         metadata: PhotoImporter.ExtractedMetadata? = nil,
-        currentEdits: EditParameters
+        currentEdits: EditParameters,
+        hdrEnabled: Bool = true
     ) -> (edits: EditParameters, summary: String) {
+        let result = applyAdaptiveMasterLookWithSceneBucket(
+            look,
+            from: url,
+            metadata: metadata,
+            currentEdits: currentEdits,
+            hdrEnabled: hdrEnabled
+        )
+        return (result.edits, result.summary)
+    }
+
+    public func applyAdaptiveMasterLookWithSceneBucket(
+        _ look: MasterLook,
+        from url: URL,
+        metadata: PhotoImporter.ExtractedMetadata? = nil,
+        currentEdits: EditParameters,
+        hdrEnabled: Bool = true
+    ) -> (edits: EditParameters, summary: String, sceneBucket: String) {
         let recommendation = recommendAIStyleBaseline(
             from: url,
             metadata: metadata,
-            lensCorrectionEnabled: currentEdits.lensCorrectionEnabled
+            lensCorrectionEnabled: currentEdits.lensCorrectionEnabled,
+            hdrEnabled: hdrEnabled
         )
-        return AdaptiveStyleEngine.applyLook(
+        let result = AdaptiveStyleEngine.applyLook(
             look,
             recommendation: recommendation,
-            currentEdits: currentEdits
+            currentEdits: currentEdits,
+            hdrEnabled: hdrEnabled
         )
+        return (result.edits, result.summary, VicPreferenceLearner.sceneBucket(for: recommendation.stats))
     }
 
     /// Runs the native Apple Silicon AI analysis (256px Core Image stats + Vision NPU scene/face cues)
@@ -1324,19 +1821,21 @@ public final class ImagePipeline: @unchecked Sendable {
     public func recommendAIStyleBaseline(
         from url: URL,
         metadata: PhotoImporter.ExtractedMetadata? = nil,
-        lensCorrectionEnabled: Bool = true
+        lensCorrectionEnabled: Bool = true,
+        hdrEnabled: Bool = true
     ) -> AIStyleRecommendation {
         let meta = metadata ?? PhotoImporter.extractMetadata(from: url)
         let sourceKind = ImageSourceKind.detect(from: url)
         guard let base = loadBaseCIImage(
             from: url,
             maxLongEdge: 256,
-            hdrEnabled: true,
+            hdrEnabled: hdrEnabled,
             lensCorrectionEnabled: lensCorrectionEnabled
         ) else {
             return AdaptiveStyleEngine.recommendBaseline(
                 stats: .fallback(sourceKind: sourceKind),
-                metadata: meta
+                metadata: meta,
+                hdrEnabled: hdrEnabled
             )
         }
         let stats = AdaptiveStyleEngine.analyze(
@@ -1345,7 +1844,11 @@ public final class ImagePipeline: @unchecked Sendable {
             metadata: meta,
             context: context
         )
-        return AdaptiveStyleEngine.recommendBaseline(stats: stats, metadata: meta)
+        return AdaptiveStyleEngine.recommendBaseline(
+            stats: stats,
+            metadata: meta,
+            hdrEnabled: hdrEnabled
+        )
     }
 
     private static let vicCurvePoints: [CurvePoint] = [
@@ -1359,13 +1862,25 @@ public final class ImagePipeline: @unchecked Sendable {
     public func computeVicAutoStyle(
         from url: URL,
         metadata: PhotoImporter.ExtractedMetadata? = nil,
-        baseEdits: EditParameters
+        baseEdits: EditParameters,
+        hdrEnabled: Bool = true
     ) -> EditParameters {
-        applyAdaptiveMasterLook(.vicStyle, from: url, metadata: metadata, currentEdits: baseEdits).edits
+        applyAdaptiveMasterLook(
+            .vicStyle,
+            from: url,
+            metadata: metadata,
+            currentEdits: baseEdits,
+            hdrEnabled: hdrEnabled
+        ).edits
     }
 
-    public func computeAutoTone(from url: URL, baseEdits: EditParameters) -> EditParameters {
-        computeVicAutoStyle(from: url, metadata: nil, baseEdits: baseEdits)
+    public func computeAutoTone(
+        from url: URL,
+        baseEdits: EditParameters,
+        hdrEnabled: Bool = true
+    ) -> EditParameters {
+        let neutralEdits = resetToneAndColor(preservingGeometryFrom: baseEdits)
+        return computeVicAutoStyle(from: url, metadata: nil, baseEdits: neutralEdits, hdrEnabled: hdrEnabled)
     }
 
     public func computeAutoLevels(from url: URL, baseEdits: EditParameters) -> EditParameters {
@@ -1421,7 +1936,8 @@ public final class ImagePipeline: @unchecked Sendable {
     public func export(
         asset: PhotoAsset,
         sourceURL: URL,
-        options: ExportOptions
+        options: ExportOptions,
+        maskDirectory: URL? = nil
     ) throws -> URL {
         let stem = (asset.fileName as NSString).deletingPathExtension
         let destURL = uniqueExportURL(
@@ -1439,9 +1955,14 @@ public final class ImagePipeline: @unchecked Sendable {
             maxLongEdge: maxEdge,
             hdrEnabled: useHDR,
             lensModel: asset.lensModel,
-            focalLength: asset.focalLength
+            focalLength: asset.focalLength,
+            maskDirectory: maskDirectory
         ) else {
             throw NSError(domain: "R5Studio.Export", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to render \(asset.fileName)"])
+        }
+
+        if options.superResScale != .none {
+            hdrCI = applySuperResolution(to: hdrCI, scale: options.superResScale)
         }
 
         let trimmedCaption = asset.caption.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1609,6 +2130,141 @@ public final class ImagePipeline: @unchecked Sendable {
         filter.sourceHeadroom = 4.0
         filter.targetHeadroom = 1.0
         return filter.outputImage ?? image
+    }
+
+    // MARK: - Super-Resolution Upscaling (Real-ESRGAN x4 Core ML + Lanczos/Detail Fallback)
+
+    private func applySuperResolution(to image: CIImage, scale: SuperResScale) -> CIImage {
+        guard scale != .none else { return image }
+        let ext = image.extent
+        guard ext.width > 4, ext.height > 4 else { return image }
+
+        let factor = CGFloat(scale.rawValue)
+        let targetExtent = CGRect(
+            x: 0,
+            y: 0,
+            width: (ext.width * factor).rounded(),
+            height: (ext.height * factor).rounded()
+        )
+
+        if let mlUpscaled = upscaleWithRealESRGANIfAvailable(image: image, targetScale: scale, targetExtent: targetExtent) {
+            return mlUpscaled
+        }
+
+        // High-quality Lanczos + adaptive detail sharpening fallback (preserves extended linear HDR)
+        let normalized = image.transformed(by: CGAffineTransform(translationX: -ext.minX, y: -ext.minY))
+        let lanczos = CIFilter.lanczosScaleTransform()
+        lanczos.inputImage = normalized
+        lanczos.scale = Float(factor)
+        lanczos.aspectRatio = 1.0
+
+        var upscaled = (lanczos.outputImage ?? normalized).cropped(to: targetExtent)
+        let sharpen = CIFilter.sharpenLuminance()
+        sharpen.inputImage = upscaled
+        sharpen.sharpness = scale == .x4 ? 0.55 : 0.40
+        sharpen.radius = scale == .x4 ? 1.4 : 1.1
+        if let sharpened = sharpen.outputImage?.cropped(to: targetExtent) {
+            upscaled = sharpened
+        }
+        return upscaled
+    }
+
+    private func upscaleWithRealESRGANIfAvailable(
+        image: CIImage,
+        targetScale: SuperResScale,
+        targetExtent: CGRect
+    ) -> CIImage? {
+        let modelsDir = ModelRegistry.modelsDirectory
+        let compiledURL = modelsDir.appendingPathComponent("RealESRGANx4.mlmodelc", isDirectory: true)
+        let packageURL = modelsDir.appendingPathComponent("RealESRGANx4.mlpackage", isDirectory: true)
+
+        let modelURL: URL?
+        if FileManager.default.fileExists(atPath: compiledURL.path) {
+            modelURL = compiledURL
+        } else if FileManager.default.fileExists(atPath: packageURL.path) {
+            modelURL = try? MLModel.compileModel(at: packageURL)
+        } else {
+            modelURL = nil
+        }
+
+        guard let modelURL,
+              let model = try? MLModel(contentsOf: modelURL, configuration: AppleSiliconAIEngine.preferredComputeConfig),
+              let inputDesc = model.modelDescription.inputDescriptionsByName.first,
+              inputDesc.value.type == .image,
+              let constraint = inputDesc.value.imageConstraint else {
+            return nil
+        }
+
+        let inputName = inputDesc.key
+        let tileW = max(64, constraint.pixelsWide)
+        let tileH = max(64, constraint.pixelsHigh)
+        let ext = image.extent
+        let normalized = image.transformed(by: CGAffineTransform(translationX: -ext.minX, y: -ext.minY))
+
+        // Render SDR-clamped input for 8-bit Core ML model; only use directly when image fits or tile-free
+        // For simplicity and reliability, scale to model input size if image is small, or skip to Lanczos for huge images
+        guard ext.width <= CGFloat(tileW * 2), ext.height <= CGFloat(tileH * 2) else {
+            return nil
+        }
+
+        let sdrInput = toneMapToSDR(normalized)
+        let sx = CGFloat(tileW) / ext.width
+        let sy = CGFloat(tileH) / ext.height
+        let fitted = sdrInput.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+            .cropped(to: CGRect(x: 0, y: 0, width: tileW, height: tileH))
+
+        var pixelBuffer: CVPixelBuffer?
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferCGImageCompatibilityKey: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey: true
+        ]
+        guard CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            tileW,
+            tileH,
+            kCVPixelFormatType_32BGRA,
+            attrs as CFDictionary,
+            &pixelBuffer
+        ) == kCVReturnSuccess, let inBuf = pixelBuffer else {
+            return nil
+        }
+
+        context.render(fitted, to: inBuf, bounds: fitted.extent, colorSpace: srgbColorSpace)
+
+        guard let provider = try? MLDictionaryFeatureProvider(dictionary: [inputName: MLFeatureValue(pixelBuffer: inBuf)]),
+              let output = try? model.prediction(from: provider),
+              let outName = model.modelDescription.outputDescriptionsByName.first?.key,
+              let outBuffer = output.featureValue(for: outName)?.imageBufferValue else {
+            return nil
+        }
+
+        var mlCI = CIImage(cvPixelBuffer: outBuffer)
+        let mlExt = mlCI.extent
+        guard mlExt.width > 0, mlExt.height > 0 else { return nil }
+
+        let outSX = targetExtent.width / mlExt.width
+        let outSY = targetExtent.height / mlExt.height
+        mlCI = mlCI
+            .transformed(by: CGAffineTransform(translationX: -mlExt.minX, y: -mlExt.minY))
+            .transformed(by: CGAffineTransform(scaleX: outSX, y: outSY))
+            .cropped(to: targetExtent)
+
+        // Preserve HDR headroom if original had >1.0 linear highlights
+        let lanczos = CIFilter.lanczosScaleTransform()
+        lanczos.inputImage = normalized
+        lanczos.scale = Float(targetExtent.width / ext.width)
+        lanczos.aspectRatio = 1.0
+        if let hdrBase = lanczos.outputImage?.cropped(to: targetExtent) {
+            let sdrBase = toneMapToSDR(hdrBase)
+            // Keep Core ML crisp detail in SDR range while retaining HDR highlights above 1.0
+            let hdrOnly = hdrBase.applyingFilter("CISubtractBlendMode", parameters: [
+                kCIInputBackgroundImageKey: sdrBase
+            ])
+            return mlCI.applyingFilter("CIAdditionCompositing", parameters: [
+                kCIInputBackgroundImageKey: hdrOnly
+            ]).cropped(to: targetExtent)
+        }
+        return mlCI
     }
 
     private func uniqueExportURL(directory: URL, stem: String, ext: String) -> URL {

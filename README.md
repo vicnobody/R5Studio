@@ -38,9 +38,13 @@ Built with **Swift 6**, **SwiftUI**, **Metal (`MTKView`)**, **Core Image (`CIRAW
 ### 4. Apple Silicon Local AI Tools (Staged & Stackable)
 - **Staged AI Pipeline**: AI adjustments (`AI Remove / Inpaint`, `AI Denoise`, `AI Outpaint`, `AI Style Transfer`, `Reference Color Match`) preview live and stack non-destructively until you click **Confirm** (commit to History Graph) or **Cancel**.
 - **Reference Color Match (`ColorMatchEngine.swift`)**: Matches the active photo's color grading to any reference photo in the library via Monge–Kantorovich Linear (MKL) color transfer in perceptual BT.709 YCbCr (`CIColorMatrix` GPU pass, HDR-safe, with adjustable strength and luminance preservation).
-- **Local Open-Source Sidecar (`r5_ai_runner.py`)**:
+- **Local Open-Source Sidecar (`r5_ai_runner.py`) & On-Device Vision / Core ML Modules**:
+  - **Vision Local Masks (`VisionMaskService.swift`)**: On-device Apple Vision subject, person, and foreground instance segmentation masks.
+  - **Depth Lens Blur (`DepthBlurEngine.swift`)**: Depth-aware HDR-preserving bokeh simulation.
+  - **Model Management & Memory Lifecycle (`ModelRegistry.swift`, `ModelDownloader.swift`, `MLXModelLifecycle.swift`)**: Central model registry, downloader, mutual exclusion, and 60s idle unloading for large MLX/Core ML models.
+  - **Similar Photo Search (`SimilarPhotoIndexer.swift`)**: Zero-download Apple Vision ANE (`VNGenerateImageFeaturePrintRequest`) indexing & visual similarity ranking.
   - **SAM Segmentation**: `SlimSAM-uniform-50` (MPS FP16 + SDPA) + Apple Vision NPU human bounding-box detection.
-  - **Generative Inpainting & Outpainting**: `big-lama.pt` with padded ROI cropping (preserving unmasked 45MP pixels) and Core Image fallback.
+  - **3-Tier Inpainting & Outpainting**: `.fast` (`極速`), `.fine` (`精細`), and `.generative` (`生成式` with optional prompt & seed re-roll), using crop-and-stitch 10px feathered blending and Core Image fallback.
   - **AI Denoise**: `SCUNet` (MPS FP16 overlapping `384px` tiles) with `CINoiseReduction` fallback.
   - **AI Style Transfer**: `AdaIN` (MPS FP16 bounded `768px`).
 
@@ -49,11 +53,12 @@ Built with **Swift 6**, **SwiftUI**, **Metal (`MTKView`)**, **Core Image (`CIRAW
 - **Automatic & Manual Maintenance (`LibraryMaintenance.swift`)**: Runs at startup and every 30 minutes (plus a manual **Clean Orphan Cache** button in the sidebar) to purge orphaned thumbnails/proxies/metadata not present in `catalog.sqlite` and clear `.r5studio/temp`.
 
 ### 6. Flexible Export & Performance Telemetry
-- **Export Formats (`ExportSheetView.swift`)**:
+- **Export Formats & 2x/4x Super-Res (`ExportSheetView.swift`)**:
   - **HDR JPEG** with `kCGImageAuxiliaryDataTypeHDRGainMap` Gain Map
   - **SDR JPEG** (configurable quality)
   - **PNG** (8-bit / 16-bit)
   - **16-bit TIFF** (lossless)
+  - **AI Super-Resolution Export (`SuperResScale`)**: Optional `1x` / `2x` / `4x` upscaling via Real-ESRGAN Core ML or HDR-preserving Lanczos + detail sharpening fallback.
 - **Built-in Performance Monitor (`SystemPerformanceMonitor.swift`)**: Displays CPU %, IOKit Metal GPU %, ANE/NPU availability, app memory footprint, and render latency (ms).
 
 ---
@@ -85,7 +90,7 @@ open R5Studio.app
 ```bash
 swift run --disable-sandbox R5StudioVerify
 ```
-`R5StudioVerify` runs 18 end-to-end verification suites covering:
+`R5StudioVerify` runs 21 end-to-end verification suites covering:
 - `CatalogStore` SQLite CRUD, edit/caption persistence & branching History Graph across reopen
 - `ImagePipeline` exports (HDR Gain Map JPEG, SDR JPEG with IPTC/TIFF captions, PNG, 16-bit TIFF)
 - `PhotoImporter` O(1) hash-map duplicate detection, lazy perceptual `dHash`, intra-batch & library-wide deduplication, and parallel batch import

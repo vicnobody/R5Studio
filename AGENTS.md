@@ -9,11 +9,11 @@ This document is the technical reference for AI agents and contributors working 
 `Package.swift` defines three targets on `macOS(.v15)` (`swift-tools-version: 6.0`):
 
 - **`R5StudioCore`** (`Sources/R5Studio/`):
-  - `Models/Models.swift` — Core data models (`PhotoAsset`, `EditParameters`, `EditSyncOptions`, `MasterLook`, `HistoryNode`, `ExportOptions`, `AppInfo` v0.6.0) with selective batch sync (`EditParameters.applying(_:options:)`) and backward-compatible `Codable` decoding.
+  - `Models/Models.swift` — Core data models (`PhotoAsset`, `EditParameters`, `EditSyncOptions`, `MasterLook`, `HistoryNode`, `ExportOptions`, `InpaintTier`, `SuperResScale`, `AppInfo` v0.7.0) with selective batch sync (`EditParameters.applying(_:options:)`) and backward-compatible `Codable` decoding.
   - `Services/CatalogStore.swift` — Actor-isolated SQLite (`sqlite3`) catalog, branching history graph persistence, caption storage, and `.r5studio/metadata/<photoID>.json` sidecar writer.
   - `Services/LibraryMaintenance.swift` — `LibraryCleanupReport`, `cleanupOrphanedArtifacts(in:)`, and library-wide duplicate scan/resolution.
   - `Services/PhotoImporter.swift` — Volume/card scanning, O(1) hash-map `(fileName, fileSize)` / `byDateSecond` / `byLowerName` / `byDimensions` metadata indexing, lazy thumbnail `dHash` on collision buckets only, O(N) intra-batch dedupe, and bounded-concurrency parallel `importCandidates`.
-  - `Services/ImagePipeline.swift` — `CIRAWFilter` decoding, 2560px `RGBA16F` GPU proxy cache (`renderProxyCIImage`, `prefetchProxy`), Core Image tone/color/hue/curve/lens-distortion/look graph, HDR-preserving `Black & White` & styles, SDR/HDR 64-bin histogram, and HDR Gain Map / SDR / PNG / 16-bit TIFF export with IPTC/TIFF caption embedding.
+  - `Services/ImagePipeline.swift` — `CIRAWFilter` decoding, 2560px `RGBA16F` GPU proxy cache (`renderProxyCIImage`, `prefetchProxy`), Core Image tone/color/hue/curve/lens-distortion/look graph, HDR-preserving `Black & White` & styles, SDR/HDR 64-bin histogram, and HDR Gain Map / SDR / PNG / 16-bit TIFF export with IPTC/TIFF caption embedding and 2x/4x Super-Res upscaling (`SuperResScale`).
   - `Services/AdaptiveStyleEngine.swift` — Per-image exposure/tone/color analysis separating linear RAW vs. developed SDR inputs for adaptive `MasterLook` presets and dynamic `AI 建議`.
   - `Services/AutoGeometryEngine.swift` — Automatic horizon straightening and vertical perspective analysis for one-click geometry correction.
   - `Services/LensProfileEngine.swift` — Built-in Canon RF/EF lens distortion & vignette profile matcher (e.g., `RF24-70mm F2.8 L IS USM`).
@@ -21,7 +21,12 @@ This document is the technical reference for AI agents and contributors working 
   - `Services/AppLocalization.swift` — Live `繁體中文` (`.zhHant`, default) / `English` (`.english`) localization manager (`AppLanguageManager`, `L(_:_:)`).
   - `Services/ColorMatchEngine.swift` — Reference-photo color matching via Monge–Kantorovich Linear (MKL) color transfer in perceptual BT.709 YCbCr, applied as a single `CIColorMatrix` GPU pass.
   - `Services/VicLUTEngine.swift` — Native Swift Core ML (`MLModel`, `computeUnits = .all`) weight predictor (`VicIA3DLUT.mlpackage`) + `vic_basis_luts.bin` blender for `CIColorCubeWithColorSpace`.
-  - `Services/AppleSiliconAIEngine.swift` — Apple Vision NPU person detection (`VNDetectHumanRectanglesRequest`) + serialized (`runnerSemaphore`) `r5_ai_runner.py` bridge for SAM, Big-LaMa, SCUNet, and AdaIN with Core Image fallbacks.
+  - `Services/AppleSiliconAIEngine.swift` — Apple Vision NPU person detection (`VNDetectHumanRectanglesRequest`) + serialized (`runnerSemaphore`) `r5_ai_runner.py` bridge for SAM, 3-tier Inpainting (`InpaintTier`), SCUNet, and AdaIN with Core Image fallbacks.
+  - `Services/VisionMaskService.swift` — On-device Apple Vision subject/sky/person/salient mask generation (`VNGenerateForegroundInstanceMaskRequest`, `VNGeneratePersonSegmentationRequest`) for local adjustments.
+  - `Services/DepthBlurEngine.swift` — Depth-aware HDR-preserving bokeh/lens blur engine (`LensBlurConfig`).
+  - `Services/ModelRegistry.swift` & `Services/ModelDownloader.swift` — Local AI model catalog (license, hardware, storage) and resumable Hugging Face / model downloader.
+  - `Services/MLXModelLifecycle.swift` — Actor managing mutual exclusion and 60s idle unloading for large MLX / Core ML models (`qwen2.5-vl-7b`, `flux-fill`, `sd-inpaint`).
+  - `Services/SimilarPhotoIndexer.swift` — Apple Vision ANE `VNGenerateImageFeaturePrintRequest` embedding indexer & similarity ranker backed by `CatalogStore` `feature_print` column.
   - `Services/SystemPerformanceMonitor.swift` — CPU %, IOKit Metal GPU %, memory footprint, and render timing telemetry.
   - `ViewModels/LibraryViewModel.swift` — `@MainActor` `@Observable` state, preview/before CIImage rendering, filmstrip thumbnail cache, selective batch copy/paste/sync (`syncOptions`), history jump (`jumpToHistoryNode`), staged AI edits (`commitStagedAIEdits` / `cancelStagedAIEdits`), periodic maintenance loop.
   - `Views/MetalPhotoView.swift` — `NSViewRepresentable` wrapping `MTKView` for 120Hz zero-copy `CIRenderDestination` rendering with EDR HDR.

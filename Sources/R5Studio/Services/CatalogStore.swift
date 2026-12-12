@@ -115,7 +115,10 @@ public actor CatalogStore {
             edits_json TEXT NOT NULL,
             file_size INTEGER,
             thumb_dhash INTEGER,
-            caption TEXT NOT NULL DEFAULT ''
+            caption TEXT NOT NULL DEFAULT '',
+            feature_print BLOB,
+            is_trashed INTEGER NOT NULL DEFAULT 0,
+            trashed_at REAL
         );
         CREATE INDEX IF NOT EXISTS idx_photos_capture_date ON photos(capture_date DESC);
         CREATE INDEX IF NOT EXISTS idx_photos_rating ON photos(rating);
@@ -171,6 +174,15 @@ public actor CatalogStore {
         if !cols.contains("caption") {
             migrations.append("ALTER TABLE photos ADD COLUMN caption TEXT NOT NULL DEFAULT '';")
         }
+        if !cols.contains("feature_print") {
+            migrations.append("ALTER TABLE photos ADD COLUMN feature_print BLOB;")
+        }
+        if !cols.contains("is_trashed") {
+            migrations.append("ALTER TABLE photos ADD COLUMN is_trashed INTEGER NOT NULL DEFAULT 0;")
+        }
+        if !cols.contains("trashed_at") {
+            migrations.append("ALTER TABLE photos ADD COLUMN trashed_at REAL;")
+        }
         migrations.append("CREATE INDEX IF NOT EXISTS idx_photos_file_name_size ON photos(file_name, file_size);")
 
         for stmtSQL in migrations {
@@ -195,7 +207,7 @@ public actor CatalogStore {
         let sql = """
         SELECT id, relative_path, file_name, capture_date, import_date, rating,
                camera_model, lens_model, iso, shutter_speed, aperture, focal_length,
-               width, height, edits_json, caption
+               width, height, edits_json, caption, is_trashed, trashed_at
         FROM photos
         ORDER BY capture_date ASC, file_name ASC;
         """
@@ -235,6 +247,10 @@ public actor CatalogStore {
             let editsStr = String(cString: editsCStr)
             let edits = (try? decoder.decode(EditParameters.self, from: Data(editsStr.utf8))) ?? EditParameters()
             let caption = columnString(stmt, index: 15) ?? ""
+            let isTrashed = sqlite3_column_int(stmt, 16) != 0
+            let trashedAt = sqlite3_column_type(stmt, 17) == SQLITE_NULL
+                ? nil
+                : Date(timeIntervalSince1970: sqlite3_column_double(stmt, 17))
 
             results.append(PhotoAsset(
                 id: id,
@@ -252,7 +268,9 @@ public actor CatalogStore {
                 width: width,
                 height: height,
                 edits: edits,
-                caption: caption
+                caption: caption,
+                isTrashed: isTrashed,
+                trashedAt: trashedAt
             ))
         }
         return results
@@ -263,8 +281,8 @@ public actor CatalogStore {
         INSERT INTO photos (
             id, relative_path, file_name, capture_date, import_date, rating,
             camera_model, lens_model, iso, shutter_speed, aperture, focal_length,
-            width, height, edits_json, file_size, thumb_dhash, caption
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            width, height, edits_json, file_size, thumb_dhash, caption, is_trashed, trashed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(relative_path) DO UPDATE SET
             file_name = excluded.file_name,
             capture_date = excluded.capture_date,
@@ -280,7 +298,9 @@ public actor CatalogStore {
             edits_json = excluded.edits_json,
             file_size = COALESCE(excluded.file_size, photos.file_size),
             thumb_dhash = COALESCE(excluded.thumb_dhash, photos.thumb_dhash),
-            caption = excluded.caption;
+            caption = excluded.caption,
+            is_trashed = excluded.is_trashed,
+            trashed_at = excluded.trashed_at;
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -317,6 +337,8 @@ public actor CatalogStore {
             sqlite3_bind_null(stmt, 17)
         }
         sqlite3_bind_text(stmt, 18, asset.caption, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_int(stmt, 19, asset.isTrashed ? 1 : 0)
+        bindOptionalDouble(stmt, index: 20, value: asset.trashedAt?.timeIntervalSince1970)
 
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw lastSQLiteError()
@@ -326,7 +348,9 @@ public actor CatalogStore {
             relativePath: asset.relativePath,
             rating: asset.rating,
             edits: asset.edits,
-            caption: asset.caption
+            caption: asset.caption,
+            isTrashed: asset.isTrashed,
+            trashedAt: asset.trashedAt
         )
     }
 
@@ -495,6 +519,61 @@ public actor CatalogStore {
         syncMetadataSidecarFromDB(id: id)
     }
 
+    public func setTrashed(ids: [UUID], isTrashed: Bool) throws {
+        guard !ids.isEmpty else { return }
+        let sql = "UPDATE photos SET is_trashed = ?, trashed_at = ? WHERE id = ?;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw lastSQLiteError()
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        let trashedTimestamp: Double? = isTrashed ? Date().timeIntervalSince1970 : nil
+        for id in ids {
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+            sqlite3_bind_int(stmt, 1, isTrashed ? 1 : 0)
+            bindOptionalDouble(stmt, index: 2, value: trashedTimestamp)
+            sqlite3_bind_text(stmt, 3, id.uuidString, -1, SQLITE_TRANSIENT)
+
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                throw lastSQLiteError()
+            }
+        }
+        for id in ids {
+            syncMetadataSidecarFromDB(id: id)
+        }
+    }
+
+    public func permanentlyDeletePhotos(ids: [UUID]) throws -> Int64 {
+        guard !ids.isEmpty else { return 0 }
+        var reclaimedBytes: Int64 = 0
+        let fm = FileManager.default
+
+        for id in ids {
+            let lookupSQL = "SELECT relative_path FROM photos WHERE id = ? LIMIT 1;"
+            var lookupStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, lookupSQL, -1, &lookupStmt, nil) == SQLITE_OK {
+                sqlite3_bind_text(lookupStmt, 1, id.uuidString, -1, SQLITE_TRANSIENT)
+                if sqlite3_step(lookupStmt) == SQLITE_ROW,
+                   let relPath = columnString(lookupStmt, index: 0) {
+                    let fileURL = libraryRoot.appendingPathComponent(relPath)
+                    if fm.fileExists(atPath: fileURL.path) {
+                        let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
+                            ?? (try? fm.attributesOfItem(atPath: fileURL.path)[.size] as? Int64)
+                            ?? 0
+                        if (try? fm.removeItem(at: fileURL)) != nil {
+                            reclaimedBytes += size
+                        }
+                    }
+                }
+                sqlite3_finalize(lookupStmt)
+            }
+            try deletePhoto(id: id)
+        }
+        return reclaimedBytes
+    }
+
     public func deletePhoto(id: UUID) throws {
         let statements = [
             "DELETE FROM photos WHERE id = ?;",
@@ -536,24 +615,78 @@ public actor CatalogStore {
         return ids
     }
 
+    public func updateFeaturePrint(id: UUID, data: Data) throws {
+        let sql = "UPDATE photos SET feature_print = ? WHERE id = ?;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw lastSQLiteError()
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        _ = data.withUnsafeBytes { rawBuffer in
+            sqlite3_bind_blob(stmt, 1, rawBuffer.baseAddress, Int32(data.count), SQLITE_TRANSIENT)
+        }
+        sqlite3_bind_text(stmt, 2, id.uuidString, -1, SQLITE_TRANSIENT)
+
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw lastSQLiteError()
+        }
+    }
+
+    public func loadFeaturePrints() throws -> [UUID: Data] {
+        let sql = "SELECT id, feature_print FROM photos WHERE feature_print IS NOT NULL;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw lastSQLiteError()
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        var results: [UUID: Data] = [:]
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let idCStr = sqlite3_column_text(stmt, 0),
+                  let id = UUID(uuidString: String(cString: idCStr)),
+                  let blobPtr = sqlite3_column_blob(stmt, 1) else {
+                continue
+            }
+            let byteCount = Int(sqlite3_column_bytes(stmt, 1))
+            if byteCount > 0 {
+                results[id] = Data(bytes: blobPtr, count: byteCount)
+            }
+        }
+        return results
+    }
+
     private struct MetadataSidecar: Codable {
         let id: UUID
         let relativePath: String
         let rating: Int
         let edits: EditParameters
         let caption: String
+        let isTrashed: Bool
+        let trashedAt: Date?
         let updatedAt: Date
 
         private enum CodingKeys: String, CodingKey {
-            case id, relativePath, rating, edits, caption, updatedAt
+            case id, relativePath, rating, edits, caption, isTrashed, trashedAt, updatedAt
         }
 
-        init(id: UUID, relativePath: String, rating: Int, edits: EditParameters, caption: String, updatedAt: Date) {
+        init(
+            id: UUID,
+            relativePath: String,
+            rating: Int,
+            edits: EditParameters,
+            caption: String,
+            isTrashed: Bool,
+            trashedAt: Date?,
+            updatedAt: Date
+        ) {
             self.id = id
             self.relativePath = relativePath
             self.rating = rating
             self.edits = edits
             self.caption = caption
+            self.isTrashed = isTrashed
+            self.trashedAt = trashedAt
             self.updatedAt = updatedAt
         }
 
@@ -564,17 +697,29 @@ public actor CatalogStore {
             self.rating = try c.decode(Int.self, forKey: .rating)
             self.edits = try c.decode(EditParameters.self, forKey: .edits)
             self.caption = try c.decodeIfPresent(String.self, forKey: .caption) ?? ""
+            self.isTrashed = try c.decodeIfPresent(Bool.self, forKey: .isTrashed) ?? false
+            self.trashedAt = try c.decodeIfPresent(Date.self, forKey: .trashedAt)
             self.updatedAt = try c.decode(Date.self, forKey: .updatedAt)
         }
     }
 
-    private func writeMetadataSidecar(id: UUID, relativePath: String, rating: Int, edits: EditParameters, caption: String) {
+    private func writeMetadataSidecar(
+        id: UUID,
+        relativePath: String,
+        rating: Int,
+        edits: EditParameters,
+        caption: String,
+        isTrashed: Bool,
+        trashedAt: Date?
+    ) {
         let sidecar = MetadataSidecar(
             id: id,
             relativePath: relativePath,
             rating: rating,
             edits: edits,
             caption: caption,
+            isTrashed: isTrashed,
+            trashedAt: trashedAt,
             updatedAt: Date()
         )
         let encoder = JSONEncoder()
@@ -586,7 +731,7 @@ public actor CatalogStore {
     }
 
     private func syncMetadataSidecarFromDB(id: UUID) {
-        let sql = "SELECT relative_path, rating, edits_json, caption FROM photos WHERE id = ? LIMIT 1;"
+        let sql = "SELECT relative_path, rating, edits_json, caption, is_trashed, trashed_at FROM photos WHERE id = ? LIMIT 1;"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
         defer { sqlite3_finalize(stmt) }
@@ -601,7 +746,19 @@ public actor CatalogStore {
         let editsStr = String(cString: editsPtr)
         let edits = (try? JSONDecoder().decode(EditParameters.self, from: Data(editsStr.utf8))) ?? EditParameters()
         let caption = columnString(stmt, index: 3) ?? ""
-        writeMetadataSidecar(id: id, relativePath: relativePath, rating: rating, edits: edits, caption: caption)
+        let isTrashed = sqlite3_column_int(stmt, 4) != 0
+        let trashedAt = sqlite3_column_type(stmt, 5) == SQLITE_NULL
+            ? nil
+            : Date(timeIntervalSince1970: sqlite3_column_double(stmt, 5))
+        writeMetadataSidecar(
+            id: id,
+            relativePath: relativePath,
+            rating: rating,
+            edits: edits,
+            caption: caption,
+            isTrashed: isTrashed,
+            trashedAt: trashedAt
+        )
     }
 
     public func exists(relativePath: String) -> Bool {

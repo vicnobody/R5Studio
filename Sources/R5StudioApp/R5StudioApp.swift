@@ -6,6 +6,8 @@ import SwiftUI
 struct R5StudioApp: App {
     @State private var viewModel = LibraryViewModel()
     @State private var showKeyboardShortcuts = false
+    @State private var showAIFeaturesGuide = false
+    @State private var showModelRegistry = false
     private let languageManager = AppLanguageManager.shared
 
     init() {
@@ -28,6 +30,17 @@ struct R5StudioApp: App {
                 }
                 .sheet(isPresented: $showKeyboardShortcuts) {
                     KeyboardShortcutsSheet()
+                }
+                .sheet(isPresented: $showAIFeaturesGuide) {
+                    AIFeaturesGuideSheet {
+                        showAIFeaturesGuide = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            showModelRegistry = true
+                        }
+                    }
+                }
+                .sheet(isPresented: $showModelRegistry) {
+                    ModelRegistrySheetView()
                 }
         }
         .windowStyle(.automatic)
@@ -159,29 +172,69 @@ struct R5StudioApp: App {
                 }
             }
 
-            CommandMenu(L("AI 工具", "AI Tools")) {
-                Button(aiMenuTitle(.inpaint, L("AI 去人物 / 移除", "AI Object Removal"))) {
+            CommandMenu(L("模型與智慧工具", "Smart & ML Tools")) {
+                Button(
+                    aiMenuTitle(
+                        .inpaint,
+                        viewModel.isGenerativeInpaintAvailable
+                            ? L("AI 去人物 / 移除", "AI Object Removal")
+                            : L("AI 去人物 / 移除 (需本機推論環境)", "AI Object Removal (Requires Local ML Runner)")
+                    )
+                ) {
                     toggleAITool(.inpaint)
                 }
-                .disabled(viewModel.primaryPhoto == nil)
+                .disabled(viewModel.primaryPhoto == nil || !viewModel.isGenerativeInpaintAvailable)
 
-                Button(aiMenuTitle(.denoise, L("AI 降噪", "AI Denoise"))) {
+                Button(aiMenuTitle(.denoise, L("GPU 降噪", "GPU Denoise"))) {
                     toggleAITool(.denoise)
                 }
                 .disabled(viewModel.primaryPhoto == nil)
 
-                Button(aiMenuTitle(.outpaint, L("AI 擴圖", "AI Outpaint"))) {
+                Button(
+                    aiMenuTitle(
+                        .outpaint,
+                        viewModel.isGenerativeOutpaintAvailable
+                            ? L("AI 擴圖", "AI Outpaint")
+                            : L("AI 擴圖 (需本機推論環境)", "AI Outpaint (Requires Local ML Runner)")
+                    )
+                ) {
                     toggleAITool(.outpaint)
                 }
-                .disabled(viewModel.primaryPhoto == nil)
-
-                Button(aiMenuTitle(.styleTransfer, L("AI 風格轉換", "AI Style Transfer"))) {
-                    toggleAITool(.styleTransfer)
-                }
-                .disabled(viewModel.primaryPhoto == nil)
+                .disabled(viewModel.primaryPhoto == nil || !viewModel.isGenerativeOutpaintAvailable)
 
                 Button(aiMenuTitle(.colorMatch, L("參考色彩匹配", "Reference Color Match"))) {
                     toggleAITool(.colorMatch)
+                }
+                .disabled(viewModel.primaryPhoto == nil)
+
+                Divider()
+
+                Button(
+                    viewModel.isSAMSelectionAvailable
+                        ? L("SAM 2.1 點選物件遮罩", "SAM 2.1 Object Selection")
+                        : L("SAM 2.1 點選物件遮罩 (需下載完整模型)", "SAM 2.1 Object Selection (Requires Full Model)")
+                ) {
+                    viewModel.toggleSAMObjectSelection()
+                }
+                .disabled(viewModel.primaryPhoto == nil || !viewModel.isSAMSelectionAvailable || viewModel.isGeneratingMask)
+
+                Button(L("一鍵主體遮罩", "Subject Mask")) {
+                    viewModel.createVisionMask(kind: .subject)
+                }
+                .disabled(viewModel.primaryPhoto == nil || viewModel.isGeneratingMask)
+
+                Button(L("一鍵人像遮罩", "Person Mask")) {
+                    viewModel.createVisionMask(kind: .person)
+                }
+                .disabled(viewModel.primaryPhoto == nil || viewModel.isGeneratingMask)
+
+                Button(L("一鍵天空遮罩", "Sky Mask")) {
+                    viewModel.createVisionMask(kind: .sky)
+                }
+                .disabled(viewModel.primaryPhoto == nil || viewModel.isGeneratingMask)
+
+                Button(L("人臉對焦品質評分", "Face Focus Quality Score")) {
+                    viewModel.evaluatePrimaryFaceFocusQuality()
                 }
                 .disabled(viewModel.primaryPhoto == nil)
 
@@ -204,15 +257,25 @@ struct R5StudioApp: App {
             }
 
             CommandGroup(replacing: .help) {
+                Button(L("AI 功能使用指南...", "AI Features Guide...")) {
+                    showAIFeaturesGuide = true
+                }
+
                 Button(L("快捷鍵總覽...", "Keyboard Shortcuts...")) {
                     showKeyboardShortcuts = true
                 }
                 .keyboardShortcut("/", modifiers: [.command, .shift])
+
+                Divider()
+
+                Button(L("AI 模型與開源授權...", "AI Models & Open-Source Licenses...")) {
+                    showModelRegistry = true
+                }
             }
         }
 
         Settings {
-            AppSettingsView()
+            AppSettingsView(viewModel: viewModel)
         }
     }
 
@@ -510,8 +573,214 @@ struct KeyboardShortcutsSheet: View {
     }
 }
 
-struct AppSettingsView: View {
+private struct AIFeatureGuideItem: Identifiable {
+    let id = UUID()
+    let icon: String
+    let zhTitle: String
+    let enTitle: String
+    let zhLocation: String
+    let enLocation: String
+    let zhSteps: [String]
+    let enSteps: [String]
+}
+
+struct AIFeaturesGuideSheet: View {
+    @Environment(\.dismiss) private var dismiss
     @Bindable private var languageManager = AppLanguageManager.shared
+    var onOpenModelRegistry: () -> Void
+
+    private let items: [AIFeatureGuideItem] = [
+        AIFeatureGuideItem(
+            icon: "wand.and.stars",
+            zhTitle: "1. AI 自動調色 & 3D LUT",
+            enTitle: "1. AI Auto Tone & 3D LUT",
+            zhLocation: "右側調整欄 → 「風格」區塊",
+            enLocation: "Right Inspector → \"Style\" section",
+            zhSteps: [
+                "點選「自動」讓 AI 分析影像直方圖並自動平衡曝光、對比與白平衡。",
+                "系統會自動偵測 HDR / SDR 動態範圍並保護高光，避免過曝。",
+                "亦可直接點選內建 3D LUT 膠片／風格預設，再微調下方光影滑桿。"
+            ],
+            enSteps: [
+                "Click \"Auto\" to analyze the image histogram and balance exposure, contrast, and white balance.",
+                "HDR/SDR dynamic range is detected automatically with highlight roll-off to prevent clipping.",
+                "Pick any built-in 3D LUT preset, then fine-tune using the tone and color sliders below."
+            ]
+        ),
+        AIFeatureGuideItem(
+            icon: "person.crop.rectangle",
+            zhTitle: "2. 一鍵智慧遮罩（主體 / 人像 / 天空）",
+            enTitle: "2. One-Click Smart Masks (Subject / Person / Sky)",
+            zhLocation: "右側「編輯對象」列（+主體 / +）或上方「AI 工具」選單",
+            enLocation: "Right Inspector \"Edit Target\" bar (+Subject / +) or top \"AI Tools\" menu",
+            zhSteps: [
+                "點選「+主體」或「+」選擇「主體 / 人像 / 天空」建立局部遮罩圖層。",
+                "選取該遮罩後，直接拖曳光影、色彩、細節滑桿即可只對該區域調色。",
+                "可於遮罩列調整「羽化」、切換「反轉遮罩」，或開啟「顯示遮罩」檢視範圍。"
+            ],
+            enSteps: [
+                "Click \"+Subject\" or \"+\" to create a Subject, Person, or Sky mask layer.",
+                "With the mask selected, drag any Light, Color, or Detail slider to adjust that region locally.",
+                "Use the mask bar to adjust Feather, toggle Invert, or enable Show Mask Overlay."
+            ]
+        ),
+        AIFeatureGuideItem(
+            icon: "camera.aperture",
+            zhTitle: "3. 鏡頭景深模擬 & 點選對焦",
+            enTitle: "3. Lens Depth Simulation & Tap-to-Focus",
+            zhLocation: "右側調整欄 → 「鏡頭景深」區塊",
+            enLocation: "Right Inspector → \"Lens Depth\" section",
+            zhSteps: [
+                "開啟「啟用」並調整光圈／景深強度，模擬淺景深散景效果。",
+                "點選「點選對焦」後，直接在照片畫面上點擊任一點設定對焦平面與散景。"
+            ],
+            enSteps: [
+                "Turn on \"Enable\" and adjust blur/aperture intensity to simulate shallow depth-of-field bokeh.",
+                "Click \"Tap to Focus\", then click anywhere on the photo canvas to set the focus plane."
+            ]
+        ),
+        AIFeatureGuideItem(
+            icon: "sparkles.rectangle.stack",
+            zhTitle: "4. GPU 降噪 / AI 去人物 / 擴圖 / 參考色彩匹配",
+            enTitle: "4. GPU Denoise / AI Remove / Outpaint / Color Match",
+            zhLocation: "上方選單「模型與智慧工具」",
+            enLocation: "Top menu bar → \"Smart & ML Tools\"",
+            zhSteps: [
+                "從「模型與智慧工具」選單選擇「GPU 降噪」、「AI 去人物 / 移除」、「AI 擴圖」或「參考照片色彩匹配」。",
+                "依畫面上方工具列提示操作（如塗抹欲移除區域或選擇參考照片），可先暫存並疊加多項效果。",
+                "確認預覽滿意後，點擊畫面上方工具列的「確認套用」寫入編輯紀錄。"
+            ],
+            enSteps: [
+                "Choose GPU Denoise, AI Remove/Inpaint, AI Outpaint, or Reference Color Match from \"Smart & ML Tools\".",
+                "Follow the top canvas toolbar (e.g., brush over objects or pick a reference photo) to stage one or more effects.",
+                "When satisfied with the preview, click \"Apply\" in the top toolbar to commit."
+            ]
+        ),
+        AIFeatureGuideItem(
+            icon: "photo.stack",
+            zhTitle: "5. 找相似照片 & 連拍人臉對焦評分",
+            enTitle: "5. Find Similar Photos & Burst Face Focus Scoring",
+            zhLocation: "左側欄「找相似」按鈕；上方選單「AI 工具 → 人臉對焦品質評分」",
+            enLocation: "Left Sidebar \"Find Similar\"; Top menu \"AI Tools → Face Focus Quality Score\"",
+            zhSteps: [
+                "將滑鼠移至視窗左緣開啟左側欄，選取照片後點擊「找相似」快速篩出構圖與色調相近的照片。",
+                "於「AI 工具」執行「人臉對焦品質評分」，系統會自動評估連拍中人眼／人臉銳利度並標示推薦張數。"
+            ],
+            enSteps: [
+                "Hover at the left edge to open the sidebar, select a photo, and click \"Find Similar\" to surface visually similar shots.",
+                "Run \"Face Focus Quality Score\" from \"AI Tools\" to rank sharpness across burst portraits."
+            ]
+        ),
+        AIFeatureGuideItem(
+            icon: "arrow.up.left.and.arrow.down.right",
+            zhTitle: "6. AI 超解析度匯出（2x / 4x）",
+            enTitle: "6. AI Super-Resolution Export (2x / 4x)",
+            zhLocation: "匯出視窗（⌘E）→ 超解析度倍率",
+            enLocation: "Export Sheet (⌘E) → Super-Resolution Scale",
+            zhSteps: [
+                "按下 ⌘E（或選單「檔案 → 匯出...」）開啟匯出視窗。",
+                "在解析度設定中選擇「2x」或「4x」AI 超解析度放大，即可輸出高畫質大圖。"
+            ],
+            enSteps: [
+                "Press ⌘E (or \"File → Export...\") to open the Export sheet.",
+                "Select \"2x\" or \"4x\" under AI Super-Resolution to upscale cleanly during export."
+            ]
+        ),
+        AIFeatureGuideItem(
+            icon: "arrow.down.circle",
+            zhTitle: "7. 選用模型下載與授權管理",
+            enTitle: "7. Optional AI Model Downloads & Licenses",
+            zhLocation: "上方選單「輔助說明 → AI 模型與開源授權...」",
+            enLocation: "Top menu → \"Help → AI Models & Open-Source Licenses...\"",
+            zhSteps: [
+                "進階 AI 功能（如高階超解析、去人物／擴圖等）使用的 CoreML / ONNX 模型可按需下載。",
+                "隨時開啟「AI 模型與開源授權...」查看下載進度、儲存路徑與各模型開源授權條款。"
+            ],
+            enSteps: [
+                "Optional CoreML / ONNX models for advanced AI tools can be downloaded on demand.",
+                "Open \"AI Models & Open-Source Licenses...\" anytime to manage downloads, storage location, and licenses."
+            ]
+        ),
+    ]
+
+    var body: some View {
+        let _ = languageManager.language
+
+        VStack(spacing: 0) {
+            HStack {
+                Label(
+                    L("R5Studio AI 功能使用指南", "R5Studio AI Features Guide"),
+                    systemImage: "sparkles"
+                )
+                .font(.title3.weight(.semibold))
+                Spacer()
+                Button(L("AI 模型管理...", "AI Models...")) {
+                    onOpenModelRegistry()
+                }
+                .controlSize(.small)
+
+                Button(L("完成", "Done")) {
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(items) { item in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                Image(systemName: item.icon)
+                                    .foregroundStyle(.tint)
+                                    .frame(width: 18)
+                                Text(L(item.zhTitle, item.enTitle))
+                                    .font(.headline)
+                            }
+
+                            Text(L("位置：\(item.zhLocation)", "Where: \(item.enLocation)"))
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.leading, 26)
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                let steps = languageManager.language == .zhHant ? item.zhSteps : item.enSteps
+                                ForEach(Array(steps.enumerated()), id: \.offset) { idx, step in
+                                    HStack(alignment: .top, spacing: 6) {
+                                        Text("\(idx + 1).")
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                        Text(step)
+                                            .font(.callout)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                            }
+                            .padding(.leading, 26)
+                            .padding(.top, 2)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                    }
+                }
+                .padding(20)
+            }
+        }
+        .frame(width: 620, height: 580)
+    }
+}
+
+struct AppSettingsView: View {
+    @Bindable var viewModel: LibraryViewModel
+    @Bindable private var languageManager = AppLanguageManager.shared
+    @AppStorage(ImagePipeline.cacheLimitUserDefaultsKey) private var cacheLimitGB: Double = 2.0
+    @State private var learnedSamples: Int = VicPreferenceLearner.shared.totalSamples
+
+    private let cacheLimitOptions: [Double] = [0.5, 1.0, 2.0, 4.0, 8.0, 16.0]
 
     var body: some View {
         Form {
@@ -528,6 +797,60 @@ struct AppSettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
+            Section(L("快取空間上限 (Cache Limit)", "Cache Space Limit")) {
+                Picker(L("快取空間上限", "Cache Limit"), selection: $cacheLimitGB) {
+                    ForEach(cacheLimitOptions, id: \.self) { gb in
+                        Text(cacheLimitLabel(for: gb)).tag(gb)
+                    }
+                }
+
+                HStack {
+                    Text(L("目前 .r5studio 快取用量", "Current .r5studio Cache Usage"))
+                    Spacer()
+                    Text(String(format: "%.1f MB", viewModel.libraryCacheMB))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack {
+                    if let summary = viewModel.lastCleanupSummary {
+                        Text(summary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    Spacer()
+                    Button(viewModel.isCleaningLibrary
+                        ? L("清理中...", "Cleaning...")
+                        : L("立即清理快取", "Clean Cache Now")) {
+                        viewModel.runLibraryCleanup(silent: false)
+                    }
+                    .disabled(viewModel.isCleaningLibrary || viewModel.catalog == nil)
+                }
+
+                Text(L("超過上限時將自動依最近最少使用 (LRU) 原則清理舊的預覽快取。", "When exceeded, older preview cache files are automatically evicted using LRU."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section(L("個人化 AI 風格學習", "Personalized AI Style Learning")) {
+                HStack {
+                    Text(L("已從 \(learnedSamples) 張照片的微調中學習", "Learned from \(learnedSamples) photo adjustment(s)"))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button(L("重設學習偏好", "Reset Learned Preferences")) {
+                        VicPreferenceLearner.shared.reset()
+                        learnedSamples = VicPreferenceLearner.shared.totalSamples
+                    }
+                    .disabled(learnedSamples == 0)
+                }
+
+                Text(L("Vic 風格與 AI 建議會依照您每張照片的後續微調，在亮景、室內、低光場景中逐步學習您的偏好。", "Vic Style and AI Suggestions gradually adapt to your follow-up slider tweaks across bright, indoor, and low-light scenes."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section(L("關於", "About")) {
                 HStack {
                     Text("R5Studio")
@@ -539,9 +862,211 @@ struct AppSettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 420, height: 220)
+        .frame(width: 460, height: 450)
+        .onAppear {
+            learnedSamples = VicPreferenceLearner.shared.totalSamples
+        }
         .onChange(of: languageManager.language) { _, newLanguage in
             AppMenuLocalizer.scheduleApply(for: newLanguage)
         }
+        .onChange(of: cacheLimitGB) { _, newValue in
+            viewModel.updateCacheLimitGB(newValue)
+        }
+    }
+
+    private func cacheLimitLabel(for gb: Double) -> String {
+        if gb == 0.5 {
+            return "0.5 GB"
+        } else if gb == 2.0 {
+            return L("2 GB (預設)", "2 GB (Default)")
+        } else {
+            return String(format: "%.0f GB", gb)
+        }
+    }
+}
+
+struct ModelRegistrySheetView: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var downloader = ModelDownloader.shared
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L("AI 模型與開源授權", "AI Models & Open-Source Licenses"))
+                        .font(.title2.bold())
+                    Text(ModelRegistry.modelsDirectory.path)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer()
+                Button(L("打開模型資料夾", "Reveal Folder")) {
+                    let dir = ModelRegistry.modelsDirectory
+                    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    NSWorkspace.shared.activateFileViewerSelecting([dir])
+                }
+                .controlSize(.small)
+
+                Button(L("關閉", "Close")) {
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(ModelRegistry.allModels) { spec in
+                        modelRow(spec)
+                    }
+                }
+                .padding(16)
+            }
+        }
+        .frame(width: 660, height: 540)
+    }
+
+    @ViewBuilder
+    private func modelRow(_ spec: AIModelSpec) -> some View {
+        let isDownloading = downloader.isDownloading.contains(spec.id)
+        let isInstalled = downloader.isInstalled(spec)
+        let progress = downloader.downloadProgress[spec.id] ?? 0.0
+        let hardwareTag = hardwareBadgeLabel(spec.hardware)
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(spec.name)
+                    .font(.headline)
+
+                Text(spec.category)
+                    .font(.caption2.weight(.medium))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.secondary.opacity(0.14), in: Capsule())
+
+                Text(hardwareTag)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(hardwareTag.contains("ANE") ? Color.accentColor : Color.orange)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        (hardwareTag.contains("ANE") ? Color.accentColor : Color.orange).opacity(0.14),
+                        in: Capsule()
+                    )
+
+                Text(spec.sizeDescription)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+
+                statusAndActionView(
+                    spec: spec,
+                    isDownloading: isDownloading,
+                    isInstalled: isInstalled,
+                    progress: progress
+                )
+            }
+
+            Text(spec.description)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 10) {
+                Label(spec.license, systemImage: "doc.text")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                Text("•")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+
+                Text(spec.repoID)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            if isDownloading {
+                ProgressView(value: progress)
+                    .progressViewStyle(.linear)
+            }
+
+            if let err = downloader.errors[spec.id], !err.isEmpty {
+                Text(err)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+            }
+        }
+        .padding(12)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color(nsColor: .separatorColor).opacity(0.55), lineWidth: 0.7)
+        )
+    }
+
+    @ViewBuilder
+    private func statusAndActionView(
+        spec: AIModelSpec,
+        isDownloading: Bool,
+        isInstalled: Bool,
+        progress: Double
+    ) -> some View {
+        if spec.isBuiltIn {
+            Text(L("內建", "Built-in"))
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.green)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.green.opacity(0.14), in: Capsule())
+        } else if isDownloading {
+            HStack(spacing: 6) {
+                Text("\(Int((progress * 100).rounded()))%")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Button(L("取消", "Cancel")) {
+                    downloader.cancel(spec.id)
+                }
+                .controlSize(.small)
+            }
+        } else if isInstalled {
+            HStack(spacing: 6) {
+                Text(L("已安裝", "Installed"))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.green)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color.green.opacity(0.14), in: Capsule())
+
+                Button(L("刪除", "Delete"), role: .destructive) {
+                    downloader.remove(spec)
+                }
+                .controlSize(.small)
+            }
+        } else {
+            Button(L("下載", "Download")) {
+                downloader.download(spec)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+    }
+
+    private func hardwareBadgeLabel(_ hardware: String) -> String {
+        let hasANE = hardware.localizedCaseInsensitiveContains("ANE")
+            || hardware.localizedCaseInsensitiveContains("Neural Engine")
+        let hasGPU = hardware.localizedCaseInsensitiveContains("GPU")
+        if hasANE && hasGPU { return "ANE / GPU" }
+        if hasANE { return "ANE" }
+        if hasGPU { return "GPU" }
+        return hardware
     }
 }

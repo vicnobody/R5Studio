@@ -10,6 +10,23 @@ public struct ImportProgress: Sendable {
     public var importedCount: Int
     public var skippedCount: Int
     public var currentFileName: String
+    public var estimatedRemainingSeconds: Double?
+
+    public init(
+        totalFiles: Int,
+        processedFiles: Int,
+        importedCount: Int,
+        skippedCount: Int,
+        currentFileName: String,
+        estimatedRemainingSeconds: Double? = nil
+    ) {
+        self.totalFiles = totalFiles
+        self.processedFiles = processedFiles
+        self.importedCount = importedCount
+        self.skippedCount = skippedCount
+        self.currentFileName = currentFileName
+        self.estimatedRemainingSeconds = estimatedRemainingSeconds
+    }
 }
 
 public enum DuplicateMatchKind: String, Sendable, Equatable {
@@ -60,6 +77,22 @@ public struct ImportCandidate: Identifiable, Sendable {
     }
 }
 
+public enum ImportExtensionFilter: String, CaseIterable, Identifiable, Sendable {
+    case cr3Only = "僅 .CR3 (預設)"
+    case rawOnly = "所有 RAW"
+    case allSupported = "全部支援格式"
+
+    public var id: String { rawValue }
+
+    public var extensions: Set<String> {
+        switch self {
+        case .cr3Only: return ["cr3"]
+        case .rawOnly: return ["cr3", "cr2", "dng", "nef", "arw", "raf"]
+        case .allSupported: return PhotoImporter.supportedExtensions
+        }
+    }
+}
+
 public enum PhotoImporter {
     public static let supportedExtensions: Set<String> = [
         "cr3", "cr2", "dng", "jpg", "jpeg", "heic", "heif", "hif", "png", "tif", "tiff"
@@ -86,7 +119,7 @@ public enum PhotoImporter {
         }
     }
 
-    public static func scanImageFiles(in directory: URL) -> [URL] {
+    public static func scanImageFiles(in directory: URL, allowedExtensions: Set<String>? = nil) -> [URL] {
         guard let enumerator = FileManager.default.enumerator(
             at: directory,
             includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .creationDateKey, .contentModificationDateKey],
@@ -95,10 +128,11 @@ public enum PhotoImporter {
             return []
         }
 
+        let allowed = allowedExtensions ?? supportedExtensions
         var files: [URL] = []
         for case let fileURL as URL in enumerator {
             let ext = fileURL.pathExtension.lowercased()
-            if supportedExtensions.contains(ext) {
+            if allowed.contains(ext) {
                 files.append(fileURL)
             }
         }
@@ -110,12 +144,31 @@ public enum PhotoImporter {
     /// Never reads or hashes full RAW/image files.
     public static func scanImportCandidates(
         from sourceURL: URL,
-        libraryRoot: URL
+        libraryRoot: URL,
+        extensionFilter: ImportExtensionFilter,
+        skipCatalogCheck: Bool = false
     ) -> [ImportCandidate] {
-        let files = scanImageFiles(in: sourceURL)
+        scanImportCandidates(
+            from: sourceURL,
+            libraryRoot: libraryRoot,
+            allowedExtensions: extensionFilter.extensions,
+            skipCatalogCheck: skipCatalogCheck
+        )
+    }
+
+    /// Scans a source directory concurrently using O(1) hash-map metadata indexing first
+    /// and lazy embedded-thumbnail 64-bit perceptual dHash only on potential collision buckets.
+    /// Never reads or hashes full RAW/image files.
+    public static func scanImportCandidates(
+        from sourceURL: URL,
+        libraryRoot: URL,
+        allowedExtensions: Set<String>? = nil,
+        skipCatalogCheck: Bool = false
+    ) -> [ImportCandidate] {
+        let files = scanImageFiles(in: sourceURL, allowedExtensions: allowedExtensions)
         guard !files.isEmpty else { return [] }
 
-        let libraryIndex = buildLibraryIndex(libraryRoot: libraryRoot)
+        let libraryIndex: LibraryFingerprintIndex? = skipCatalogCheck ? nil : buildLibraryIndex(libraryRoot: libraryRoot)
         let workerCount = min(files.count, max(1, ProcessInfo.processInfo.activeProcessorCount))
         let buckets = ConcurrentWorkerBuckets<ImportCandidate>(count: workerCount)
 
@@ -297,15 +350,18 @@ public enum PhotoImporter {
         let maxConcurrency = min(preparedItems.count, min(6, max(1, ProcessInfo.processInfo.activeProcessorCount)))
         var completedResults: [ProcessedImportItem] = []
         completedResults.reserveCapacity(preparedItems.count)
+        let importStartTime = CFAbsoluteTimeGetCurrent()
 
         try await withThrowingTaskGroup(of: ProcessedImportItem.self) { group in
             var nextIndex = 0
 
             func enqueue(_ item: PreparedImportItem) {
                 group.addTask {
+                    try Task.checkCancellation()
                     if item.candidate.sourceURL.standardizedFileURL != item.finalDestURL.standardizedFileURL {
                         try FileManager.default.copyItem(at: item.candidate.sourceURL, to: item.finalDestURL)
                     }
+                    try Task.checkCancellation()
 
                     let resolvedMetadata: ExtractedMetadata = item.needsFullMetadataExtraction
                         ? extractMetadata(from: item.finalDestURL)
@@ -363,6 +419,7 @@ public enum PhotoImporter {
             }
 
             for try await result in group {
+                try Task.checkCancellation()
                 try await catalog.upsertPhoto(
                     result.asset,
                     fileSize: result.fileSize,
@@ -370,15 +427,26 @@ public enum PhotoImporter {
                 )
                 completedResults.append(result)
 
+                let doneCount = completedResults.count
+                let remainingCount = preparedItems.count - doneCount
+                let etaSeconds: Double?
+                if doneCount > 0 && remainingCount > 0 {
+                    let elapsed = CFAbsoluteTimeGetCurrent() - importStartTime
+                    etaSeconds = (elapsed / Double(doneCount)) * Double(remainingCount)
+                } else {
+                    etaSeconds = nil
+                }
+
                 onProgress?(ImportProgress(
                     totalFiles: totalFiles,
-                    processedFiles: skipped + completedResults.count,
-                    importedCount: completedResults.count,
+                    processedFiles: skipped + doneCount,
+                    importedCount: doneCount,
                     skippedCount: skipped,
-                    currentFileName: result.fileName
+                    currentFileName: result.fileName,
+                    estimatedRemainingSeconds: etaSeconds
                 ))
 
-                if nextIndex < preparedItems.count {
+                if nextIndex < preparedItems.count && !Task.isCancelled {
                     enqueue(preparedItems[nextIndex])
                     nextIndex += 1
                 }
@@ -901,7 +969,7 @@ public enum PhotoImporter {
     private static func scanSingleCandidate(
         fileURL: URL,
         libraryRoot: URL,
-        libraryIndex: LibraryFingerprintIndex,
+        libraryIndex: LibraryFingerprintIndex?,
         yearFormatter: DateFormatter,
         dayFormatter: DateFormatter,
         exifFormatter: DateFormatter
@@ -911,7 +979,8 @@ public enum PhotoImporter {
 
         // Tier 1a (Fast Path): O(1) hash-map lookup on (lowercasedFileName, fileSize)
         // BEFORE calling CGImageSourceCreateWithURL! Skips ImageIO completely on re-scans.
-        if let matchedFP = libraryIndex.matchByNameAndSize(fileName: fileName, fileSize: srcSize) {
+        if let libraryIndex,
+           let matchedFP = libraryIndex.matchByNameAndSize(fileName: fileName, fileSize: srcSize) {
             let yearFolder = yearFormatter.string(from: matchedFP.captureDate)
             let dayFolder = dayFormatter.string(from: matchedFP.captureDate)
             let relativeDir = "\(yearFolder)/\(dayFolder)"
@@ -951,41 +1020,43 @@ public enum PhotoImporter {
         var matchKind: DuplicateMatchKind = .none
         var candidateDHash: UInt64?
 
-        let candidateDestURL = libraryRoot
-            .appendingPathComponent(relativeDir, isDirectory: true)
-            .appendingPathComponent(fileName)
-        if FileManager.default.fileExists(atPath: candidateDestURL.path),
-           let dstSize = fileSize(of: candidateDestURL),
-           dstSize == srcSize {
-            matchKind = .exactMetadata
-        }
-
-        // Tier 1b: O(1) EXIF metadata match via byDateSecond (±1s) for renamed exact-size copies
-        if matchKind == .none,
-           libraryIndex.matchesTier1Exif(
-               captureDate: metadata.captureDate,
-               fileSize: srcSize,
-               width: metadata.width,
-               height: metadata.height
-           ) {
-            matchKind = .exifMetadata
-        }
-
-        // Tier 2: Lazy embedded-thumbnail 64-bit perceptual dHash — ONLY computed if metadata
-        // hits a potential collision bucket (byLowerName, byDateSecond ±1s, or byDimensions without EXIF).
-        if matchKind == .none, let imageSource {
-            let (matched, computedHash) = libraryIndex.matchesTier2LazyDHash(
-                fileName: fileName,
-                captureDate: metadata.captureDate,
-                hasExifCaptureDate: metadata.hasExifCaptureDate,
-                width: metadata.width,
-                height: metadata.height
-            ) {
-                computeThumbnailDHash(from: imageSource)
+        if let libraryIndex {
+            let candidateDestURL = libraryRoot
+                .appendingPathComponent(relativeDir, isDirectory: true)
+                .appendingPathComponent(fileName)
+            if FileManager.default.fileExists(atPath: candidateDestURL.path),
+               let dstSize = fileSize(of: candidateDestURL),
+               dstSize == srcSize {
+                matchKind = .exactMetadata
             }
-            candidateDHash = computedHash
-            if matched {
-                matchKind = .thumbnailPerceptual
+
+            // Tier 1b: O(1) EXIF metadata match via byDateSecond (±1s) for renamed exact-size copies
+            if matchKind == .none,
+               libraryIndex.matchesTier1Exif(
+                   captureDate: metadata.captureDate,
+                   fileSize: srcSize,
+                   width: metadata.width,
+                   height: metadata.height
+               ) {
+                matchKind = .exifMetadata
+            }
+
+            // Tier 2: Lazy embedded-thumbnail 64-bit perceptual dHash — ONLY computed if metadata
+            // hits a potential collision bucket (byLowerName, byDateSecond ±1s, or byDimensions without EXIF).
+            if matchKind == .none, let imageSource {
+                let (matched, computedHash) = libraryIndex.matchesTier2LazyDHash(
+                    fileName: fileName,
+                    captureDate: metadata.captureDate,
+                    hasExifCaptureDate: metadata.hasExifCaptureDate,
+                    width: metadata.width,
+                    height: metadata.height
+                ) {
+                    computeThumbnailDHash(from: imageSource)
+                }
+                candidateDHash = computedHash
+                if matched {
+                    matchKind = .thumbnailPerceptual
+                }
             }
         }
 

@@ -1,5 +1,7 @@
 import AppKit
 import CoreImage
+import CoreImage.CIFilterBuiltins
+import QuartzCore
 import SwiftUI
 
 struct DrawnGuideLine: Identifiable {
@@ -18,9 +20,9 @@ private final class CanvasGestureScratch {
     var magnifyStartPan: CGSize?
     var scrollCommitTask: Task<Void, Never>?
     var zoomDecodeTask: Task<Void, Never>?
-    var pendingSingleClickTask: Task<Void, Never>?
-    var lastClickTime: CFAbsoluteTime?
-    var lastClickLocation: CGPoint?
+    var zoomAnimationTimer: Timer?
+    var zoomAnimationTick: (() -> Void)?
+    var pendingClickZoomRollback: (zoom: CGFloat, pan: CGSize, time: CFAbsoluteTime, location: CGPoint)?
     var lastReportedPhotoWidth: CGFloat = 0
     var lastDecodedZoomTier: Int = 0
 }
@@ -37,6 +39,7 @@ struct ZoomablePhotoCanvas: View {
     @Binding var cropRect: NormalizedRect?
     var cropAspectRatio: CropAspectRatio
     var activeAITool: AIToolMode = .none
+    var activeMaskOverlay: CIImage? = nil
     var aiMaskBrushSize: CGFloat = 28
     @Binding var aiMaskStrokes: [[CGPoint]]
     @Binding var aiMaskBox: CGRect?
@@ -47,6 +50,13 @@ struct ZoomablePhotoCanvas: View {
     var onDoubleClickPhoto: (() -> Void)? = nil
     var onDisplayedPhotoWidthChanged: ((CGFloat) -> Void)? = nil
     var rotationDegrees: Double = 0.0
+    var isPickingFocusPoint: Bool = false
+    var focusPoint: CGPoint? = nil
+    var onPickFocusPoint: ((CGPoint) -> Void)? = nil
+    var isSelectingSAMObject: Bool = false
+    var onSAMSelectPoint: ((CGPoint) -> Void)? = nil
+    var onSAMSelectBox: ((CGRect) -> Void)? = nil
+    var onCancelSAMSelection: (() -> Void)? = nil
 
     @State private var transformRelay = MetalTransformRelay()
     @State private var gestureScratch = CanvasGestureScratch()
@@ -58,6 +68,7 @@ struct ZoomablePhotoCanvas: View {
     @State private var drawnLines: [DrawnGuideLine] = []
     @State private var lastSyncedRotationDegrees: Double = 0.0
     @State private var currentMaskStroke: [CGPoint] = []
+    @State private var samSelectionBox: CGRect? = nil
 
     private var effectiveZoomScale: CGFloat {
         transformRelay.zoomScale
@@ -69,7 +80,7 @@ struct ZoomablePhotoCanvas: View {
 
     private func applyLiveTransform(zoom: CGFloat, pan: CGSize) {
         transformRelay.push(zoomScale: zoom, panOffset: pan)
-        if interactiveOverlaysEnabled && (activeAITool == .inpaint || showSpatialGuides) && !isCropping {
+        if interactiveOverlaysEnabled && (activeAITool == .inpaint || showSpatialGuides || isPickingFocusPoint || isSelectingSAMObject) && !isCropping {
             overlayZoom = zoom
             overlayPan = pan
         }
@@ -77,6 +88,24 @@ struct ZoomablePhotoCanvas: View {
         if crossedThreshold || abs(zoom - hudZoomScale) >= 0.05 {
             hudZoomScale = zoom
         }
+    }
+
+    private var isFocusPointPickingActive: Bool {
+        interactiveOverlaysEnabled
+            && isPickingFocusPoint
+            && !showBeforeAfter
+            && !isCropping
+            && !showSpatialGuides
+            && activeAITool != .inpaint
+    }
+
+    private var isSAMSelectionActive: Bool {
+        interactiveOverlaysEnabled
+            && isSelectingSAMObject
+            && !showBeforeAfter
+            && !isCropping
+            && !showSpatialGuides
+            && activeAITool != .inpaint
     }
 
     private var isBeforeAfterPressEnabled: Bool {
@@ -89,9 +118,12 @@ struct ZoomablePhotoCanvas: View {
     var body: some View {
         GeometryReader { geo in
             let activeContainerSize = geo.size
-            let displayedCIImage = (showBeforeAfter && isPressingBefore && !isCropping)
+            let baseCIImage = (showBeforeAfter && isPressingBefore && !isCropping)
                 ? (beforeCIImage ?? ciImage)
                 : ciImage
+            let displayedCIImage = (showBeforeAfter && isPressingBefore && !isCropping)
+                ? baseCIImage
+                : Self.compositeMaskOverlay(activeMaskOverlay, onto: baseCIImage)
             let imageFrame = fittedImageRect(imageSize: ciImage.extent.size, containerSize: activeContainerSize)
 
             ZStack {
@@ -131,6 +163,24 @@ struct ZoomablePhotoCanvas: View {
                     )
                 }
 
+                if isFocusPointPickingActive, let focusPoint {
+                    FocusPointReticleOverlay(
+                        size: geo.size,
+                        imageFrame: imageFrame,
+                        focusPoint: focusPoint,
+                        zoomScale: overlayZoom,
+                        panOffset: overlayPan
+                    )
+                }
+
+                if isSAMSelectionActive, let box = samSelectionBox, box.width > 0.002, box.height > 0.002 {
+                    SAMSelectionBoxOverlay(imageFrame: imageFrame, box: box)
+                        .scaleEffect(overlayZoom)
+                        .offset(overlayPan)
+                        .animation(nil, value: overlayZoom)
+                        .animation(nil, value: overlayPan)
+                }
+
                 if interactiveOverlaysEnabled && isCropping {
                     CropOverlayView(
                         imageFrame: imageFrame,
@@ -143,8 +193,8 @@ struct ZoomablePhotoCanvas: View {
                     )
                 } else {
                     ScrollWheelCatcher { deltaY, cursorLocation in
-                        gestureScratch.pendingSingleClickTask?.cancel()
-                        gestureScratch.pendingSingleClickTask = nil
+                        cancelZoomAnimation()
+                        gestureScratch.pendingClickZoomRollback = nil
                         let oldScale = effectiveZoomScale
                         let oldPan = effectivePanOffset
                         let factor = 1.0 + deltaY * 0.03
@@ -221,13 +271,62 @@ struct ZoomablePhotoCanvas: View {
                             return
                         }
 
+                        // SAM 2.1 Object Selection mode (click point or drag box)
+                        if isSAMSelectionActive {
+                            let dist = hypot(value.translation.width, value.translation.height)
+                            if dist > 12 {
+                                let p1 = screenToNormImage(value.startLocation, containerSize: activeContainerSize, imageFrame: imageFrame)
+                                let p2 = screenToNormImage(value.location, containerSize: activeContainerSize, imageFrame: imageFrame)
+                                samSelectionBox = CGRect(
+                                    x: min(p1.x, p2.x),
+                                    y: min(p1.y, p2.y),
+                                    width: abs(p2.x - p1.x),
+                                    height: abs(p2.y - p1.y)
+                                )
+                            } else {
+                                samSelectionBox = nil
+                            }
+                            return
+                        }
+
                         // Press-and-hold Before / Release After comparison mode
+                        if isSAMSelectionActive {
+                            gestureScratch.pendingClickZoomRollback = nil
+                            let dist = hypot(value.translation.width, value.translation.height)
+                            if dist > 12 {
+                                let p1 = screenToNormImage(value.startLocation, containerSize: activeContainerSize, imageFrame: imageFrame)
+                                let p2 = screenToNormImage(value.location, containerSize: activeContainerSize, imageFrame: imageFrame)
+                                let rect = CGRect(
+                                    x: min(p1.x, p2.x),
+                                    y: min(p1.y, p2.y),
+                                    width: abs(p2.x - p1.x),
+                                    height: abs(p2.y - p1.y)
+                                )
+                                samSelectionBox = nil
+                                if rect.width > 0.005, rect.height > 0.005 {
+                                    onSAMSelectBox?(rect)
+                                }
+                            } else {
+                                samSelectionBox = nil
+                                let normPt = screenToNormImage(
+                                    value.location,
+                                    containerSize: activeContainerSize,
+                                    imageFrame: imageFrame
+                                )
+                                onSAMSelectPoint?(normPt)
+                            }
+                            return
+                        }
+
                         if isBeforeAfterPressEnabled {
                             if !isPressingBefore {
                                 isPressingBefore = true
                             }
-                            let currentZoom = effectiveZoomScale
                             let dist = hypot(value.translation.width, value.translation.height)
+                            if dist > 4 {
+                                cancelZoomAnimation()
+                            }
+                            let currentZoom = effectiveZoomScale
                             if dist > 4 && currentZoom > 1.01 {
                                 if !gestureScratch.isDragging {
                                     gestureScratch.isDragging = true
@@ -249,13 +348,15 @@ struct ZoomablePhotoCanvas: View {
                             return
                         }
 
-                        let currentZoom = effectiveZoomScale
                         let dist = hypot(value.translation.width, value.translation.height)
+                        if dist > 4 {
+                            cancelZoomAnimation()
+                        }
+                        let currentZoom = effectiveZoomScale
                         if dist > 4 && currentZoom > 1.01 {
                             if !gestureScratch.isDragging {
                                 gestureScratch.isDragging = true
-                                gestureScratch.pendingSingleClickTask?.cancel()
-                                gestureScratch.pendingSingleClickTask = nil
+                                gestureScratch.pendingClickZoomRollback = nil
                                 gestureScratch.scrollCommitTask?.cancel()
                                 gestureScratch.dragStartOffset = effectivePanOffset
                             }
@@ -312,6 +413,34 @@ struct ZoomablePhotoCanvas: View {
                             return
                         }
 
+                        if isSAMSelectionActive {
+                            gestureScratch.pendingClickZoomRollback = nil
+                            let dist = hypot(value.translation.width, value.translation.height)
+                            if dist > 12 {
+                                let p1 = screenToNormImage(value.startLocation, containerSize: activeContainerSize, imageFrame: imageFrame)
+                                let p2 = screenToNormImage(value.location, containerSize: activeContainerSize, imageFrame: imageFrame)
+                                let rect = CGRect(
+                                    x: min(p1.x, p2.x),
+                                    y: min(p1.y, p2.y),
+                                    width: abs(p2.x - p1.x),
+                                    height: abs(p2.y - p1.y)
+                                )
+                                samSelectionBox = nil
+                                if rect.width > 0.005, rect.height > 0.005 {
+                                    onSAMSelectBox?(rect)
+                                }
+                            } else {
+                                samSelectionBox = nil
+                                let normPt = screenToNormImage(
+                                    value.location,
+                                    containerSize: activeContainerSize,
+                                    imageFrame: imageFrame
+                                )
+                                onSAMSelectPoint?(normPt)
+                            }
+                            return
+                        }
+
                         if isBeforeAfterPressEnabled {
                             isPressingBefore = false
                             if gestureScratch.isDragging {
@@ -331,6 +460,17 @@ struct ZoomablePhotoCanvas: View {
                         }
                         guard dist <= 4 else { return }
 
+                        if isFocusPointPickingActive {
+                            gestureScratch.pendingClickZoomRollback = nil
+                            let normPt = screenToNormImage(
+                                value.location,
+                                containerSize: activeContainerSize,
+                                imageFrame: imageFrame
+                            )
+                            onPickFocusPoint?(normPt)
+                            return
+                        }
+
                         // Double-click photo toggles caption editor (when not in special overlay modes)
                         let canDoubleClickPhoto = onDoubleClickPhoto != nil
                             && !showBeforeAfter
@@ -339,47 +479,39 @@ struct ZoomablePhotoCanvas: View {
                             && activeAITool != .inpaint
                         if canDoubleClickPhoto {
                             let now = CFAbsoluteTimeGetCurrent()
-                            let doubleClickWindow = min(0.28, max(0.18, NSEvent.doubleClickInterval))
+                            let doubleClickWindow = min(0.32, max(0.18, NSEvent.doubleClickInterval))
                             let clickCount = NSApp.currentEvent?.clickCount ?? 0
                             let isEventDoubleClick = clickCount >= 2 && clickCount % 2 == 0
                             let isTimingDoubleClick: Bool = {
-                                guard let lastTime = gestureScratch.lastClickTime,
-                                      let lastLoc = gestureScratch.lastClickLocation else {
+                                guard let rollback = gestureScratch.pendingClickZoomRollback else {
                                     return false
                                 }
-                                return (now - lastTime) <= doubleClickWindow
-                                    && hypot(value.location.x - lastLoc.x, value.location.y - lastLoc.y) <= 12
+                                return (now - rollback.time) <= doubleClickWindow
+                                    && hypot(value.location.x - rollback.location.x, value.location.y - rollback.location.y) <= 12
                             }()
 
                             if isEventDoubleClick || isTimingDoubleClick {
-                                gestureScratch.pendingSingleClickTask?.cancel()
-                                gestureScratch.pendingSingleClickTask = nil
-                                gestureScratch.lastClickTime = nil
-                                gestureScratch.lastClickLocation = nil
+                                let rollback = gestureScratch.pendingClickZoomRollback
+                                gestureScratch.pendingClickZoomRollback = nil
+                                cancelZoomAnimation()
+                                if let rollback {
+                                    restoreTransformImmediately(zoom: rollback.zoom, pan: rollback.pan)
+                                }
                                 onDoubleClickPhoto?()
                                 return
                             }
 
-                            gestureScratch.lastClickTime = now
-                            gestureScratch.lastClickLocation = value.location
-                            gestureScratch.pendingSingleClickTask?.cancel()
-                            let clickLocation = value.location
-                            let containerSize = activeContainerSize
-                            let frame = imageFrame
-                            let scratch = gestureScratch
-                            let delayMs = Int(doubleClickWindow * 1000)
-                            scratch.pendingSingleClickTask = Task { @MainActor in
-                                try? await Task.sleep(for: .milliseconds(delayMs))
-                                guard !Task.isCancelled else { return }
-                                scratch.pendingSingleClickTask = nil
-                                scratch.lastClickTime = nil
-                                scratch.lastClickLocation = nil
-                                performSingleClickZoom(
-                                    at: clickLocation,
-                                    containerSize: containerSize,
-                                    imageFrame: frame
-                                )
-                            }
+                            gestureScratch.pendingClickZoomRollback = (
+                                zoom: effectiveZoomScale,
+                                pan: effectivePanOffset,
+                                time: now,
+                                location: value.location
+                            )
+                            performSingleClickZoom(
+                                at: value.location,
+                                containerSize: activeContainerSize,
+                                imageFrame: imageFrame
+                            )
                             return
                         }
 
@@ -396,8 +528,8 @@ struct ZoomablePhotoCanvas: View {
                     .onChanged { value in
                         guard !isCropping else { return }
                         if gestureScratch.magnifyStartZoom == nil {
-                            gestureScratch.pendingSingleClickTask?.cancel()
-                            gestureScratch.pendingSingleClickTask = nil
+                            cancelZoomAnimation()
+                            gestureScratch.pendingClickZoomRollback = nil
                             gestureScratch.scrollCommitTask?.cancel()
                             gestureScratch.magnifyStartZoom = effectiveZoomScale
                             gestureScratch.magnifyStartPan = effectivePanOffset
@@ -485,6 +617,25 @@ struct ZoomablePhotoCanvas: View {
                     }
                     .padding(.top, 10)
                     .allowsHitTesting(false)
+                } else if isSAMSelectionActive {
+                    HStack(spacing: 10) {
+                        Image(systemName: "lasso.badge.sparkles")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.cyan)
+                        Text("SAM 2.1 選取模式：點擊物件或拖曳框選（支援調色或移除）")
+                            .font(.caption.weight(.medium))
+
+                        Button("完成") {
+                            samSelectionBox = nil
+                            onCancelSAMSelection?()
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .padding(.top, 10)
                 }
             }
             .overlay(alignment: .bottomTrailing) {
@@ -493,12 +644,8 @@ struct ZoomablePhotoCanvas: View {
                         Text(String(format: "%.1fx", hudZoomScale))
                             .font(.caption.monospacedDigit())
                         Button("Fit") {
-                            gestureScratch.scrollCommitTask?.cancel()
-                            gestureScratch.zoomDecodeTask?.cancel()
-                            applyLiveTransform(zoom: 1.0, pan: .zero)
-                            zoomScale = 1.0
-                            panOffset = .zero
-                            gestureScratch.lastDecodedZoomTier = 0
+                            gestureScratch.pendingClickZoomRollback = nil
+                            animateZoom(to: 1.0, pan: .zero)
                         }
                         .controlSize(.mini)
                         .buttonStyle(.bordered)
@@ -545,7 +692,15 @@ struct ZoomablePhotoCanvas: View {
                     }
                 }
             }
-            .onChange(of: ciImage.extent.size) { _, newImageSize in
+            .onChange(of: ciImage.extent.size) { oldImageSize, newImageSize in
+                let oldAspect = (oldImageSize.width > 0 && oldImageSize.height > 0)
+                    ? (oldImageSize.width / oldImageSize.height)
+                    : 0
+                let newAspect = (newImageSize.width > 0 && newImageSize.height > 0)
+                    ? (newImageSize.width / newImageSize.height)
+                    : 0
+                guard oldAspect == 0 || abs(newAspect - oldAspect) > 0.005 else { return }
+
                 reportDisplayedPhotoWidth(imageSize: newImageSize, containerSize: activeContainerSize)
                 if !gestureScratch.isDragging && gestureScratch.magnifyStartZoom == nil {
                     let newFrame = fittedImageRect(imageSize: newImageSize, containerSize: activeContainerSize)
@@ -566,6 +721,7 @@ struct ZoomablePhotoCanvas: View {
                     gestureScratch.lastDecodedZoomTier = 0
                 }
                 if !gestureScratch.isDragging && gestureScratch.magnifyStartZoom == nil {
+                    cancelZoomAnimation()
                     let clamped = clampedExternalPan(
                         panOffset,
                         zoom: newValue,
@@ -595,7 +751,7 @@ struct ZoomablePhotoCanvas: View {
                 if clamped != transformRelay.panOffset || zoomScale != transformRelay.zoomScale {
                     gestureScratch.scrollCommitTask?.cancel()
                     transformRelay.push(zoomScale: zoomScale, panOffset: clamped)
-                    if interactiveOverlaysEnabled && (activeAITool == .inpaint || showSpatialGuides) && !isCropping {
+                    if interactiveOverlaysEnabled && (activeAITool == .inpaint || showSpatialGuides || isPickingFocusPoint) && !isCropping {
                         if overlayZoom != zoomScale { overlayZoom = zoomScale }
                         if overlayPan != clamped { overlayPan = clamped }
                     }
@@ -606,8 +762,8 @@ struct ZoomablePhotoCanvas: View {
             }
             .onChange(of: activeAITool) { _, newTool in
                 if newTool == .inpaint {
-                    gestureScratch.pendingSingleClickTask?.cancel()
-                    gestureScratch.pendingSingleClickTask = nil
+                    cancelZoomAnimation()
+                    gestureScratch.pendingClickZoomRollback = nil
                     overlayZoom = transformRelay.zoomScale
                     overlayPan = transformRelay.panOffset
                     isPressingBefore = false
@@ -615,8 +771,7 @@ struct ZoomablePhotoCanvas: View {
             }
             .onChange(of: showBeforeAfter) { _, isEnabled in
                 if isEnabled {
-                    gestureScratch.pendingSingleClickTask?.cancel()
-                    gestureScratch.pendingSingleClickTask = nil
+                    gestureScratch.pendingClickZoomRollback = nil
                 } else {
                     isPressingBefore = false
                 }
@@ -624,14 +779,22 @@ struct ZoomablePhotoCanvas: View {
             .onChange(of: showSpatialGuides) { _, isShowing in
                 lastSyncedRotationDegrees = rotationDegrees
                 if isShowing {
-                    gestureScratch.pendingSingleClickTask?.cancel()
-                    gestureScratch.pendingSingleClickTask = nil
+                    cancelZoomAnimation()
+                    gestureScratch.pendingClickZoomRollback = nil
                     overlayZoom = transformRelay.zoomScale
                     overlayPan = transformRelay.panOffset
                     isPressingBefore = false
                 } else {
                     drawnLines.removeAll()
                     activeGuideLine = nil
+                }
+            }
+            .onChange(of: isPickingFocusPoint) { _, isPicking in
+                if isPicking {
+                    cancelZoomAnimation()
+                    gestureScratch.pendingClickZoomRollback = nil
+                    overlayZoom = transformRelay.zoomScale
+                    overlayPan = transformRelay.panOffset
                 }
             }
             .onChange(of: rotationDegrees) { _, newRotation in
@@ -657,15 +820,15 @@ struct ZoomablePhotoCanvas: View {
             }
             .onChange(of: isCropping) { _, cropping in
                 if cropping {
-                    gestureScratch.pendingSingleClickTask?.cancel()
-                    gestureScratch.pendingSingleClickTask = nil
+                    cancelZoomAnimation()
+                    gestureScratch.pendingClickZoomRollback = nil
                     isPressingBefore = false
                 }
             }
             .onDisappear {
                 isPressingBefore = false
-                gestureScratch.pendingSingleClickTask?.cancel()
-                gestureScratch.pendingSingleClickTask = nil
+                cancelZoomAnimation()
+                gestureScratch.pendingClickZoomRollback = nil
                 gestureScratch.scrollCommitTask?.cancel()
                 gestureScratch.zoomDecodeTask?.cancel()
             }
@@ -677,23 +840,117 @@ struct ZoomablePhotoCanvas: View {
         containerSize: CGSize,
         imageFrame: CGRect
     ) {
-        gestureScratch.scrollCommitTask?.cancel()
-
         if effectiveZoomScale <= 1.05 {
             let center = CGPoint(x: containerSize.width / 2, y: containerSize.height / 2)
             let dx = center.x - location.x
             let dy = center.y - location.y
-            let nextPan = clampedPanOffset(CGSize(width: dx, height: dy), zoom: 2.0, imageFrame: imageFrame, containerSize: containerSize)
-            applyLiveTransform(zoom: 2.0, pan: nextPan)
-            zoomScale = 2.0
-            panOffset = nextPan
-            scheduleDebouncedHighResDecode(for: 2.0, immediate: true)
+            let nextPan = clampedPanOffset(
+                CGSize(width: dx, height: dy),
+                zoom: 2.0,
+                imageFrame: imageFrame,
+                containerSize: containerSize
+            )
+            animateZoom(to: 2.0, pan: nextPan)
         } else {
-            applyLiveTransform(zoom: 1.0, pan: .zero)
-            zoomScale = 1.0
-            panOffset = .zero
+            animateZoom(to: 1.0, pan: .zero)
+        }
+    }
+
+    private func cancelZoomAnimation() {
+        gestureScratch.zoomAnimationTimer?.invalidate()
+        gestureScratch.zoomAnimationTimer = nil
+        gestureScratch.zoomAnimationTick = nil
+    }
+
+    private func animateZoom(to targetZoom: CGFloat, pan targetPan: CGSize) {
+        cancelZoomAnimation()
+        gestureScratch.scrollCommitTask?.cancel()
+
+        let startZoom = effectiveZoomScale
+        let startPan = effectivePanOffset
+        let duration: CFTimeInterval = 0.13
+        let startTime = CACurrentMediaTime()
+
+        if abs(targetZoom - startZoom) < 0.001
+            && abs(targetPan.width - startPan.width) < 0.5
+            && abs(targetPan.height - startPan.height) < 0.5 {
+            commitZoomTarget(zoom: targetZoom, pan: targetPan)
+            return
+        }
+
+        let overlaySyncNeeded = interactiveOverlaysEnabled
+            && (activeAITool == .inpaint || showSpatialGuides || isPickingFocusPoint)
+            && !isCropping
+
+        let scratch = gestureScratch
+        scratch.zoomAnimationTick = {
+            let elapsed = CACurrentMediaTime() - startTime
+            let progress = min(1.0, max(0.0, elapsed / duration))
+            if progress >= 1.0 {
+                cancelZoomAnimation()
+                commitZoomTarget(zoom: targetZoom, pan: targetPan)
+                return
+            }
+
+            let eased = CGFloat(1.0 - pow(1.0 - progress, 3.0))
+            let currentZoom = startZoom + (targetZoom - startZoom) * eased
+            let currentPan = CGSize(
+                width: startPan.width + (targetPan.width - startPan.width) * eased,
+                height: startPan.height + (targetPan.height - startPan.height) * eased
+            )
+            transformRelay.push(zoomScale: currentZoom, panOffset: currentPan)
+            if overlaySyncNeeded {
+                overlayZoom = currentZoom
+                overlayPan = currentPan
+            }
+        }
+
+        let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                scratch.zoomAnimationTick?()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        scratch.zoomAnimationTimer = timer
+    }
+
+    private func commitZoomTarget(zoom targetZoom: CGFloat, pan targetPan: CGSize) {
+        transformRelay.push(zoomScale: targetZoom, panOffset: targetPan)
+        if interactiveOverlaysEnabled && (activeAITool == .inpaint || showSpatialGuides || isPickingFocusPoint) && !isCropping {
+            overlayZoom = targetZoom
+            overlayPan = targetPan
+        }
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            zoomScale = targetZoom
+            panOffset = targetPan
+        }
+        hudZoomScale = targetZoom
+        if targetZoom > 1.05 {
+            scheduleDebouncedHighResDecode(for: targetZoom, immediate: true)
+        } else {
             gestureScratch.lastDecodedZoomTier = 0
             gestureScratch.zoomDecodeTask?.cancel()
+        }
+    }
+
+    private func restoreTransformImmediately(zoom: CGFloat, pan: CGSize) {
+        cancelZoomAnimation()
+        gestureScratch.scrollCommitTask?.cancel()
+        applyLiveTransform(zoom: zoom, pan: pan)
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            zoomScale = zoom
+            panOffset = pan
+        }
+        hudZoomScale = zoom
+        if zoom <= 1.05 {
+            gestureScratch.lastDecodedZoomTier = 0
+            gestureScratch.zoomDecodeTask?.cancel()
+        } else {
+            scheduleDebouncedHighResDecode(for: zoom, immediate: true)
         }
     }
 
@@ -895,6 +1152,34 @@ struct ZoomablePhotoCanvas: View {
         while angle > 90 { angle -= 180 }
         while angle < -90 { angle += 180 }
         return max(-45.0, min(45.0, angle))
+    }
+
+    static func compositeMaskOverlay(_ mask: CIImage?, onto base: CIImage) -> CIImage {
+        guard let mask else { return base }
+        let targetExtent = base.extent
+        let srcExtent = mask.extent
+        guard targetExtent.width > 0, targetExtent.height > 0,
+              srcExtent.width > 0, srcExtent.height > 0 else {
+            return base
+        }
+
+        let sx = targetExtent.width / srcExtent.width
+        let sy = targetExtent.height / srcExtent.height
+        let alignedMask = mask
+            .transformed(by: CGAffineTransform(translationX: -srcExtent.minX, y: -srcExtent.minY))
+            .transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+            .transformed(by: CGAffineTransform(translationX: targetExtent.minX, y: targetExtent.minY))
+            .cropped(to: targetExtent)
+
+        let redTint = CIImage(color: CIColor(red: 1.0, green: 45.0 / 255.0, blue: 85.0 / 255.0, alpha: 0.35))
+            .cropped(to: targetExtent)
+        let tinted = redTint.composited(over: base).cropped(to: targetExtent)
+
+        let blend = CIFilter.blendWithMask()
+        blend.inputImage = tinted
+        blend.backgroundImage = base
+        blend.maskImage = alignedMask
+        return blend.outputImage?.cropped(to: targetExtent) ?? base
     }
 }
 
@@ -1292,5 +1577,92 @@ final class ScrollWheelNSView: NSView {
         if let monitor {
             NSEvent.removeMonitor(monitor)
         }
+    }
+}
+
+struct SAMSelectionBoxOverlay: View {
+    let imageFrame: CGRect
+    let box: CGRect
+
+    var body: some View {
+        let absBox = CGRect(
+            x: imageFrame.minX + box.origin.x * imageFrame.width,
+            y: imageFrame.minY + box.origin.y * imageFrame.height,
+            width: box.width * imageFrame.width,
+            height: box.height * imageFrame.height
+        )
+        Rectangle()
+            .fill(Color.cyan.opacity(0.18))
+            .overlay(
+                Rectangle()
+                    .stroke(Color.cyan, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+            )
+            .frame(width: absBox.width, height: absBox.height)
+            .position(x: absBox.midX, y: absBox.midY)
+            .allowsHitTesting(false)
+    }
+}
+
+struct FocusPointReticleOverlay: View {
+    let size: CGSize
+    let imageFrame: CGRect
+    let focusPoint: CGPoint
+    var zoomScale: CGFloat = 1.0
+    var panOffset: CGSize = .zero
+
+    private var screenPoint: CGPoint {
+        let clampedX = max(0, min(1, focusPoint.x))
+        let clampedY = max(0, min(1, focusPoint.y))
+        let baseX = imageFrame.minX + clampedX * imageFrame.width
+        let baseY = imageFrame.minY + clampedY * imageFrame.height
+        let centerX = size.width * 0.5
+        let centerY = size.height * 0.5
+        return CGPoint(
+            x: (baseX - centerX) * zoomScale + centerX + panOffset.width,
+            y: (baseY - centerY) * zoomScale + centerY + panOffset.height
+        )
+    }
+
+    var body: some View {
+        let pt = screenPoint
+        ZStack {
+            // Outer cyan target ring
+            Circle()
+                .stroke(Color.cyan.opacity(0.95), lineWidth: 1.5)
+                .frame(width: 44, height: 44)
+
+            // Inner yellow target ring
+            Circle()
+                .stroke(Color.yellow.opacity(0.95), lineWidth: 1.5)
+                .frame(width: 20, height: 20)
+
+            // Crosshair ticks
+            Path { path in
+                let outer: CGFloat = 26
+                let inner: CGFloat = 12
+                // Top
+                path.move(to: CGPoint(x: 26, y: 26 - outer))
+                path.addLine(to: CGPoint(x: 26, y: 26 - inner))
+                // Bottom
+                path.move(to: CGPoint(x: 26, y: 26 + inner))
+                path.addLine(to: CGPoint(x: 26, y: 26 + outer))
+                // Left
+                path.move(to: CGPoint(x: 26 - outer, y: 26))
+                path.addLine(to: CGPoint(x: 26 - inner, y: 26))
+                // Right
+                path.move(to: CGPoint(x: 26 + inner, y: 26))
+                path.addLine(to: CGPoint(x: 26 + outer, y: 26))
+            }
+            .stroke(Color.cyan.opacity(0.9), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+            .frame(width: 52, height: 52)
+
+            // Center focus dot
+            Circle()
+                .fill(Color.yellow)
+                .frame(width: 4, height: 4)
+        }
+        .shadow(color: .black.opacity(0.65), radius: 2.5, x: 0, y: 1)
+        .position(pt)
+        .allowsHitTesting(false)
     }
 }

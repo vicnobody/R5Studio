@@ -153,6 +153,12 @@ struct MetalPhotoView: NSViewRepresentable {
         Coordinator()
     }
 
+    private static func clearColor(for hdrEnabled: Bool) -> MTLClearColor {
+        hdrEnabled
+            ? MTLClearColorMake(0.0, 0.0, 0.0, 1.0)
+            : MTLClearColorMake(0.14, 0.14, 0.15, 1.0)
+    }
+
     func makeNSView(context: Context) -> MTKView {
         let mtkView = MTKView(frame: .zero, device: ImagePipeline.shared.metalDevice)
         mtkView.delegate = context.coordinator
@@ -161,7 +167,7 @@ struct MetalPhotoView: NSViewRepresentable {
         mtkView.enableSetNeedsDisplay = true
         mtkView.preferredFramesPerSecond = 120
         mtkView.colorPixelFormat = .rgba16Float
-        mtkView.clearColor = MTLClearColor(red: 0.08, green: 0.08, blue: 0.09, alpha: 1.0)
+        mtkView.clearColor = Self.clearColor(for: hdrEnabled)
         mtkView.colorspace = hdrEnabled
             ? ImagePipeline.shared.workingColorSpace
             : ImagePipeline.shared.displayP3ColorSpace
@@ -177,8 +183,18 @@ struct MetalPhotoView: NSViewRepresentable {
         let targetSpace = hdrEnabled
             ? ImagePipeline.shared.workingColorSpace
             : ImagePipeline.shared.displayP3ColorSpace
+        let targetClearColor = Self.clearColor(for: hdrEnabled)
+        var needsDisplayForLayerChange = false
+        if nsView.clearColor.red != targetClearColor.red
+            || nsView.clearColor.green != targetClearColor.green
+            || nsView.clearColor.blue != targetClearColor.blue
+            || nsView.clearColor.alpha != targetClearColor.alpha {
+            nsView.clearColor = targetClearColor
+            needsDisplayForLayerChange = true
+        }
         if nsView.colorspace != targetSpace {
             nsView.colorspace = targetSpace
+            needsDisplayForLayerChange = true
         }
         if let metalLayer = nsView.layer as? CAMetalLayer {
             if metalLayer.presentsWithTransaction {
@@ -186,6 +202,7 @@ struct MetalPhotoView: NSViewRepresentable {
             }
             if metalLayer.wantsExtendedDynamicRangeContent != hdrEnabled {
                 metalLayer.wantsExtendedDynamicRangeContent = hdrEnabled
+                needsDisplayForLayerChange = true
             }
         }
 
@@ -198,6 +215,9 @@ struct MetalPhotoView: NSViewRepresentable {
             isInteractive: isInteractive,
             in: nsView
         )
+        if needsDisplayForLayerChange {
+            nsView.setNeedsDisplay(nsView.bounds)
+        }
     }
 
     static func dismantleNSView(_ nsView: MTKView, coordinator: Coordinator) {
@@ -329,13 +349,12 @@ struct MetalPhotoView: NSViewRepresentable {
                         view: view
                     )
                 } else {
+                    // Keep the last valid cachedTexture displayed if ciImage is transiently nil
+                    // so switching photos/styles never flashes black or gray.
                     stateLock.lock()
                     bakeGeneration &+= 1
                     pendingBake = nil
-                    cachedTexture = nil
-                    cachedSourceSize = .zero
                     stateLock.unlock()
-                    view.setNeedsDisplay(view.bounds)
                 }
             } else if transformChanged {
                 // Pan/zoom ONLY: skip CIImage filter graph completely and redraw cached MTLTexture on GPU
@@ -350,19 +369,18 @@ struct MetalPhotoView: NSViewRepresentable {
             mipmapped: Bool,
             view: MTKView
         ) {
-            let extent = image.extent
+            let normalizedImage = Self.normalizedToOriginZero(image)
+            let extent = normalizedImage.extent
             guard !extent.isEmpty,
                   extent.width.isFinite,
                   extent.height.isFinite,
                   extent.width > 0,
                   extent.height > 0 else {
+                // Keep the last valid cachedTexture displayed instead of clearing to blank.
                 stateLock.lock()
                 bakeGeneration &+= 1
                 pendingBake = nil
-                cachedTexture = nil
-                cachedSourceSize = .zero
                 stateLock.unlock()
-                view.setNeedsDisplay(view.bounds)
                 return
             }
 
@@ -374,7 +392,7 @@ struct MetalPhotoView: NSViewRepresentable {
             bakeGeneration &+= 1
             let generation = bakeGeneration
             let request = PendingBake(
-                image: image,
+                image: normalizedImage,
                 colorSpace: targetColorSpace,
                 mipmapped: mipmapped,
                 generation: generation,
@@ -425,17 +443,15 @@ struct MetalPhotoView: NSViewRepresentable {
                 return
             }
 
-            let image = request.image
+            let image = Self.normalizedToOriginZero(request.image)
             let extent = image.extent
             let maxDim = CGFloat(Self.maxTextureDimension)
             let clampScale = min(1.0, min(maxDim / extent.width, maxDim / extent.height))
             let texWidth = max(1, Int(ceil(extent.width * clampScale)))
             let texHeight = max(1, Int(ceil(extent.height * clampScale)))
 
-            // Translate image origin to (0, 0) and scale if exceeding maxTextureDimension
-            var normalized = image.transformed(
-                by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y)
-            )
+            // Scale if exceeding maxTextureDimension (origin is already normalized to 0,0)
+            var normalized = image
             if clampScale < 1.0 {
                 normalized = normalized.transformed(
                     by: CGAffineTransform(scaleX: clampScale, y: clampScale)
@@ -510,7 +526,11 @@ struct MetalPhotoView: NSViewRepresentable {
                     let retired = self.previousTexture
                     self.previousTexture = self.cachedTexture
                     self.cachedTexture = texBox.value
-                    self.cachedSourceSize = sourceSize
+                    let newAspect = sourceSize.height > 0 ? (sourceSize.width / sourceSize.height) : 0
+                    let oldAspect = self.cachedSourceSize.height > 0 ? (self.cachedSourceSize.width / self.cachedSourceSize.height) : 0
+                    if self.cachedSourceSize == .zero || abs(newAspect - oldAspect) > 0.005 {
+                        self.cachedSourceSize = sourceSize
+                    }
                     if let retired {
                         self.returnToPoolLocked(retired)
                     }
@@ -541,6 +561,12 @@ struct MetalPhotoView: NSViewRepresentable {
             }
 
             commandBuffer.commit()
+        }
+
+        private static func normalizedToOriginZero(_ image: CIImage) -> CIImage {
+            let origin = image.extent.origin
+            guard origin.x != 0 || origin.y != 0 else { return image }
+            return image.transformed(by: CGAffineTransform(translationX: -origin.x, y: -origin.y))
         }
 
         private func dequeueOrCreateTexture(
@@ -589,7 +615,14 @@ struct MetalPhotoView: NSViewRepresentable {
         }
 
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
-            view.setNeedsDisplay(view.bounds)
+            stateLock.lock()
+            let hasTexture = (cachedTexture != nil)
+            stateLock.unlock()
+            if hasTexture, size.width > 0, size.height > 0, view.bounds.width > 0, view.bounds.height > 0 {
+                view.draw()
+            } else {
+                view.setNeedsDisplay(view.bounds)
+            }
         }
 
         func draw(in view: MTKView) {
@@ -614,12 +647,7 @@ struct MetalPhotoView: NSViewRepresentable {
                let linearSampler = quadPipeline.linearSamplerState,
                let renderPassDescriptor = view.currentRenderPassDescriptor {
                 renderPassDescriptor.colorAttachments[0].loadAction = .clear
-                renderPassDescriptor.colorAttachments[0].clearColor = MTLClearColor(
-                    red: 0.08,
-                    green: 0.08,
-                    blue: 0.09,
-                    alpha: 1.0
-                )
+                renderPassDescriptor.colorAttachments[0].clearColor = view.clearColor
                 renderPassDescriptor.colorAttachments[0].storeAction = .store
 
                 if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) {
@@ -659,7 +687,8 @@ struct MetalPhotoView: NSViewRepresentable {
 
             // Fallback path if Metal shader pipeline is unavailable: still draws from cached MTLTexture
             let targetBounds = CGRect(x: 0, y: 0, width: Int(drawableWidth), height: Int(drawableHeight))
-            let background = CIImage(color: CIColor(red: 0.08, green: 0.08, blue: 0.09, alpha: 1.0))
+            let clear = view.clearColor
+            let background = CIImage(color: CIColor(red: clear.red, green: clear.green, blue: clear.blue, alpha: clear.alpha))
                 .cropped(to: targetBounds)
 
             var composite = background

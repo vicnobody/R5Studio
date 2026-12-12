@@ -9,6 +9,7 @@ struct ExportSheetView: View {
     @State private var sizeChoice: SizeChoice = .large
     @State private var customLongEdge: Int = 3000
     @State private var jpegQuality: Double = 0.92
+    @State private var superResScale: SuperResScale = .none
     @State private var destinationURL: URL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Desktop", isDirectory: true)
 
@@ -36,6 +37,27 @@ struct ExportSheetView: View {
                 Picker("尺寸預設", selection: $sizeChoice) {
                     ForEach(SizeChoice.allCases) { choice in
                         Text(choice.rawValue).tag(choice)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Picker("AI 超解析度放大", selection: $superResScale) {
+                        ForEach(SuperResScale.allCases) { scale in
+                            Text(scale.label).tag(scale)
+                        }
+                    }
+                    .disabled(!viewModel.isSuperResModelAvailable)
+                    .opacity(viewModel.isSuperResModelAvailable ? 1.0 : 0.6)
+
+                    if !viewModel.isSuperResModelAvailable {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                            .help("尚未下載 Real-ESRGAN x4 Core ML 模型（請至 輔助說明 → AI 模型與開源授權 下載），目前無法啟用 AI 超解析度放大")
+                    }
+                }
+                .onAppear {
+                    if !viewModel.isSuperResModelAvailable {
+                        superResScale = .none
                     }
                 }
 
@@ -99,6 +121,7 @@ struct ExportSheetView: View {
                         format: format,
                         sizePreset: preset,
                         jpegQuality: jpegQuality,
+                        superResScale: superResScale,
                         destinationDirectory: destinationURL
                     )
                     viewModel.exportSelected(options: options)

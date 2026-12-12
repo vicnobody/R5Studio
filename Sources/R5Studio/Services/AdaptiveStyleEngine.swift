@@ -299,7 +299,8 @@ public enum AdaptiveStyleEngine {
     /// Computes an MLXStudio-style AI baseline parameter recommendation from measured image stats and EXIF.
     public static func recommendBaseline(
         stats: ImageAnalysisStats,
-        metadata: PhotoImporter.ExtractedMetadata?
+        metadata: PhotoImporter.ExtractedMetadata?,
+        hdrEnabled: Bool = true
     ) -> AIStyleRecommendation {
         let isRAW = stats.sourceKind == .linearRAW
         var traits: [String] = []
@@ -334,22 +335,57 @@ public enum AdaptiveStyleEngine {
 
         var exposure: Double
         if isRAW {
-            exposure = clamp(rawEVDelta * 0.80, min: -1.10, max: 1.55)
+            let maxRAWExposure = hdrEnabled ? 1.55 : 0.95
+            exposure = clamp(rawEVDelta * 0.80, min: -1.10, max: maxRAWExposure)
             // Protect bright speculars from clipping when lifting RAW exposure
             if (stats.highlightClipFraction > 0.08 || stats.p98Luma > 0.96) && exposure > 0.35 {
                 exposure = min(exposure, 0.35 + (exposure - 0.35) * 0.55)
             }
         } else {
             // Responsive to actual luminance delta on JPG/HEIC/PNG while keeping 8-bit headroom safe
-            exposure = clamp(rawEVDelta * 0.58, min: -0.85, max: 0.85)
+            let maxSDRExposure = hdrEnabled ? 0.85 : 0.55
+            exposure = clamp(rawEVDelta * 0.58, min: -0.85, max: maxSDRExposure)
             if stats.highlightClipFraction > 0.06 && exposure > 0.25 {
                 exposure = min(exposure, 0.25 + (exposure - 0.25) * 0.5)
             }
         }
 
+        // SDR highlight headroom protection: cap positive exposure so p95 does not clip past ~0.94 perceptual sRGB
+        var sdrWithheldEV = 0.0
+        if !hdrEnabled {
+            let uncappedExposure = exposure
+            let p95Linear = pow(max(0.02, min(0.99, stats.p95Luma)), 2.2)
+            let targetMaxLinear = pow(0.94, 2.2)
+            let maxSafeEV = log2(targetMaxLinear / p95Linear)
+
+            if stats.p95Luma > 0.85 || stats.highlightClipFraction > 0.02 || stats.p98Luma > 0.92 {
+                let brightCap = (stats.p95Luma > 0.88 || stats.highlightClipFraction > 0.025)
+                    ? -clamp((stats.p95Luma - 0.85) * 1.1 + stats.highlightClipFraction * 1.6, min: 0.04, max: 0.28)
+                    : 0.15
+                exposure = min(exposure, min(brightCap, max(maxSafeEV, -0.35)))
+            } else if stats.contrastSpread > 0.78 && stats.p90Luma > 0.74 {
+                exposure = min(exposure, min(0.15, max(maxSafeEV, -0.15)))
+            } else {
+                exposure = min(exposure, max(maxSafeEV + 0.08, -0.20))
+            }
+            sdrWithheldEV = max(0.0, uncappedExposure - exposure)
+        }
+
         // 2. Highlights (NEW convention: <0 = brighter highlights, >0 = darker/recovered highlights)
         var highlights = 0.0
-        if stats.highlightClipFraction > 0.015 || stats.p98Luma > 0.88 || stats.peakHeadroomStops > 0.35 {
+        if !hdrEnabled && (stats.p90Luma > 0.68 || stats.p95Luma > 0.78 || stats.p98Luma > 0.86 || stats.highlightClipFraction > 0.015) {
+            let p90Pressure = max(0.0, (stats.p90Luma - 0.65) * 1.8)
+            let p95Pressure = max(0.0, (stats.p95Luma - 0.75) * 2.2)
+            let p98Pressure = max(0.0, (stats.p98Luma - 0.82) * 2.4)
+            let clipPressure = stats.highlightClipFraction * 3.6
+            let hdrBonus = min(0.18, stats.peakHeadroomStops * 0.10)
+            let rawH = max(clipPressure, max(p98Pressure, max(p95Pressure, p90Pressure))) + hdrBonus
+            let minSDRRecovery = stats.p90Luma > 0.68 ? 0.25 : 0.12
+            highlights = clamp(rawH * (isRAW ? 0.82 : 0.65), min: minSDRRecovery, max: 0.65)
+            if stats.highlightClipFraction > 0.025 || stats.p95Luma > 0.86 || stats.p98Luma > 0.92 {
+                traits.append("高光偏強")
+            }
+        } else if stats.highlightClipFraction > 0.015 || stats.p98Luma > 0.88 || stats.peakHeadroomStops > 0.35 {
             let p98Pressure = max(0.0, (stats.p98Luma - 0.84) * 2.4)
             let p90Pressure = max(0.0, (stats.p90Luma - 0.78) * 1.4)
             let clipPressure = stats.highlightClipFraction * 3.2
@@ -362,7 +398,7 @@ public enum AdaptiveStyleEngine {
         } else if stats.p90Luma < 0.65 {
             // Dim/flat upper tones: gently open highlights (negative!)
             let deficit = (0.68 - stats.p90Luma) * 1.2 + max(0.0, 0.80 - stats.p98Luma) * 0.5
-            highlights = -clamp(deficit * (isRAW ? 0.60 : 0.42), min: 0.04, max: 0.35)
+            highlights = -clamp(deficit * (isRAW ? 0.60 : 0.42), min: 0.04, max: hdrEnabled ? 0.35 : 0.20)
         }
 
         // 3. Shadows (NEW convention: <0 = brighter/lifted shadows, >0 = darker/deeper shadows)
@@ -383,6 +419,11 @@ public enum AdaptiveStyleEngine {
             let excess = (stats.p10Luma - 0.18) * 1.1 + (stats.p02Luma - 0.08) * 0.9
             shadows = clamp(excess * (isRAW ? 0.75 : 0.55), min: 0.05, max: 0.32)
         }
+        // In SDR, lift shadows instead of blowing out highlights when exposure was capped
+        if !hdrEnabled && sdrWithheldEV > 0.05 {
+            let shadowComp = min(0.28, sdrWithheldEV * (isRAW ? 0.35 : 0.25))
+            shadows = clamp(shadows - shadowComp, min: isRAW ? -0.68 : -0.45, max: 0.32)
+        }
 
         // 4. Contrast, Whites & Blacks (continuously driven by p02/p10/p90/p98 spread)
         var contrast = 0.0
@@ -401,10 +442,19 @@ public enum AdaptiveStyleEngine {
         }
 
         var whites = 0.0
-        if stats.p98Luma < 0.88 && stats.highlightClipFraction < 0.015 {
-            whites = clamp((0.92 - stats.p98Luma) * (isRAW ? 0.65 : 0.42), min: 0.03, max: 0.28)
-        } else if stats.highlightClipFraction > 0.05 {
-            whites = -clamp(stats.highlightClipFraction * 1.2, min: 0.04, max: 0.18)
+        if !hdrEnabled {
+            if stats.p95Luma > 0.82 || stats.highlightClipFraction > 0.02 {
+                let pull = 0.08 + max(0.0, stats.p95Luma - 0.82) * 0.55 + stats.highlightClipFraction * 0.9
+                whites = -clamp(pull, min: 0.08, max: 0.24)
+            } else if stats.p98Luma < 0.84 && stats.highlightClipFraction < 0.01 {
+                whites = clamp((0.88 - stats.p98Luma) * 0.25, min: 0.0, max: 0.05)
+            }
+        } else {
+            if stats.p98Luma < 0.88 && stats.highlightClipFraction < 0.015 {
+                whites = clamp((0.92 - stats.p98Luma) * (isRAW ? 0.65 : 0.42), min: 0.03, max: 0.28)
+            } else if stats.highlightClipFraction > 0.05 {
+                whites = -clamp(stats.highlightClipFraction * 1.2, min: 0.04, max: 0.18)
+            }
         }
 
         var blacks = 0.0
@@ -421,7 +471,7 @@ public enum AdaptiveStyleEngine {
         }
 
         var levelsWhite = 1.0
-        if stats.p98Luma < 0.90 && stats.peakHeadroomStops < 0.10 {
+        if stats.p98Luma < 0.90 && stats.peakHeadroomStops < 0.10 && (hdrEnabled || stats.p95Luma < 0.78) {
             levelsWhite = clamp(stats.p98Luma + 0.05, min: 0.84, max: 1.0)
         }
 
@@ -503,6 +553,23 @@ public enum AdaptiveStyleEngine {
             if shadows < -0.26 { shadows = -0.26 }
         }
 
+        // 7. Apply online learned user preference bias for this scene bucket
+        let sceneBucket = VicPreferenceLearner.sceneBucket(for: stats)
+        let learnedBias = VicPreferenceLearner.shared.learnedBias(for: sceneBucket)
+        if learnedBias.sampleCount > 0 {
+            exposure = clamp(exposure + learnedBias.exposure, min: isRAW ? -1.40 : -0.90, max: hdrEnabled ? (isRAW ? 1.80 : 0.95) : (isRAW ? 1.00 : 0.60))
+            contrast = clamp(contrast + learnedBias.contrast, min: -0.45, max: 0.45)
+            highlights = clamp(highlights + learnedBias.highlights, min: -0.75, max: 0.75)
+            shadows = clamp(shadows + learnedBias.shadows, min: -0.75, max: 0.75)
+            whites = clamp(whites + learnedBias.whites, min: -0.40, max: 0.40)
+            blacks = clamp(blacks + learnedBias.blacks, min: -0.40, max: 0.40)
+            temperatureShift = clamp(temperatureShift + learnedBias.temperatureShift, min: -900.0, max: 900.0)
+            tintShift = clamp(tintShift + learnedBias.tintShift, min: -36.0, max: 36.0)
+            vibrance = clamp(vibrance + learnedBias.vibrance, min: -0.45, max: 0.45)
+            saturation = clamp(saturation + learnedBias.saturation, min: -0.45, max: 0.45)
+            clarity = clamp(clarity + learnedBias.clarity, min: -0.35, max: 0.45)
+        }
+
         let rExposure = round2(exposure)
         let rContrast = round2(contrast)
         let rHighlights = round2(highlights)
@@ -526,7 +593,9 @@ public enum AdaptiveStyleEngine {
             highlights: rHighlights,
             shadows: rShadows,
             temp: rTemp,
-            vibrance: rVibrance
+            vibrance: rVibrance,
+            hdrEnabled: hdrEnabled,
+            learnedSamples: learnedBias.sampleCount
         )
 
         return AIStyleRecommendation(
@@ -550,17 +619,19 @@ public enum AdaptiveStyleEngine {
         )
     }
 
-    /// Converts an `AIStyleRecommendation` directly into a complete `EditParameters` (for the "AI 建議" action),
-    /// preserving geometry, lens correction, HDR headroom, and AI tools from `currentEdits`, with `selectedLook = nil`.
-    public static func buildRecommendedEdits(
+    /// Builds a neutral baseline `EditParameters` from an `AIStyleRecommendation` without look-specific deltas.
+    private static func buildBaseEdits(
         recommendation: AIStyleRecommendation,
-        currentEdits: EditParameters
-    ) -> (edits: EditParameters, summary: String) {
+        currentEdits: EditParameters,
+        hdrEnabled: Bool = true
+    ) -> EditParameters {
         let isRAW = recommendation.stats.sourceKind == .linearRAW
 
         var result = currentEdits
         result.selectedLook = nil
-        result.curvePoints = CurvePoint.defaultPoints
+        result.curvePoints = hdrEnabled
+            ? CurvePoint.defaultPoints
+            : applySDRHighlightRollOff(to: CurvePoint.defaultPoints, stats: recommendation.stats)
         result.curveRed = CurvePoint.defaultPoints
         result.curveGreen = CurvePoint.defaultPoints
         result.curveBlue = CurvePoint.defaultPoints
@@ -580,6 +651,68 @@ public enum AdaptiveStyleEngine {
         result.levelsBlack = recommendation.levelsBlack
         result.levelsGamma = recommendation.levelsGamma
         result.levelsWhite = recommendation.levelsWhite
+        return result
+    }
+
+    /// Converts an `AIStyleRecommendation` into a complete `EditParameters` (for the "強化" action),
+    /// preserving geometry, lens correction, HDR headroom, and AI tools from `currentEdits`, with `selectedLook = nil`.
+    public static func buildRecommendedEdits(
+        recommendation: AIStyleRecommendation,
+        currentEdits: EditParameters,
+        hdrEnabled: Bool = true
+    ) -> (edits: EditParameters, summary: String) {
+        let stats = recommendation.stats
+        let isRAW = stats.sourceKind == .linearRAW
+        var result = buildBaseEdits(
+            recommendation: recommendation,
+            currentEdits: currentEdits,
+            hdrEnabled: hdrEnabled
+        )
+
+        // "強化" tuning: noticeably brighter (+0.35...+0.75 EV), slightly lower contrast (-0.08...-0.14),
+        // higher vibrance (+0.25...+0.40), slightly lower saturation (-0.06...-0.12), with SDR highlight protection.
+        let headroomScale = stats.p95Luma < 0.78 ? 1.0 : 0.65
+        let exposureBoost = isRAW
+            ? (0.42 + 0.26 * headroomScale)
+            : (0.35 + 0.16 * headroomScale)
+        let uncappedExposure = result.exposure + exposureBoost
+        result.exposure = uncappedExposure
+
+        if !hdrEnabled {
+            let p95Linear = pow(max(0.02, min(0.99, stats.p95Luma)), 2.2)
+            let targetMaxLinear = pow(0.94, 2.2)
+            let maxSafeEV = log2(targetMaxLinear / p95Linear)
+            let highlightCap: Double
+            if stats.p95Luma > 0.88 || stats.highlightClipFraction > 0.025 {
+                highlightCap = max(recommendation.exposure, 0.18)
+            } else if stats.p95Luma > 0.82 || stats.highlightClipFraction > 0.015 || stats.p98Luma > 0.92 {
+                highlightCap = max(recommendation.exposure + 0.22, maxSafeEV + 0.12)
+            } else {
+                highlightCap = max(recommendation.exposure + 0.35, maxSafeEV + 0.18)
+            }
+            result.exposure = min(result.exposure, highlightCap)
+            let withheldEV = max(0.0, uncappedExposure - result.exposure)
+            if withheldEV > 0.04 {
+                result.shadows = clamp(result.shadows - min(0.28, withheldEV * 0.40), min: -0.75, max: 0.50)
+            }
+            if stats.p90Luma > 0.68 {
+                result.highlights = max(result.highlights, 0.25)
+            }
+            if stats.p95Luma > 0.82 || stats.highlightClipFraction > 0.02 {
+                result.whites = min(result.whites, -0.08)
+            } else {
+                result.whites = min(result.whites, 0.05)
+            }
+        }
+
+        let maxExposure = hdrEnabled ? (isRAW ? 1.85 : 1.05) : (isRAW ? 1.05 : 0.72)
+        result.exposure = round2(clamp(result.exposure, min: isRAW ? -1.5 : -0.95, max: maxExposure))
+        result.contrast = round2(clamp(result.contrast - 0.11, min: -0.5, max: 0.5))
+        result.vibrance = round2(clamp(result.vibrance + (isRAW ? 0.34 : 0.28), min: -0.5, max: 0.5))
+        result.saturation = round2(clamp(result.saturation - 0.09, min: -0.5, max: 0.5))
+        result.highlights = round2(clamp(result.highlights, min: -0.85, max: 0.85))
+        result.shadows = round2(clamp(result.shadows, min: -0.85, max: 0.85))
+        result.whites = round2(clamp(result.whites, min: -0.5, max: 0.5))
 
         return (result, recommendation.rationale)
     }
@@ -588,14 +721,19 @@ public enum AdaptiveStyleEngine {
     public static func applyLook(
         _ look: MasterLook,
         recommendation: AIStyleRecommendation,
-        currentEdits: EditParameters
+        currentEdits: EditParameters,
+        hdrEnabled: Bool = true
     ) -> (edits: EditParameters, summary: String) {
         let stats = recommendation.stats
         let isRAW = stats.sourceKind == .linearRAW
         let styleScale = isRAW ? 1.0 : 0.65
 
         // Build dynamically on top of the photo's tailored AI recommendation
-        var result = buildRecommendedEdits(recommendation: recommendation, currentEdits: currentEdits).edits
+        var result = buildBaseEdits(
+            recommendation: recommendation,
+            currentEdits: currentEdits,
+            hdrEnabled: hdrEnabled
+        )
         result.selectedLook = look
         result.sharpness = isRAW ? 0.40 : 0.25
 
@@ -645,10 +783,15 @@ public enum AdaptiveStyleEngine {
             result.levelsWhite = round2(1.0 - (1.0 - recommendation.levelsWhite) * 0.5)
 
         case .natural:
-            // Pure AI baseline with subtle documentary polish
+            // "現實" tuning: brighter exposure (+0.25...+0.55 EV), slightly higher contrast (+0.12...+0.20),
+            // lower vibrance (-0.10...-0.18), higher saturation (+0.12...+0.20), with SDR highlight protection.
+            let headroomScale = stats.p95Luma < 0.78 ? 1.0 : 0.60
+            result.exposure += isRAW ? (0.32 + 0.18 * headroomScale) : (0.26 + 0.12 * headroomScale)
+            result.contrast += clamp(0.16 * contrastHeadroom, min: 0.12, max: 0.20)
             result.highlights += 0.05 * styleScale * highlightHeadroom
             result.shadows -= 0.05 * styleScale * shadowHeadroom
-            result.vibrance += 0.04 * styleScale
+            result.vibrance -= isRAW ? 0.14 : 0.12
+            result.saturation += isRAW ? 0.16 : 0.14
             result.clarity += 0.04 * styleScale
 
         case .leicaClassic:
@@ -722,8 +865,29 @@ public enum AdaptiveStyleEngine {
             result.curvePoints = isRAW ? Self.bwRawCurve : Self.bwSDRCurve
         }
 
-        // Clamp final parameters to valid UI slider ranges
-        result.exposure = round2(clamp(result.exposure, min: isRAW ? -1.5 : -0.95, max: isRAW ? 1.85 : 0.95))
+        // Clamp final parameters to valid UI slider ranges (with SDR highlight overexposure guard)
+        if !hdrEnabled {
+            if stats.p95Luma > 0.85 || stats.highlightClipFraction > 0.02 || stats.p98Luma > 0.92 {
+                result.exposure = min(result.exposure, max(recommendation.exposure, 0.15))
+                if stats.p95Luma > 0.88 || stats.highlightClipFraction > 0.025 {
+                    result.exposure = min(result.exposure, 0.05)
+                }
+            } else if stats.contrastSpread > 0.78 && stats.p90Luma > 0.74 {
+                result.exposure = min(result.exposure, max(recommendation.exposure, 0.15))
+            }
+            if stats.p90Luma > 0.68 {
+                result.highlights = max(result.highlights, 0.25)
+            }
+            if stats.p95Luma > 0.82 || stats.highlightClipFraction > 0.02 {
+                result.whites = min(result.whites, -0.08)
+            } else {
+                result.whites = min(result.whites, 0.05)
+            }
+            result.curvePoints = applySDRHighlightRollOff(to: result.curvePoints, stats: stats)
+        }
+
+        let maxExposure = hdrEnabled ? (isRAW ? 1.85 : 0.95) : (isRAW ? 1.05 : 0.60)
+        result.exposure = round2(clamp(result.exposure, min: isRAW ? -1.5 : -0.95, max: maxExposure))
         result.contrast = round2(clamp(result.contrast, min: -0.5, max: 0.5))
         result.highlights = round2(clamp(result.highlights, min: -0.85, max: 0.85))
         result.shadows = round2(clamp(result.shadows, min: -0.85, max: 0.85))
@@ -854,6 +1018,26 @@ public enum AdaptiveStyleEngine {
 
     // MARK: - Helpers
 
+    private static func applySDRHighlightRollOff(
+        to points: [CurvePoint],
+        stats: ImageAnalysisStats
+    ) -> [CurvePoint] {
+        guard points.count >= 5 else { return points }
+        let p90Pressure = max(0.0, (stats.p90Luma - 0.68) * 1.6)
+        let p95Pressure = max(0.0, (stats.p95Luma - 0.78) * 2.2)
+        let clipPressure = stats.highlightClipFraction * 2.0
+        let pressure = clamp(max(p90Pressure, p95Pressure) + clipPressure, min: 0.0, max: 1.0)
+        guard pressure > 0.04 else { return points }
+
+        var rolled = points
+        // Soften 75% shoulder (point3) and 100% white ceiling (point4) to prevent hard SDR clipping
+        let targetShoulderY = rolled[3].x - (0.015 + 0.03 * pressure)
+        rolled[3] = CurvePoint(x: rolled[3].x, y: min(rolled[3].y, targetShoulderY))
+        let targetWhiteY = 1.0 - (0.015 + 0.035 * pressure)
+        rolled[4] = CurvePoint(x: rolled[4].x, y: min(rolled[4].y, targetWhiteY))
+        return rolled
+    }
+
     private static func buildRationale(
         stats: ImageAnalysisStats,
         traits: [String],
@@ -862,7 +1046,9 @@ public enum AdaptiveStyleEngine {
         highlights: Double,
         shadows: Double,
         temp: Double,
-        vibrance: Double
+        vibrance: Double,
+        hdrEnabled: Bool,
+        learnedSamples: Int = 0
     ) -> String {
         var parts: [String] = []
         if abs(exposure) >= 0.05 {
@@ -891,7 +1077,9 @@ public enum AdaptiveStyleEngine {
             ? "\(stats.sourceKind.displayLabel)・\(stats.scene.displayLabel)"
             : traits.prefix(3).joined(separator: "/")
         let detail = parts.isEmpty ? "色階已均衡" : parts.joined(separator: "、")
-        return "AI 建議：\(traitSummary) → \(detail)"
+        let modeTag = hdrEnabled ? "(HDR)" : "(SDR 防過曝)"
+        let learnedTag = learnedSamples > 0 ? "・已融入 \(learnedSamples) 張個人偏好" : ""
+        return "AI 建議 \(modeTag)：\(traitSummary) → \(detail)\(learnedTag)"
     }
 
     private static func linearToSRGB(_ v: Float) -> Float {

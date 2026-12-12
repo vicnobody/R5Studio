@@ -212,6 +212,7 @@ struct VerifyMain {
         )
         let cgSource = CGImageSourceCreateWithURL(hdrURL as CFURL, nil)!
         let aux = CGImageSourceCopyAuxiliaryDataInfoAtIndex(cgSource, 0, kCGImageAuxiliaryDataTypeHDRGainMap)
+            ?? CGImageSourceCopyAuxiliaryDataInfoAtIndex(cgSource, 0, kCGImageAuxiliaryDataTypeISOGainMap)
         assert(aux != nil, "HDR Gain Map auxiliary data missing!")
         print("   HDR Gain Map JPEG OK (\(hdrURL.lastPathComponent))")
 
@@ -379,6 +380,33 @@ struct VerifyMain {
         print("18. Testing v0.6.0 Selective Batch Sync & Fast O(1) Hash-Map Import...")
         try await verifySelectiveSyncAndFastHashMapImport(tempRoot: tempRoot)
 
+        print("19. Testing Phase 1 Local Mask Rendering, Backward Compatibility & Mask Maintenance...")
+        try await verifyPhase1VisionMasksAndMaintenance(tempRoot: tempRoot)
+
+        print("20. Testing Phase 2 Lens Blur, Backward Compatibility & ModelRegistry...")
+        try verifyPhase2LensBlurAndModelRegistry(tempRoot: tempRoot)
+
+        print("21. Testing Phase 3 & 4 InpaintTier, SimilarPhotoIndexer & SuperResScale 2x Export...")
+        try verifyPhase3And4InpaintSimilarAndSuperRes(tempRoot: tempRoot)
+
+        print("22. Testing Disk Proxy Cache (.r5proxy) & LRU Budget Eviction...")
+        try await verifyDiskProxyCacheAndLRUBudget(tempRoot: tempRoot)
+
+        print("23. Testing SDR-Aware Auto Style (SDR vs HDR Highlight Protection)...")
+        try verifySDRAwareAutoStyle(tempRoot: tempRoot)
+
+        print("24. Testing CR3 Default Import Filter & VicPreferenceLearner...")
+        try verifyCR3ImportFilterAndVicLearner(tempRoot: tempRoot)
+
+        print("25. Testing PhotoAsset Trash Backward-Compat & CatalogStore Trash Lifecycle...")
+        try await verifyTrashLifecycleAndBackwardCompat(tempRoot: tempRoot)
+
+        print("26. Testing SAM 2.1 MaskKind.samObject Codable & ModelRegistry Sub-Packages...")
+        try verifySAM2ObjectMaskAndRegistry()
+
+        print("27. Testing Idempotent Auto Light & 強化/現實 Style Tuning...")
+        try verifyIdempotentAutoToneAndStyleTuning(tempRoot: tempRoot)
+
         print("ALL VERIFICATION CHECKS PASSED!")
     }
 
@@ -489,7 +517,9 @@ struct VerifyMain {
         let (sdrVicEdits, _) = AdaptiveStyleEngine.applyLook(.vicStyle, recommendation: balancedJpgRec, currentEdits: EditParameters())
         print(String(format: "   Adaptive Vic compare: RAW exp=%+.2f vs balanced JPG exp=%+.2f", rawVicEdits.exposure, sdrVicEdits.exposure))
         check(rawVicEdits.exposure > sdrVicEdits.exposure + 0.4, "Linear RAW should receive stronger exposure lift than already-developed JPG")
-        check(abs(sdrVicEdits.exposure) < 0.25, "Balanced JPG should stay near 0 EV (got \(sdrVicEdits.exposure))")
+        let sdrLearnedBias = VicPreferenceLearner.shared.learnedBias(for: VicPreferenceLearner.sceneBucket(for: balancedJpgStats))
+        let sdrBaselineExp = sdrVicEdits.exposure - sdrLearnedBias.exposure
+        check(abs(sdrBaselineExp) < 0.25, "Balanced JPG baseline should stay near 0 EV (got \(sdrBaselineExp), raw=\(sdrVicEdits.exposure), learned=\(sdrLearnedBias.exposure))")
     }
 
     static func verifyFastDuplicateDetection(tempRoot: URL) async throws {
@@ -1505,7 +1535,7 @@ struct VerifyMain {
 
     static func verifySelectiveSyncAndFastHashMapImport(tempRoot: URL) async throws {
         // 18a. Version check
-        check(AppInfo.version == "0.6.0", "AppInfo.version must be 0.6.0 (got \(AppInfo.version))")
+        check(AppInfo.version == "0.7.0", "AppInfo.version must be 0.7.0 (got \(AppInfo.version))")
 
         // 18b. EditSyncOptions.defaultLightAndColor & EditParameters.applying(_:options:)
         let defaultOpts = EditSyncOptions.defaultLightAndColor
@@ -1621,5 +1651,885 @@ struct VerifyMain {
         let totalInCatalog = try await catalog.loadAllPhotos()
         check(totalInCatalog.count == 20, "Catalog should contain all 20 assets after second import (got \(totalInCatalog.count))")
         print("   Fast O(1) hash-map scan & parallel 20-file batch import OK")
+    }
+
+    static func verifyPhase1VisionMasksAndMaintenance(tempRoot: URL) async throws {
+        // 19a. Backward-compatible EditParameters decoding without "maskLayers"
+        let legacyJSON = #"{"exposure": 0.4, "contrast": 0.1}"#.data(using: .utf8)!
+        let decodedLegacy = try JSONDecoder().decode(EditParameters.self, from: legacyJSON)
+        check(decodedLegacy.maskLayers.isEmpty, "Legacy EditParameters JSON without maskLayers should decode to []")
+        check(abs(decodedLegacy.exposure - 0.4) < 0.001, "Legacy exposure should still decode properly")
+
+        // 19b. Local mask rendering: left-half white / right-half black mask with +1.5 EV exposure
+        let maskLibRoot = tempRoot.appendingPathComponent("Phase1MaskLib", isDirectory: true)
+        let masksDir = VisionMaskService.masksDirectory(for: maskLibRoot)
+        try FileManager.default.createDirectory(at: masksDir, withIntermediateDirectories: true)
+
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+        let photoURL = tempRoot.appendingPathComponent("phase1_mask_test_gray.jpg")
+        let imgWidth = 128
+        let imgHeight = 64
+        let midGray = CIImage(color: CIColor(red: 0.25, green: 0.25, blue: 0.25, alpha: 1.0))
+            .cropped(to: CGRect(x: 0, y: 0, width: imgWidth, height: imgHeight))
+        try ImagePipeline.shared.context.writeJPEGRepresentation(
+            of: midGray,
+            to: photoURL,
+            colorSpace: srgb,
+            options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.95]
+        )
+
+        let leftWhite = CIImage(color: .white).cropped(to: CGRect(x: 0, y: 0, width: imgWidth / 2, height: imgHeight))
+        let rightBlack = CIImage(color: .black).cropped(to: CGRect(x: imgWidth / 2, y: 0, width: imgWidth / 2, height: imgHeight))
+        let splitMask = leftWhite.composited(over: rightBlack).cropped(to: CGRect(x: 0, y: 0, width: imgWidth, height: imgHeight))
+        let activeMaskFile = "active_split_mask.png"
+        try VisionMaskService.saveMaskCIImage(splitMask, fileName: activeMaskFile, in: masksDir)
+
+        var edits = EditParameters()
+        let layer = MaskLayerConfig(
+            name: "主體",
+            kind: .subject,
+            maskFileName: activeMaskFile,
+            feather: 0.0,
+            invert: false,
+            opacity: 1.0,
+            enabled: true,
+            tone: LocalToneParameters(exposure: 1.5)
+        )
+        edits.maskLayers = [layer]
+
+        guard let rendered = ImagePipeline.shared.renderCIImage(
+            from: photoURL,
+            edits: edits,
+            maxLongEdge: 256,
+            hdrEnabled: false,
+            maskDirectory: masksDir
+        ) else {
+            check(false, "renderCIImage with maskDirectory returned nil")
+            return
+        }
+
+        let extent = rendered.extent.integral
+        let w = Int(extent.width)
+        let h = Int(extent.height)
+        var buf = [Float](repeating: 0, count: w * h * 4)
+        ImagePipeline.shared.context.render(
+            rendered,
+            toBitmap: &buf,
+            rowBytes: w * 4 * MemoryLayout<Float>.size,
+            bounds: extent,
+            format: .RGBAf,
+            colorSpace: nil
+        )
+
+        var leftSum = 0.0
+        var leftCount = 0
+        var rightSum = 0.0
+        var rightCount = 0
+        for y in 0..<h {
+            for x in 0..<w {
+                let idx = (y * w + x) * 4
+                let luma = 0.2126 * Double(buf[idx]) + 0.7152 * Double(buf[idx + 1]) + 0.0722 * Double(buf[idx + 2])
+                if x < w / 3 {
+                    leftSum += luma
+                    leftCount += 1
+                } else if x > (2 * w) / 3 {
+                    rightSum += luma
+                    rightCount += 1
+                }
+            }
+        }
+        let leftMean = leftSum / Double(max(1, leftCount))
+        let rightMean = rightSum / Double(max(1, rightCount))
+        print(String(format: "   Local mask split luma: left=%.4f, right=%.4f", leftMean, rightMean))
+        check(leftMean > rightMean * 1.8, "Left half (mask=white, +1.5 EV) should be significantly brighter than right half (mask=black)")
+
+        // 19c. LibraryMaintenance preserves referenced mask PNGs and removes orphaned mask PNGs
+        let maskCatalog = try CatalogStore(libraryRoot: maskLibRoot)
+        let asset = PhotoAsset(
+            relativePath: photoURL.lastPathComponent,
+            fileName: photoURL.lastPathComponent,
+            captureDate: Date(),
+            width: imgWidth,
+            height: imgHeight,
+            edits: edits
+        )
+        try await maskCatalog.upsertPhoto(asset)
+
+        let orphanMaskFile = "orphan_unused_mask.png"
+        try VisionMaskService.saveMaskCIImage(splitMask, fileName: orphanMaskFile, in: masksDir)
+
+        let activeURL = masksDir.appendingPathComponent(activeMaskFile)
+        let orphanURL = masksDir.appendingPathComponent(orphanMaskFile)
+        check(FileManager.default.fileExists(atPath: activeURL.path), "Active mask PNG should exist before cleanup")
+        check(FileManager.default.fileExists(atPath: orphanURL.path), "Orphan mask PNG should exist before cleanup")
+
+        let cleanupReport = await LibraryMaintenance.cleanupOrphanedArtifacts(in: maskCatalog)
+        check(FileManager.default.fileExists(atPath: activeURL.path), "Active mask PNG must be preserved after cleanup")
+        check(!FileManager.default.fileExists(atPath: orphanURL.path), "Orphan mask PNG must be removed by cleanup")
+        check(cleanupReport.removedFiles >= 1, "Cleanup report should record removed orphan mask file")
+        print("   Phase 1 backward compatibility, local mask rendering & orphan cleanup OK")
+    }
+
+    static func verifyPhase2LensBlurAndModelRegistry(tempRoot: URL) throws {
+        // 20a. LensBlurConfig backward-compatible JSON decoding
+        let legacyJSON = #"{"exposure": 0.25, "contrast": 0.15}"#.data(using: .utf8)!
+        let decodedLegacy = try JSONDecoder().decode(EditParameters.self, from: legacyJSON)
+        check(!decodedLegacy.lensBlur.enabled, "Legacy EditParameters JSON without lensBlur should decode enabled == false")
+        check(decodedLegacy.hasToneColorOrStyleEdits && abs(decodedLegacy.exposure - 0.25) < 0.001,
+              "Legacy exposure should still decode cleanly")
+
+        // 20b. DepthBlurEngine + ImagePipeline on a high-frequency checkerboard image (preserving dimensions & HDR)
+        let w = 256
+        let h = 192
+        let checker = CIFilter(name: "CICheckerboardGenerator", parameters: [
+            "inputCenter": CIVector(x: 128, y: 96),
+            "inputColor0": CIColor(red: 0.95, green: 0.95, blue: 0.95),
+            "inputColor1": CIColor(red: 0.05, green: 0.05, blue: 0.05),
+            "inputWidth": 12.0,
+            "inputSharpness": 1.0
+        ])!.outputImage!.cropped(to: CGRect(x: 0, y: 0, width: w, height: h))
+        let hdrChecker = checker.applyingFilter("CIExposureAdjust", parameters: ["inputEV": 1.2])
+        let sdrChecker = CIFilter(name: "CIToneMapHeadroom", parameters: [
+            kCIInputImageKey: hdrChecker,
+            "inputSourceHeadroom": 3.0,
+            "inputTargetHeadroom": 1.0
+        ])!.outputImage!
+
+        let checkerURL = tempRoot.appendingPathComponent("phase2_lens_blur_checker.jpg")
+        try ImagePipeline.shared.context.writeJPEGRepresentation(
+            of: sdrChecker,
+            to: checkerURL,
+            colorSpace: ImagePipeline.shared.displayP3ColorSpace,
+            options: [
+                CIImageRepresentationOption.hdrImage: hdrChecker,
+                kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.95
+            ]
+        )
+
+        let sharpEdits = EditParameters()
+        var nearFocusEdits = EditParameters()
+        nearFocusEdits.lensBlur.enabled = true
+        nearFocusEdits.lensBlur.blurAmount = 0.8
+        nearFocusEdits.lensBlur.focusDepth = 0.1
+
+        var farFocusEdits = EditParameters()
+        farFocusEdits.lensBlur.enabled = true
+        farFocusEdits.lensBlur.blurAmount = 0.8
+        farFocusEdits.lensBlur.focusDepth = 0.9
+
+        guard let sharpCI = ImagePipeline.shared.renderCIImage(from: checkerURL, edits: sharpEdits, maxLongEdge: 256, hdrEnabled: true),
+              let nearCI = ImagePipeline.shared.renderCIImage(from: checkerURL, edits: nearFocusEdits, maxLongEdge: 256, hdrEnabled: true),
+              let farCI = ImagePipeline.shared.renderCIImage(from: checkerURL, edits: farFocusEdits, maxLongEdge: 256, hdrEnabled: true) else {
+            check(false, "renderCIImage returned nil during Phase 2 lens blur verification")
+            return
+        }
+
+        let sharpExt = sharpCI.extent.integral
+        let nearExt = nearCI.extent.integral
+        let farExt = farCI.extent.integral
+        check(sharpExt.size == nearExt.size && sharpExt.size == farExt.size,
+              "Lens blur must preserve image dimensions (sharp=\(sharpExt.size), near=\(nearExt.size), far=\(farExt.size))")
+
+        func renderFloatRGBA(_ ci: CIImage, extent: CGRect) -> [Float] {
+            let rw = Int(extent.width)
+            let rh = Int(extent.height)
+            var buf = [Float](repeating: 0, count: rw * rh * 4)
+            ImagePipeline.shared.context.render(
+                ci,
+                toBitmap: &buf,
+                rowBytes: rw * 4 * MemoryLayout<Float>.size,
+                bounds: extent,
+                format: .RGBAf,
+                colorSpace: nil
+            )
+            return buf
+        }
+
+        let sharpBuf = renderFloatRGBA(sharpCI, extent: sharpExt)
+        let nearBuf = renderFloatRGBA(nearCI, extent: nearExt)
+        let farBuf = renderFloatRGBA(farCI, extent: farExt)
+
+        func meanAbsDiff(_ a: [Float], _ b: [Float]) -> Double {
+            let count = min(a.count, b.count) / 4
+            var total = 0.0
+            for i in 0..<count {
+                let dr = abs(Double(a[i * 4]) - Double(b[i * 4]))
+                let dg = abs(Double(a[i * 4 + 1]) - Double(b[i * 4 + 1]))
+                let db = abs(Double(a[i * 4 + 2]) - Double(b[i * 4 + 2]))
+                total += (dr + dg + db) / 3.0
+            }
+            return total / Double(max(1, count))
+        }
+
+        let nearDiff = meanAbsDiff(sharpBuf, nearBuf)
+        let farDiff = meanAbsDiff(sharpBuf, farBuf)
+        let nearMaxVal = nearBuf.max() ?? 0
+        let farMaxVal = farBuf.max() ?? 0
+        print(String(format: "   Lens blur checkerboard (ImagePipeline): nearMeanDiff=%.4f (max=%.2f), farMeanDiff=%.4f (max=%.2f)",
+                     nearDiff, nearMaxVal, farDiff, farMaxVal))
+        check(max(nearDiff, farDiff) > 0.01 && abs(farDiff - nearDiff) > 0.01,
+              "ImagePipeline lens blur must respond to focusDepth and differ measurably from sharp (near=\(nearDiff), far=\(farDiff))")
+        check(nearMaxVal > 1.0 && farMaxVal > 1.0,
+              "Lens blur must preserve HDR headroom > 1.0 (nearMax=\(nearMaxVal), farMax=\(farMaxVal))")
+
+        // Also verify DepthBlurEngine.applyLensBlur directly with a 0..1 depth gradient for both near (0.1) and far (0.9) focus
+        let depthGrad = CIFilter(name: "CILinearGradient", parameters: [
+            "inputPoint0": CIVector(x: 0, y: 0),
+            "inputPoint1": CIVector(x: Double(sharpExt.width), y: 0),
+            "inputColor0": CIColor(red: 0.0, green: 0.0, blue: 0.0),
+            "inputColor1": CIColor(red: 1.0, green: 1.0, blue: 1.0)
+        ])!.outputImage!.cropped(to: sharpExt)
+        let gradNearCI = DepthBlurEngine.applyLensBlur(
+            to: sharpCI,
+            depthMap: depthGrad,
+            config: nearFocusEdits.lensBlur,
+            context: ImagePipeline.shared.context
+        )
+        let gradFarCI = DepthBlurEngine.applyLensBlur(
+            to: sharpCI,
+            depthMap: depthGrad,
+            config: farFocusEdits.lensBlur,
+            context: ImagePipeline.shared.context
+        )
+        let gradNearDiff = meanAbsDiff(sharpBuf, renderFloatRGBA(gradNearCI, extent: sharpExt))
+        let gradFarDiff = meanAbsDiff(sharpBuf, renderFloatRGBA(gradFarCI, extent: sharpExt))
+        print(String(format: "   Lens blur gradient (DepthBlurEngine): nearMeanDiff=%.4f, farMeanDiff=%.4f",
+                     gradNearDiff, gradFarDiff))
+        check(gradNearDiff > 0.01 && gradFarDiff > 0.01,
+              "Both near-focus (0.1) and far-focus (0.9) must blur out-of-focus regions (near=\(gradNearDiff), far=\(gradFarDiff))")
+
+        // 20c. ModelRegistry completeness & non-empty license/hardware
+        check(!ModelRegistry.allModels.isEmpty, "ModelRegistry.allModels must be non-empty")
+        for spec in ModelRegistry.allModels {
+            check(!spec.license.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  "Model \(spec.id) must have a non-empty license")
+            check(!spec.hardware.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  "Model \(spec.id) must have a non-empty hardware")
+        }
+        print("   Phase 2 LensBlurConfig, DepthBlurEngine HDR bokeh & ModelRegistry (\(ModelRegistry.allModels.count) models) OK")
+    }
+
+    static func verifyPhase3And4InpaintSimilarAndSuperRes(tempRoot: URL) throws {
+        // 21a. InpaintTier & EditParameters backward-compatible decoding + round-trip
+        let legacyJSON = """
+        {
+            "exposure": 0.45,
+            "contrast": 1.1
+        }
+        """.data(using: .utf8)!
+        let decodedLegacy = try JSONDecoder().decode(EditParameters.self, from: legacyJSON)
+        check(decodedLegacy.inpaintTier == .fine, "Legacy EditParameters should default inpaintTier to .fine")
+        check(decodedLegacy.inpaintPrompt.isEmpty, "Legacy EditParameters should default inpaintPrompt to empty")
+        check(decodedLegacy.inpaintSeed == 0, "Legacy EditParameters should default inpaintSeed to 0")
+
+        var genEdits = EditParameters()
+        genEdits.inpaintTier = .generative
+        genEdits.inpaintPrompt = "clean grass background"
+        genEdits.inpaintSeed = 4242
+        let encodedGen = try JSONEncoder().encode(genEdits)
+        let decodedGen = try JSONDecoder().decode(EditParameters.self, from: encodedGen)
+        check(decodedGen.inpaintTier == .generative, "Round-trip inpaintTier should preserve .generative")
+        check(decodedGen.inpaintPrompt == "clean grass background", "Round-trip inpaintPrompt mismatch")
+        check(decodedGen.inpaintSeed == 4242, "Round-trip inpaintSeed mismatch")
+
+        // 21b. SimilarPhotoIndexer (VNGenerateImageFeaturePrintRequest)
+        let ctx = ImagePipeline.shared.context
+        let extent640 = CGRect(x: 0, y: 0, width: 640, height: 480)
+
+        let baseGradient = CIFilter(name: "CILinearGradient", parameters: [
+            "inputPoint0": CIVector(x: 0, y: 0),
+            "inputPoint1": CIVector(x: 640, y: 480),
+            "inputColor0": CIColor(red: 0.15, green: 0.35, blue: 0.85),
+            "inputColor1": CIColor(red: 0.90, green: 0.60, blue: 0.20)
+        ])!.outputImage!.cropped(to: extent640)
+
+        let nearIdenticalCI = baseGradient.applyingFilter("CIExposureAdjust", parameters: ["inputEV": 0.08]).cropped(to: extent640)
+
+        let checker = CIFilter(name: "CICheckerboardGenerator", parameters: [
+            "inputCenter": CIVector(x: 320, y: 240),
+            "inputColor0": CIColor(red: 0.02, green: 0.02, blue: 0.02),
+            "inputColor1": CIColor(red: 0.98, green: 0.98, blue: 0.98),
+            "inputWidth": 28.0,
+            "inputSharpness": 1.0
+        ])!.outputImage!.cropped(to: extent640)
+
+        guard let cgA = ctx.createCGImage(baseGradient, from: extent640),
+              let cgB = ctx.createCGImage(nearIdenticalCI, from: extent640),
+              let cgC = ctx.createCGImage(checker, from: extent640) else {
+            check(false, "Failed to render CGImages for SimilarPhotoIndexer verification")
+            return
+        }
+
+        let indexer = SimilarPhotoIndexer.shared
+        guard let fpA = indexer.computeFeaturePrint(for: cgA),
+              let fpB = indexer.computeFeaturePrint(for: cgB),
+              let fpC = indexer.computeFeaturePrint(for: cgC) else {
+            check(false, "SimilarPhotoIndexer.computeFeaturePrint returned nil")
+            return
+        }
+
+        guard let distNear = indexer.computeDistance(between: fpA, and: fpB),
+              let distDistinct = indexer.computeDistance(between: fpA, and: fpC) else {
+            check(false, "SimilarPhotoIndexer.computeDistance returned nil")
+            return
+        }
+
+        print(String(format: "   SimilarPhotoIndexer distances: near=%.4f, distinct=%.4f", distNear, distDistinct))
+        check(distNear < distDistinct, "Near-identical images must have smaller feature distance than distinct images (\(distNear) vs \(distDistinct))")
+
+        // 21c. SuperResScale.x2 export (640x480 -> 1280x960)
+        let superResInputURL = tempRoot.appendingPathComponent("superres_input_640x480.png")
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+        try ctx.writePNGRepresentation(of: baseGradient, to: superResInputURL, format: .RGBA8, colorSpace: srgb, options: [:])
+
+        let srAsset = PhotoAsset(
+            relativePath: "superres_input_640x480.png",
+            fileName: "superres_input_640x480.png",
+            captureDate: Date(),
+            width: 640,
+            height: 480
+        )
+        let exportDir = tempRoot.appendingPathComponent("superres_exports", isDirectory: true)
+        try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+
+        let srOptions = ExportOptions(
+            format: .png8,
+            sizePreset: .large,
+            superResScale: .x2,
+            destinationDirectory: exportDir
+        )
+        let exportedURL = try ImagePipeline.shared.export(asset: srAsset, sourceURL: superResInputURL, options: srOptions)
+        guard let imgSource = CGImageSourceCreateWithURL(exportedURL as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(imgSource, 0, nil) as? [CFString: Any],
+              let outW = props[kCGImagePropertyPixelWidth] as? Int,
+              let outH = props[kCGImagePropertyPixelHeight] as? Int else {
+            check(false, "Failed to read exported 2x super-res image dimensions")
+            return
+        }
+        print("   SuperResScale.x2 export dimensions: \(outW)x\(outH) (from 640x480)")
+        check(outW == 1280 && outH == 960, "SuperResScale.x2 export must produce 1280x960, got \(outW)x\(outH)")
+        print("   Phase 3 & 4 InpaintTier, SimilarPhotoIndexer & SuperResScale 2x export OK")
+    }
+
+    static func verifyDiskProxyCacheAndLRUBudget(tempRoot: URL) async throws {
+        check(ImagePipeline.cacheLimitUserDefaultsKey == "R5Studio.CacheLimitGB", "CacheLimitGB key mismatch")
+        check(ImagePipeline.defaultCacheLimitGB == 2.0, "Default cache limit should be 2.0 GB")
+
+        let ctx = ImagePipeline.shared.context
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+        let superResInputURL = tempRoot.appendingPathComponent("superres_input_640x480.png")
+
+        let proxyCacheTestDir = tempRoot.appendingPathComponent("proxy_cache_roundtrip", isDirectory: true)
+        try FileManager.default.createDirectory(at: proxyCacheTestDir, withIntermediateDirectories: true)
+
+        ImagePipeline.shared.clearCache()
+        ImagePipeline.shared.configureDiskProxyCache(directory: proxyCacheTestDir)
+        defer {
+            ImagePipeline.shared.configureDiskProxyCache(directory: nil)
+        }
+
+        let neutralEdits = EditParameters()
+        guard let initialProxyCI = ImagePipeline.shared.renderProxyCIImage(
+            from: superResInputURL,
+            edits: neutralEdits,
+            maxLongEdge: 320,
+            hdrEnabled: true
+        ) else {
+            check(false, "renderProxyCIImage returned nil on initial decode")
+            return
+        }
+
+        let proxyW = Int(initialProxyCI.extent.width.rounded())
+        let proxyH = Int(initialProxyCI.extent.height.rounded())
+        check(proxyW == 320 && proxyH == 240, "Expected 320x240 proxy extent, got \(proxyW)x\(proxyH)")
+
+        let proxyBytesPerRow = proxyW * 4
+        var initialPixels = [UInt8](repeating: 0, count: proxyBytesPerRow * proxyH)
+        initialPixels.withUnsafeMutableBytes { buf in
+            ctx.render(
+                initialProxyCI,
+                toBitmap: buf.baseAddress!,
+                rowBytes: proxyBytesPerRow,
+                bounds: CGRect(x: 0, y: 0, width: proxyW, height: proxyH),
+                format: .RGBA8,
+                colorSpace: srgb
+            )
+        }
+
+        var proxyFiles: [URL] = []
+        for _ in 0..<60 {
+            let contents = (try? FileManager.default.contentsOfDirectory(
+                at: proxyCacheTestDir,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            )) ?? []
+            proxyFiles = contents.filter { $0.pathExtension == "r5proxy" }
+            if !proxyFiles.isEmpty { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        check(proxyFiles.count == 1, "Expected 1 .r5proxy file written to disk, found \(proxyFiles.count)")
+
+        // Clear RAM baseCache and re-load from .r5proxy disk cache
+        ImagePipeline.shared.clearCache()
+        guard let reloadedProxyCI = ImagePipeline.shared.renderProxyCIImage(
+            from: superResInputURL,
+            edits: neutralEdits,
+            maxLongEdge: 320,
+            hdrEnabled: true
+        ) else {
+            check(false, "renderProxyCIImage returned nil when loading from .r5proxy disk cache")
+            return
+        }
+
+        let reloadedW = Int(reloadedProxyCI.extent.width.rounded())
+        let reloadedH = Int(reloadedProxyCI.extent.height.rounded())
+        check(reloadedW == proxyW && reloadedH == proxyH, "Disk proxy extent mismatch: \(reloadedW)x\(reloadedH) vs \(proxyW)x\(proxyH)")
+
+        var reloadedPixels = [UInt8](repeating: 0, count: proxyBytesPerRow * proxyH)
+        reloadedPixels.withUnsafeMutableBytes { buf in
+            ctx.render(
+                reloadedProxyCI,
+                toBitmap: buf.baseAddress!,
+                rowBytes: proxyBytesPerRow,
+                bounds: CGRect(x: 0, y: 0, width: proxyW, height: proxyH),
+                format: .RGBA8,
+                colorSpace: srgb
+            )
+        }
+
+        var maxChannelDiff = 0
+        for i in 0..<initialPixels.count {
+            let diff = abs(Int(initialPixels[i]) - Int(reloadedPixels[i]))
+            if diff > maxChannelDiff { maxChannelDiff = diff }
+        }
+        print("   .r5proxy disk cache round-trip max RGBA8 channel diff: \(maxChannelDiff)")
+        check(maxChannelDiff <= 1, "Disk proxy round-trip pixel parity failed (max diff \(maxChannelDiff))")
+
+        // 22b. LibraryMaintenance.enforceCacheBudget LRU eviction
+        let budgetLibRoot = tempRoot.appendingPathComponent("cache_budget_lib", isDirectory: true)
+        let budgetCatalog = try CatalogStore(libraryRoot: budgetLibRoot)
+        let proxiesDir = await budgetCatalog.proxiesDirectory
+        try FileManager.default.createDirectory(at: proxiesDir, withIntermediateDirectories: true)
+
+        let dummyPayload = Data(repeating: 0x5A, count: 4096)
+        let now = Date()
+        let dummySpecs: [(name: String, ageSeconds: TimeInterval)] = [
+            ("proxy_oldest.r5proxy", -400),
+            ("proxy_second.r5proxy", -300),
+            ("proxy_third.r5proxy", -200),
+            ("proxy_newest.r5proxy", -100)
+        ]
+        for spec in dummySpecs {
+            let fileURL = proxiesDir.appendingPathComponent(spec.name)
+            try dummyPayload.write(to: fileURL)
+            let stamp = now.addingTimeInterval(spec.ageSeconds)
+            try FileManager.default.setAttributes([.modificationDate: stamp], ofItemAtPath: fileURL.path)
+        }
+
+        let budgetReport = await LibraryMaintenance.enforceCacheBudget(in: budgetCatalog, maxBytes: 9000)
+        let oldestURL = proxiesDir.appendingPathComponent("proxy_oldest.r5proxy")
+        let newestURL = proxiesDir.appendingPathComponent("proxy_newest.r5proxy")
+        print("   LRU eviction removed \(budgetReport.removedFiles) files, remaining cache=\(budgetReport.totalCacheBytes) bytes")
+        check(budgetReport.removedFiles >= 2, "Expected at least 2 LRU files evicted, got \(budgetReport.removedFiles)")
+        check(budgetReport.totalCacheBytes <= 9000, "Remaining cache \(budgetReport.totalCacheBytes) exceeds 9000 byte budget")
+        check(!FileManager.default.fileExists(atPath: oldestURL.path), "Oldest proxy file must be evicted")
+        check(FileManager.default.fileExists(atPath: newestURL.path), "Newest proxy file must be retained")
+        print("   Disk Proxy Cache & LRU Budget Eviction OK")
+    }
+
+    static func verifySDRAwareAutoStyle(tempRoot: URL) throws {
+        let ctx = ImagePipeline.shared.context
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+        let w = 256
+        let h = 256
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        // Bright high-contrast scene: 65% dark shadows (~0.10 sRGB) + 35% bright highlights (~0.88-0.94 sRGB)
+        for y in 0..<h {
+            for x in 0..<w {
+                let idx = (y * w + x) * 4
+                let isBrightSky = y < Int(Double(h) * 0.35)
+                if isBrightSky {
+                    let v: UInt8 = ((x + y) % 3 == 0) ? 240 : 226 // ~0.89 - 0.94 sRGB
+                    pixels[idx] = v
+                    pixels[idx + 1] = v
+                    pixels[idx + 2] = min(255, v + 4)
+                    pixels[idx + 3] = 255
+                } else {
+                    let v: UInt8 = ((x + y) % 4 == 0) ? 32 : 24 // ~0.09 - 0.13 sRGB
+                    pixels[idx] = v
+                    pixels[idx + 1] = v
+                    pixels[idx + 2] = v + 2
+                    pixels[idx + 3] = 255
+                }
+            }
+        }
+
+        let provider = CGDataProvider(data: Data(pixels) as CFData)!
+        let cgImg = CGImage(
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: w * 4,
+            space: srgb,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        )!
+
+        let brightHCURL = tempRoot.appendingPathComponent("bright_high_contrast_sdr_test.png")
+        let ciBright = CIImage(cgImage: cgImg)
+        try ctx.writePNGRepresentation(of: ciBright, to: brightHCURL, format: .RGBA8, colorSpace: srgb, options: [:])
+
+        let baseEdits = EditParameters()
+        let hdrResult = ImagePipeline.shared.computeAIRecommendedEdits(
+            from: brightHCURL,
+            currentEdits: baseEdits,
+            hdrEnabled: true
+        )
+        let sdrResult = ImagePipeline.shared.computeAIRecommendedEdits(
+            from: brightHCURL,
+            currentEdits: baseEdits,
+            hdrEnabled: false
+        )
+
+        print("   HDR AI exposure=\(hdrResult.edits.exposure), highlights=\(hdrResult.edits.highlights), whites=\(hdrResult.edits.whites)")
+        print("   SDR AI exposure=\(sdrResult.edits.exposure), highlights=\(sdrResult.edits.highlights), whites=\(sdrResult.edits.whites)")
+
+        check(
+            sdrResult.edits.exposure <= hdrResult.edits.exposure &&
+            (sdrResult.edits.exposure < hdrResult.edits.exposure || sdrResult.edits.highlights >= hdrResult.edits.highlights),
+            "SDR Auto Style must cap exposure lower and/or apply stronger highlight recovery than HDR"
+        )
+        check(sdrResult.summary.contains("SDR 防過曝"), "SDR summary should mention SDR 防過曝, got: \(sdrResult.summary)")
+        check(hdrResult.summary.contains("HDR"), "HDR summary should mention HDR, got: \(hdrResult.summary)")
+
+        guard let renderedSDR = ImagePipeline.shared.renderCIImage(
+            from: brightHCURL,
+            edits: sdrResult.edits,
+            maxLongEdge: 256,
+            hdrEnabled: false
+        ) else {
+            check(false, "renderCIImage returned nil for SDR-recommended edits")
+            return
+        }
+
+        let rw = Int(renderedSDR.extent.width.rounded())
+        let rh = Int(renderedSDR.extent.height.rounded())
+        var outBytes = [UInt8](repeating: 0, count: rw * rh * 4)
+        outBytes.withUnsafeMutableBytes { buf in
+            ctx.render(
+                renderedSDR,
+                toBitmap: buf.baseAddress!,
+                rowBytes: rw * 4,
+                bounds: CGRect(x: 0, y: 0, width: rw, height: rh),
+                format: .RGBA8,
+                colorSpace: srgb
+            )
+        }
+
+        var lumas: [Double] = []
+        lumas.reserveCapacity(rw * rh)
+        for i in stride(from: 0, to: outBytes.count, by: 4) {
+            let r = Double(outBytes[i]) / 255.0
+            let g = Double(outBytes[i + 1]) / 255.0
+            let b = Double(outBytes[i + 2]) / 255.0
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            lumas.append(luma)
+        }
+        lumas.sort()
+        let p95Index = min(lumas.count - 1, Int(Double(lumas.count) * 0.95))
+        let renderedSDRP95 = lumas[p95Index]
+        print(String(format: "   Rendered SDR AI p95 luma: %.4f (limit < 0.96)", renderedSDRP95))
+        check(renderedSDRP95 < 0.96, "Rendered SDR p95 luma \(renderedSDRP95) exceeded clipping threshold 0.96")
+
+        let sdrLookResult = ImagePipeline.shared.applyAdaptiveMasterLook(
+            .natural,
+            from: brightHCURL,
+            currentEdits: baseEdits,
+            hdrEnabled: false
+        )
+        check(sdrLookResult.edits.exposure <= hdrResult.edits.exposure + 0.05, "applyAdaptiveMasterLook in SDR should respect SDR exposure cap")
+        print("   SDR-Aware Auto Style OK")
+    }
+
+    static func verifyCR3ImportFilterAndVicLearner(tempRoot: URL) throws {
+        // 24a. ImportExtensionFilter.cr3Only vs .allSupported vs nil
+        let filterSrcDir = tempRoot.appendingPathComponent("CR3FilterSrc", isDirectory: true)
+        let filterLibDir = tempRoot.appendingPathComponent("CR3FilterLib", isDirectory: true)
+        try FileManager.default.createDirectory(at: filterSrcDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: filterLibDir, withIntermediateDirectories: true)
+
+        let cr3File = filterSrcDir.appendingPathComponent("A.CR3")
+        let jpgFile = filterSrcDir.appendingPathComponent("B.JPG")
+        try Data("mock-cr3-payload".utf8).write(to: cr3File)
+        try Data("mock-jpg-payload".utf8).write(to: jpgFile)
+
+        let cr3OnlyCandidates = PhotoImporter.scanImportCandidates(
+            from: filterSrcDir,
+            libraryRoot: filterLibDir,
+            extensionFilter: .cr3Only
+        )
+        check(cr3OnlyCandidates.count == 1 && cr3OnlyCandidates[0].sourceURL.lastPathComponent == "A.CR3",
+              "Expected only A.CR3 under .cr3Only, got \(cr3OnlyCandidates.map { $0.sourceURL.lastPathComponent })")
+
+        let allSupportedCandidates = PhotoImporter.scanImportCandidates(
+            from: filterSrcDir,
+            libraryRoot: filterLibDir,
+            extensionFilter: .allSupported
+        )
+        let allNames = Set(allSupportedCandidates.map { $0.sourceURL.lastPathComponent })
+        check(allSupportedCandidates.count == 2 && allNames == ["A.CR3", "B.JPG"],
+              "Expected A.CR3 and B.JPG under .allSupported, got \(allNames)")
+
+        let defaultNilCandidates = PhotoImporter.scanImportCandidates(
+            from: filterSrcDir,
+            libraryRoot: filterLibDir,
+            allowedExtensions: nil
+        )
+        check(defaultNilCandidates.count == 2,
+              "Expected 2 candidates when allowedExtensions is nil, got \(defaultNilCandidates.count)")
+        print("   ImportExtensionFilter (.cr3Only vs .allSupported vs nil) OK")
+
+        // 24b. VicPreferenceLearner EMA & persistence across reload
+        let learnerURL = tempRoot.appendingPathComponent("vic_learned_profile_test.json")
+        let learner = VicPreferenceLearner(storageURL: learnerURL)
+        check(learner.totalSamples == 0, "Fresh temp VicPreferenceLearner must start with 0 samples")
+
+        var baseline = EditParameters()
+        baseline.exposure = 0.2
+        baseline.temperatureShift = 0.0
+
+        var tweaked = baseline
+        tweaked.exposure += 0.4
+        tweaked.temperatureShift += 250.0
+
+        for _ in 0..<3 {
+            learner.recordUserAdjustment(from: baseline, to: tweaked, sceneBucket: "bright")
+        }
+
+        let bias = learner.learnedBias(for: "bright")
+        print(String(format: "   VicPreferenceLearner after 3 tweaks: samples=%d, exp=%+.3f, temp=%+.1f",
+                     bias.sampleCount, bias.exposure, bias.temperatureShift))
+        check(bias.sampleCount == 3, "Expected sampleCount == 3, got \(bias.sampleCount)")
+        check(bias.exposure > 0.10, "Expected positive exposure bias > 0.10, got \(bias.exposure)")
+        check(bias.temperatureShift > 50.0, "Expected positive temperatureShift bias > 50, got \(bias.temperatureShift)")
+
+        let reloadedLearner = VicPreferenceLearner(storageURL: learnerURL)
+        let reloadedBias = reloadedLearner.learnedBias(for: "bright")
+        check(reloadedBias == bias, "Reloaded VicPreferenceLearner bias must match persisted bias")
+
+        reloadedLearner.reset()
+        check(reloadedLearner.totalSamples == 0, "VicPreferenceLearner.reset() must clear totalSamples to 0")
+        print("   VicPreferenceLearner EMA, reload persistence & reset OK")
+    }
+
+    static func verifyTrashLifecycleAndBackwardCompat(tempRoot: URL) async throws {
+        // 25a. Backward-compatible PhotoAsset decoding without "isTrashed" / "trashedAt"
+        let sampleAsset = PhotoAsset(
+            relativePath: "2026/2026-12-12/LEGACY.CR3",
+            fileName: "LEGACY.CR3",
+            captureDate: Date()
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+
+        var legacyJSON = try JSONSerialization.jsonObject(with: encoder.encode(sampleAsset)) as! [String: Any]
+        legacyJSON.removeValue(forKey: "isTrashed")
+        legacyJSON.removeValue(forKey: "trashedAt")
+        let legacyData = try JSONSerialization.data(withJSONObject: legacyJSON)
+        let decodedLegacy = try decoder.decode(PhotoAsset.self, from: legacyData)
+        check(decodedLegacy.isTrashed == false && decodedLegacy.trashedAt == nil,
+              "Legacy PhotoAsset JSON without isTrashed must decode with isTrashed == false and trashedAt == nil")
+        print("   PhotoAsset backward-compatible Codable decoding OK")
+
+        // 25b. Trash lifecycle: upsert -> setTrashed(true) -> reopen -> restore -> setTrashed(true) -> permanentlyDeletePhotos
+        let trashLibDir = tempRoot.appendingPathComponent("TrashLifecycleLib", isDirectory: true)
+        let dayRelDir = "2026/2026-12-12"
+        let dayDir = trashLibDir.appendingPathComponent(dayRelDir, isDirectory: true)
+        try FileManager.default.createDirectory(at: dayDir, withIntermediateDirectories: true)
+
+        let dummyRelPath = "\(dayRelDir)/TRASH_TEST.jpg"
+        let dummyURL = trashLibDir.appendingPathComponent(dummyRelPath)
+        let dummyPayload = Data(repeating: 0xAB, count: 4096)
+        try dummyPayload.write(to: dummyURL)
+
+        let asset = PhotoAsset(
+            relativePath: dummyRelPath,
+            fileName: "TRASH_TEST.jpg",
+            captureDate: Date(),
+            width: 640,
+            height: 480
+        )
+
+        do {
+            let store = try CatalogStore(libraryRoot: trashLibDir)
+            try await store.upsertPhoto(asset)
+            try await store.setTrashed(ids: [asset.id], isTrashed: true)
+        }
+
+        // Reopen catalog and verify isTrashed == true persists
+        do {
+            let reopened = try CatalogStore(libraryRoot: trashLibDir)
+            let loaded = try await reopened.loadAllPhotos()
+            guard let trashedRow = loaded.first(where: { $0.id == asset.id }) else {
+                check(false, "Reopened catalog missing trashed asset")
+                return
+            }
+            check(trashedRow.isTrashed == true && trashedRow.trashedAt != nil,
+                  "setTrashed(true) must persist isTrashed == true and trashedAt != nil across reopen")
+
+            // Restore from trash
+            try await reopened.setTrashed(ids: [asset.id], isTrashed: false)
+        }
+
+        // Reopen catalog and verify restore persists, then trash and permanently delete
+        do {
+            let reopened2 = try CatalogStore(libraryRoot: trashLibDir)
+            let loaded2 = try await reopened2.loadAllPhotos()
+            guard let restoredRow = loaded2.first(where: { $0.id == asset.id }) else {
+                check(false, "Reopened catalog missing restored asset")
+                return
+            }
+            check(restoredRow.isTrashed == false && restoredRow.trashedAt == nil,
+                  "setTrashed(false) must persist isTrashed == false and trashedAt == nil across reopen")
+
+            try await reopened2.setTrashed(ids: [asset.id], isTrashed: true)
+            let reclaimedBytes = try await reopened2.permanentlyDeletePhotos(ids: [asset.id])
+            check(reclaimedBytes == Int64(dummyPayload.count),
+                  "permanentlyDeletePhotos must return reclaimedBytes == \(dummyPayload.count) (got \(reclaimedBytes))")
+            check(!FileManager.default.fileExists(atPath: dummyURL.path),
+                  "permanentlyDeletePhotos must remove the original file on disk")
+            let sidecarURL = await reopened2.metadataDirectory.appendingPathComponent("\(asset.id.uuidString).json")
+            check(!FileManager.default.fileExists(atPath: sidecarURL.path),
+                  "permanentlyDeletePhotos must remove the metadata sidecar JSON")
+        }
+
+        // Final reopen: verify SQLite row is deleted
+        let finalStore = try CatalogStore(libraryRoot: trashLibDir)
+        let finalPhotos = try await finalStore.loadAllPhotos()
+        check(!finalPhotos.contains(where: { $0.id == asset.id }),
+              "permanentlyDeletePhotos must delete the row from SQLite")
+        print("   Trash lifecycle (trash -> reopen -> restore -> permanentlyDeletePhotos) OK")
+    }
+
+    static func verifySAM2ObjectMaskAndRegistry() throws {
+        // 26a. MaskKind.samObject round-trips through Codable MaskLayerConfig & EditParameters
+        let samLayer = MaskLayerConfig(
+            name: "物件 1",
+            kind: .samObject,
+            maskFileName: "sam_object_1.png",
+            feather: 10.0,
+            invert: false,
+            tone: LocalToneParameters(exposure: 0.45, saturation: 0.15)
+        )
+        var edits = EditParameters()
+        edits.maskLayers.append(samLayer)
+
+        let encoded = try JSONEncoder().encode(edits)
+        let decoded = try JSONDecoder().decode(EditParameters.self, from: encoded)
+        check(decoded.maskLayers.count == 1, "EditParameters must preserve 1 maskLayer after Codable round-trip")
+        if let decodedLayer = decoded.maskLayers.first {
+            check(decodedLayer.id == samLayer.id, "MaskLayerConfig.id must round-trip")
+            check(decodedLayer.kind == .samObject, "MaskKind.samObject must round-trip through Codable")
+            check(decodedLayer.name == "物件 1", "MaskLayerConfig.name must round-trip")
+            check(decodedLayer.maskFileName == "sam_object_1.png", "MaskLayerConfig.maskFileName must round-trip")
+            check(abs(decodedLayer.tone.exposure - 0.45) < 1e-6, "MaskLayerConfig.tone.exposure must round-trip")
+        }
+
+        // 26b. ModelRegistry.model(for: "coreml-sam2.1-tiny") lists all required SAM 2.1 sub-packages
+        guard let samSpec = ModelRegistry.model(for: "coreml-sam2.1-tiny") else {
+            check(false, "ModelRegistry.model(for: \"coreml-sam2.1-tiny\") must exist")
+            return
+        }
+        check(samSpec.fileName == "SAM2.1Tiny.mlpackage",
+              "coreml-sam2.1-tiny primary fileName must reuse SAM2.1Tiny.mlpackage")
+        check(samSpec.repoDirectoryPath == "SAM2_1TinyImageEncoderFLOAT16.mlpackage",
+              "coreml-sam2.1-tiny repoDirectoryPath must point to SAM2_1TinyImageEncoderFLOAT16.mlpackage")
+        check(samSpec.additionalDirectoryPaths.contains("SAM2_1TinyPromptEncoderFLOAT16.mlpackage"),
+              "coreml-sam2.1-tiny additionalDirectoryPaths must include SAM2_1TinyPromptEncoderFLOAT16.mlpackage")
+        check(samSpec.additionalDirectoryPaths.contains("SAM2_1TinyMaskDecoderFLOAT16.mlpackage"),
+              "coreml-sam2.1-tiny additionalDirectoryPaths must include SAM2_1TinyMaskDecoderFLOAT16.mlpackage")
+        print("   MaskKind.samObject Codable & coreml-sam2.1-tiny 3-package registry OK")
+    }
+
+    static func verifyIdempotentAutoToneAndStyleTuning(tempRoot: URL) throws {
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+        let w = 256
+        let h = 256
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        for y in 0..<h {
+            for x in 0..<w {
+                let idx = (y * w + x) * 4
+                let base = UInt8(60 + ((x + y) % 45)) // ~0.24 - 0.41 sRGB mid-dark scene
+                pixels[idx] = base
+                pixels[idx + 1] = min(255, base + 10)
+                pixels[idx + 2] = min(255, base + 22)
+                pixels[idx + 3] = 255
+            }
+        }
+        let provider = CGDataProvider(data: Data(pixels) as CFData)!
+        let cgImg = CGImage(
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: w * 4,
+            space: srgb,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        )!
+        let imgURL = tempRoot.appendingPathComponent("step27_sample.jpg")
+        let ci = CIImage(cgImage: cgImg)
+        try ImagePipeline.shared.context.writeJPEGRepresentation(of: ci, to: imgURL, colorSpace: srgb, options: [:])
+
+        // 27a. Idempotent computeAutoTone (SDR & HDR)
+        let auto1 = ImagePipeline.shared.computeAutoTone(from: imgURL, baseEdits: EditParameters(), hdrEnabled: false)
+        let auto2 = ImagePipeline.shared.computeAutoTone(from: imgURL, baseEdits: auto1, hdrEnabled: false)
+        check(abs(auto1.exposure - auto2.exposure) < 1e-5,
+              "computeAutoTone SDR must be idempotent: exp1=\(auto1.exposure), exp2=\(auto2.exposure)")
+        check(abs(auto1.highlights - auto2.highlights) < 1e-5 && abs(auto1.shadows - auto2.shadows) < 1e-5,
+              "computeAutoTone SDR highlights/shadows must be idempotent")
+
+        let hdrAuto1 = ImagePipeline.shared.computeAutoTone(from: imgURL, baseEdits: EditParameters(), hdrEnabled: true)
+        let hdrAuto2 = ImagePipeline.shared.computeAutoTone(from: imgURL, baseEdits: hdrAuto1, hdrEnabled: true)
+        check(abs(hdrAuto1.exposure - hdrAuto2.exposure) < 1e-5,
+              "computeAutoTone HDR must be idempotent: exp1=\(hdrAuto1.exposure), exp2=\(hdrAuto2.exposure)")
+
+        // 27b. 強化 vs 現實 tuning and brightness
+        let enhanced = ImagePipeline.shared.computeAIRecommendedEdits(
+            from: imgURL,
+            currentEdits: EditParameters(),
+            hdrEnabled: false
+        ).edits
+        let natural = ImagePipeline.shared.applyAdaptiveMasterLook(
+            .natural,
+            from: imgURL,
+            currentEdits: EditParameters(),
+            hdrEnabled: false
+        ).edits
+
+        check(enhanced.vibrance > natural.vibrance,
+              "強化 vibrance (\(enhanced.vibrance)) must be higher than 現實 (\(natural.vibrance))")
+        check(enhanced.contrast < natural.contrast,
+              "強化 contrast (\(enhanced.contrast)) must be lower than 現實 (\(natural.contrast))")
+        check(enhanced.saturation < natural.saturation,
+              "強化 saturation (\(enhanced.saturation)) must be lower than 現實 (\(natural.saturation))")
+
+        let baseLuma = measureMeanLuma(url: imgURL, edits: EditParameters())
+        let enhancedLuma = measureMeanLuma(url: imgURL, edits: enhanced)
+        let naturalLuma = measureMeanLuma(url: imgURL, edits: natural)
+        check(enhancedLuma > baseLuma,
+              "強化 must brighten mid-dark scene (base=\(baseLuma), enhanced=\(enhancedLuma))")
+        check(naturalLuma > baseLuma,
+              "現實 must brighten mid-dark scene (base=\(baseLuma), natural=\(naturalLuma))")
+        print("   Idempotent Auto Light & 強化/現實 style tuning OK (exp1=\(auto1.exposure), exp2=\(auto2.exposure), enhLuma=\(String(format: "%.3f", enhancedLuma)), natLuma=\(String(format: "%.3f", naturalLuma)))")
     }
 }

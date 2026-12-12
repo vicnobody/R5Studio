@@ -68,6 +68,60 @@ public final class AppleSiliconAIEngine: @unchecked Sendable {
             && FileManager.default.fileExists(atPath: runnerScript.path)
     }
 
+    public var isGenerativeInpaintAvailable: Bool {
+        isLocalAIRunnerAvailable
+    }
+
+    public var isGenerativeOutpaintAvailable: Bool {
+        isLocalAIRunnerAvailable
+    }
+
+    public var isVicLUTAvailable: Bool {
+        VicLUTEngine.shared.isAvailable
+    }
+
+    public var isSuperResModelAvailable: Bool {
+        guard let spec = ModelRegistry.model(for: "realesrgan-x4-coreml") else {
+            return false
+        }
+        let primary = modelsDirectory.appendingPathComponent(spec.fileName)
+        if isNonEmptyDirectoryOrFile(at: primary) {
+            return true
+        }
+        if spec.fileName.hasSuffix(".mlpackage") {
+            let compiled = String(spec.fileName.dropLast(".mlpackage".count)) + ".mlmodelc"
+            let compiledURL = modelsDirectory.appendingPathComponent(compiled)
+            if isNonEmptyDirectoryOrFile(at: compiledURL) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func isNonEmptyDirectoryOrFile(at url: URL) -> Bool {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return false }
+        if !isDir.boolValue {
+            let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+            return size >= 1024
+        }
+        guard let enumerator = fm.enumerator(
+            at: url,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else { return false }
+        var totalSize: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            if values?.isRegularFile == true {
+                totalSize += Int64(values?.fileSize ?? 0)
+                if totalSize >= 1024 { return true }
+            }
+        }
+        return false
+    }
+
     public func clearCache() {
         resultCache.removeAllObjects()
     }
@@ -175,28 +229,63 @@ public final class AppleSiliconAIEngine: @unchecked Sendable {
         }.value
     }
 
-    // MARK: - 2. Generative Inpainting (LaMa big-lama.pt)
+    // MARK: - 2. Three-Tier Inpainting (Fast / Fine / Generative + Crop-and-Stitch)
 
-    /// Runs local LaMa generative inpainting on the masked region (white = remove, black = keep)
-    /// and composites the inpainted pixels back onto the original image with a soft edge.
+    /// Runs local inpainting on the masked region (white = remove, black = keep) using the
+    /// requested `InpaintTier`, with crop-and-stitch around the mask and a 10px feathered
+    /// Gaussian blend so pixels outside the mask remain 100% untouched.
     public func inpaint(
         image: CIImage,
         mask: CIImage,
-        maxDim: Int = 512,
+        tier: InpaintTier = .fine,
+        prompt: String = "",
+        seed: Int = 0,
+        maxDim: Int? = nil,
         cacheKey: String? = nil
     ) -> CIImage? {
         guard isLocalAIRunnerAvailable else { return nil }
         let ext = image.extent
         guard ext.width > 8, ext.height > 8 else { return nil }
 
+        let effectiveMaxDim = maxDim ?? (tier == .fast ? 512 : 1024)
+        let tierArg: String
+        switch tier {
+        case .fast: tierArg = "fast"
+        case .fine: tierArg = "fine"
+        case .generative: tierArg = "generative"
+        }
+
         let key = makeCacheKey(
             op: "inpaint",
             base: cacheKey,
-            params: ["\(maxDim)", "\(Int(ext.width))x\(Int(ext.height))"]
+            params: [
+                tierArg,
+                prompt,
+                "\(seed)",
+                "\(effectiveMaxDim)",
+                "\(Int(ext.width))x\(Int(ext.height))"
+            ]
         )
         if let cached = resultCache.object(forKey: key) {
             return alignOutput(cached, to: ext)
         }
+
+        if tier == .generative {
+            MLXModelLifecycle.shared.activateModelSync(MLXModelLifecycle.LargeModelID.fluxFill)
+        }
+
+        // Crop-and-stitch: isolate the mask bounding box + context padding when possible
+        let maskBounds = computeMaskBoundingBox(mask: mask, in: ext)
+        guard let maskBounds else {
+            return image
+        }
+        let pad = max(96.0, min(ext.width, ext.height) * 0.15)
+        let paddedCrop = maskBounds.insetBy(dx: -pad, dy: -pad).intersection(ext).integral
+        let useCrop = paddedCrop.width >= 32 && paddedCrop.height >= 32
+            && (paddedCrop.width * paddedCrop.height) < (ext.width * ext.height * 0.85)
+        let workExtent = useCrop ? paddedCrop : ext
+        let workImage = useCrop ? image.cropped(to: workExtent) : image
+        let workMask = mask.cropped(to: workExtent)
 
         let workDir = makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: workDir) }
@@ -205,29 +294,41 @@ public final class AppleSiliconAIEngine: @unchecked Sendable {
         let maskURL = workDir.appendingPathComponent("mask.png")
         let outputURL = workDir.appendingPathComponent("output.png")
 
-        guard writePNG(image, to: inputURL),
-              writePNG(mask.cropped(to: ext), to: maskURL) else {
+        guard writePNG(workImage, to: inputURL),
+              writePNG(workMask, to: maskURL) else {
             return nil
         }
 
-        let args = [
+        var args = [
             "inpaint",
             "--input", inputURL.path,
             "--mask", maskURL.path,
             "--output", outputURL.path,
-            "--max-dim", "\(maxDim)"
+            "--max-dim", "\(effectiveMaxDim)",
+            "--tier", tierArg
         ]
-        guard runRunner(arguments: args, timeoutSeconds: 60),
+        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedPrompt.isEmpty {
+            args.append(contentsOf: ["--prompt", trimmedPrompt])
+        }
+        if seed != 0 {
+            args.append(contentsOf: ["--seed", "\(seed)"])
+        }
+
+        let timeout: TimeInterval = (tier == .generative) ? 180 : 60
+        guard runRunner(arguments: args, timeoutSeconds: timeout),
               let inpaintedRaw = CIImage(contentsOf: outputURL) else {
             return nil
         }
 
-        let inpaintedAligned = alignOutput(inpaintedRaw, to: ext)
-        let featheredMask = mask
-            .cropped(to: ext)
+        let inpaintedAligned = alignOutput(inpaintedRaw, to: workExtent)
+
+        // 10px feathered Gaussian mask blend so pixels outside the mask stay 100% untouched
+        let featherRadius: Double = 10.0
+        let featheredMask = workMask
             .clampedToExtent()
-            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 1.5])
-            .cropped(to: ext)
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: featherRadius])
+            .cropped(to: workExtent)
 
         let blended = inpaintedAligned.applyingFilter("CIBlendWithMask", parameters: [
             kCIInputBackgroundImageKey: image,
@@ -236,6 +337,52 @@ public final class AppleSiliconAIEngine: @unchecked Sendable {
 
         resultCache.setObject(blended, forKey: key)
         return blended
+    }
+
+    private func computeMaskBoundingBox(mask: CIImage, in extent: CGRect) -> CGRect? {
+        let sampleW = min(256, max(16, Int(extent.width)))
+        let sampleH = min(256, max(16, Int(extent.height)))
+        let scaleX = CGFloat(sampleW) / extent.width
+        let scaleY = CGFloat(sampleH) / extent.height
+        let normalized = mask
+            .cropped(to: extent)
+            .transformed(by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY))
+            .transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+
+        var buffer = [UInt8](repeating: 0, count: sampleW * sampleH)
+        ciContext.render(
+            normalized,
+            toBitmap: &buffer,
+            rowBytes: sampleW,
+            bounds: CGRect(x: 0, y: 0, width: sampleW, height: sampleH),
+            format: .L8,
+            colorSpace: nil
+        )
+
+        var minX = sampleW
+        var minY = sampleH
+        var maxX = -1
+        var maxY = -1
+        for y in 0..<sampleH {
+            let rowOffset = y * sampleW
+            for x in 0..<sampleW {
+                if buffer[rowOffset + x] > 4 {
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
+                }
+            }
+        }
+
+        guard maxX >= minX, maxY >= minY else { return nil }
+        // Bitmap row 0 is top in CIContext.render? Map back conservatively
+        let rx = extent.minX + (CGFloat(minX) / CGFloat(sampleW)) * extent.width
+        let rw = (CGFloat(maxX - minX + 1) / CGFloat(sampleW)) * extent.width
+        // Flip Y for Core Image bottom-left origin
+        let ry = extent.minY + (CGFloat(sampleH - 1 - maxY) / CGFloat(sampleH)) * extent.height
+        let rh = (CGFloat(maxY - minY + 1) / CGFloat(sampleH)) * extent.height
+        return CGRect(x: rx, y: ry, width: rw, height: rh).intersection(extent)
     }
 
     // MARK: - 3. AI Denoise (SCUNet MPS)

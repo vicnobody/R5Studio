@@ -42,6 +42,17 @@ public struct ContentView: View {
             ToolbarItem(placement: .principal) {
                 HStack(spacing: 8) {
                     ToolbarStarFilterView(viewModel: viewModel)
+                    if viewModel.similarPhotoIDs != nil {
+                        Button {
+                            viewModel.clearSimilarFilter()
+                        } label: {
+                            Label(L("清除相似篩選", "Clear Similar"), systemImage: "xmark.circle.fill")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .tint(.accentColor)
+                    }
                     if viewModel.debugModeEnabled {
                         ToolbarPerfMonitorView()
                     }
@@ -125,6 +136,37 @@ public struct ContentView: View {
                 suffix,
                 mb
             ))
+        }
+        .alert(
+            L("確定要清空垃圾桶？", "Empty Trash?"),
+            isPresented: $viewModel.showEmptyTrashAlert
+        ) {
+            Button(
+                L("永久刪除 (\(viewModel.trashedPhotos.count) 張)", "Permanently Delete (\(viewModel.trashedPhotos.count))"),
+                role: .destructive
+            ) {
+                viewModel.emptyTrash()
+            }
+            Button(L("取消", "Cancel"), role: .cancel) {}
+        } message: {
+            Text(String(
+                format: L(
+                    "將永久刪除垃圾桶中的 %d 張照片與相關快取（約 %.1f MB），此操作無法復原。",
+                    "This will permanently delete %d photo(s) and related caches (about %.1f MB). This action cannot be undone."
+                ),
+                viewModel.trashedPhotos.count,
+                viewModel.trashedSizeMB
+            ))
+        }
+        .overlay {
+            if let modalTitle = viewModel.mlModalTaskTitle {
+                MLModelProgressModalOverlay(
+                    title: modalTitle,
+                    detail: viewModel.mlModalDetail,
+                    progress: viewModel.mlModalProgress,
+                    onCancel: { viewModel.cancelMLModalTask() }
+                )
+            }
         }
         .task {
             await viewModel.bootstrap()
@@ -258,29 +300,115 @@ public struct ContentView: View {
             Divider()
 
             List {
-                Section(L("拍攝日期 (~/Pictures/R5Studio)", "Capture Date (~/Pictures/R5Studio)")) {
+                Section {
                     Button {
-                        viewModel.selectedDateFolder = nil
+                        viewModel.selectDateScope(nil)
                     } label: {
                         HStack {
-                            Label(L("所有日期", "All Dates"), systemImage: "photo.on.rectangle")
+                            Label(L("全部 (所有日期)", "All Dates"), systemImage: "photo.on.rectangle")
                             Spacer()
-                            Text("\(viewModel.photos.count)")
+                            Text("\(viewModel.activePhotoCount)")
                                 .foregroundStyle(.secondary)
-                                .font(.caption)
+                                .font(.caption.monospacedDigit())
                         }
                     }
                     .buttonStyle(.plain)
-                    .fontWeight(viewModel.selectedDateFolder == nil ? .semibold : .regular)
+                    .fontWeight(!viewModel.viewingTrash && viewModel.selectedDateFolder == nil ? .semibold : .regular)
 
                     ForEach(viewModel.dateFolders, id: \.self) { dateStr in
                         Button {
-                            viewModel.selectedDateFolder = dateStr
+                            viewModel.selectDateScope(dateStr)
                         } label: {
-                            Label(dateStr, systemImage: "calendar")
+                            HStack {
+                                Label(dateStr, systemImage: "calendar")
+                                Spacer()
+                                Text("\(viewModel.datePhotoCounts[dateStr, default: 0])")
+                                    .foregroundStyle(.secondary)
+                                    .font(.caption.monospacedDigit())
+                            }
                         }
                         .buttonStyle(.plain)
-                        .fontWeight(viewModel.selectedDateFolder == dateStr ? .semibold : .regular)
+                        .fontWeight(!viewModel.viewingTrash && viewModel.selectedDateFolder == dateStr ? .semibold : .regular)
+                    }
+                } header: {
+                    HStack {
+                        Text(L("拍攝日期", "Capture Date"))
+                        Spacer()
+                        Text(viewModel.activeScopeLabel)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Section(L("垃圾桶", "Trash")) {
+                    Button {
+                        viewModel.enterTrashView()
+                    } label: {
+                        HStack {
+                            Label(
+                                L("垃圾桶", "Trash"),
+                                systemImage: viewModel.trashedPhotos.isEmpty ? "trash" : "trash.fill"
+                            )
+                            Spacer()
+                            if !viewModel.trashedPhotos.isEmpty {
+                                Text(String(format: "%d (%.1f MB)", viewModel.trashedPhotos.count, viewModel.trashedSizeMB))
+                                    .foregroundStyle(.secondary)
+                                    .font(.caption.monospacedDigit())
+                            } else {
+                                Text("0")
+                                    .foregroundStyle(.secondary)
+                                    .font(.caption.monospacedDigit())
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .fontWeight(viewModel.viewingTrash ? .semibold : .regular)
+
+                    if viewModel.viewingTrash || !viewModel.trashedPhotos.isEmpty {
+                        HStack(spacing: 6) {
+                            if viewModel.viewingTrash && !viewModel.selectedPhotoIDs.isEmpty {
+                                Button(L("復原所選", "Restore Selected")) {
+                                    viewModel.restoreFromTrash()
+                                }
+                                .controlSize(.small)
+                                .buttonStyle(.bordered)
+                            }
+                            if !viewModel.trashedPhotos.isEmpty {
+                                Button(L("清空垃圾桶", "Empty Trash"), role: .destructive) {
+                                    viewModel.showEmptyTrashAlert = true
+                                }
+                                .controlSize(.small)
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                    }
+                }
+
+                Section(L("相似照片與智慧篩選", "Similar Photos")) {
+                    HStack(spacing: 6) {
+                        Button {
+                            viewModel.findSimilarPhotos()
+                        } label: {
+                            Label(
+                                viewModel.isSearchingSimilar ? L("搜尋中...", "Searching...") : L("找相似", "Find Similar"),
+                                systemImage: "sparkles.rectangle.stack"
+                            )
+                            .font(.caption)
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.bordered)
+                        .disabled(viewModel.primaryPhoto == nil || viewModel.isSearchingSimilar)
+
+                        if viewModel.similarPhotoIDs != nil {
+                            Button {
+                                viewModel.clearSimilarFilter()
+                            } label: {
+                                Label(L("清除相似篩選", "Clear"), systemImage: "xmark.circle.fill")
+                                    .font(.caption)
+                            }
+                            .controlSize(.small)
+                            .buttonStyle(.borderedProminent)
+                        }
                     }
                 }
 
@@ -327,27 +455,27 @@ public struct ContentView: View {
             }
 
             if let progress = viewModel.importProgress {
-                ProgressView(
-                    value: Double(progress.processedFiles),
-                    total: Double(max(1, progress.totalFiles))
-                ) {
-                    Text("匯入中：\(progress.currentFileName) (\(progress.processedFiles)/\(progress.totalFiles))")
-                        .font(.caption)
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
-                .background(.bar)
-            }
-
-            if viewModel.isRunningAITask, let aiProgress = viewModel.aiProgress {
-                ProgressView(value: aiProgress, total: 1.0) {
-                    HStack {
-                        Text(viewModel.aiTaskLabel ?? "AI 運算中...")
-                        Spacer()
-                        Text("\(Int(aiProgress * 100))%")
-                            .monospacedDigit()
+                HStack(spacing: 12) {
+                    ProgressView(
+                        value: Double(progress.processedFiles),
+                        total: Double(max(1, progress.totalFiles))
+                    ) {
+                        HStack(spacing: 6) {
+                            Text("匯入中：\(progress.currentFileName) (\(progress.processedFiles)/\(progress.totalFiles))")
+                                .font(.caption)
+                            if let eta = progress.estimatedRemainingSeconds, eta >= 0.5 {
+                                Text("· \(Self.formatImportETA(eta))")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                     }
-                    .font(.caption)
+
+                    Button("取消") {
+                        viewModel.cancelImport()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
@@ -356,7 +484,9 @@ public struct ContentView: View {
 
             // Main Viewer
             ZStack {
-                Color.black.opacity(0.92)
+                (viewModel.hdrPreviewEnabled
+                    ? Color.black
+                    : Color(red: 0.14, green: 0.14, blue: 0.15))
 
                 if viewModel.showReferenceSplit {
                     HSplitView {
@@ -366,6 +496,11 @@ public struct ContentView: View {
                 } else {
                     activePhotoPane
                 }
+            }
+            .overlay(alignment: .topTrailing) {
+                AIProgressCapsuleView(viewModel: viewModel)
+                    .padding(.top, 12)
+                    .padding(.trailing, 14)
             }
             .overlay(alignment: .bottom) {
                 ToastHUDView(message: viewModel.toastMessage, icon: viewModel.toastIcon)
@@ -461,6 +596,26 @@ public struct ContentView: View {
                                 .fixedSize()
                         }
 
+                        if let score = viewModel.faceQualityScores[photo.id] {
+                            let pct = Int((score * 100).rounded())
+                            Text(String(format: "%@ %d%%", L("對焦", "Focus"), pct))
+                                .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background((score >= 0.7 ? Color.green : Color.orange).opacity(0.85), in: Capsule())
+                                .fixedSize()
+                                .help(L("ANE 人臉對焦品質評分", "ANE Face Focus Quality Score"))
+                        } else {
+                            Button(L("對焦評分", "Focus Score")) {
+                                viewModel.evaluatePrimaryFaceFocusQuality()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .fixedSize()
+                            .help(L("使用 Apple Neural Engine 評估人臉對焦品質", "Evaluate Face Focus Quality with Apple Neural Engine"))
+                        }
+
                         let trimmedCaption = photo.caption.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !trimmedCaption.isEmpty {
                             Text("·")
@@ -540,6 +695,7 @@ public struct ContentView: View {
                     ),
                     cropAspectRatio: viewModel.primaryPhoto?.edits.cropAspectRatio ?? .free,
                     activeAITool: viewModel.activeAITool,
+                    activeMaskOverlay: viewModel.activeMaskOverlayCIImage,
                     aiMaskBrushSize: viewModel.aiMaskBrushSize,
                     aiMaskStrokes: $viewModel.aiMaskStrokes,
                     aiMaskBox: $viewModel.aiMaskBox,
@@ -566,7 +722,20 @@ public struct ContentView: View {
                             viewModel.displayedPhotoWidth = width
                         }
                     },
-                    rotationDegrees: viewModel.primaryPhoto?.edits.rotationDegrees ?? 0.0
+                    rotationDegrees: viewModel.primaryPhoto?.edits.rotationDegrees ?? 0.0,
+                    isPickingFocusPoint: viewModel.isPickingFocusPoint,
+                    focusPoint: viewModel.primaryPhoto.map { CGPoint(x: $0.edits.lensBlur.focusX, y: $0.edits.lensBlur.focusY) },
+                    onPickFocusPoint: { viewModel.pickFocusPoint(at: $0) },
+                    isSelectingSAMObject: viewModel.isSelectingSAMObject,
+                    onSAMSelectPoint: { pt in
+                        viewModel.selectSAMObject(points: [(point: pt, label: 1)], box: nil)
+                    },
+                    onSAMSelectBox: { rect in
+                        viewModel.selectSAMObject(points: [], box: rect)
+                    },
+                    onCancelSAMSelection: {
+                        viewModel.isSelectingSAMObject = false
+                    }
                 )
             } else if viewModel.photos.isEmpty {
                 VStack(spacing: 12) {
@@ -576,7 +745,7 @@ public struct ContentView: View {
                     Text("插入記憶卡或選擇資料夾匯入 Canon R5 RAW")
                         .foregroundStyle(.secondary)
                 }
-            } else {
+            } else if viewModel.primaryPhoto != nil {
                 ProgressView()
             }
         }
@@ -629,7 +798,8 @@ public struct ContentView: View {
                                 isPrimary: viewModel.primaryPhotoID == photo.id,
                                 isReference: viewModel.referencePhotoID == photo.id,
                                 hasToneColorStyle: categories.toneColorStyle,
-                                hasGeometryCrop: categories.geometryCrop
+                                hasGeometryCrop: categories.geometryCrop,
+                                focusScore: viewModel.faceQualityScores[photo.id]
                             )
                             .id(photo.id)
                             .overlay {
@@ -646,24 +816,40 @@ public struct ContentView: View {
                                 )
                             }
                             .contextMenu {
-                                Button(L("匯出所選照片...", "Export Selected...")) {
-                                    if !viewModel.selectedPhotoIDs.contains(photo.id) {
-                                        viewModel.selectSinglePhoto(photo.id)
+                                if viewModel.viewingTrash {
+                                    Button(L("復原照片", "Restore Photo")) {
+                                        viewModel.restoreFromTrash(targetID: photo.id)
                                     }
-                                    viewModel.showExportSheet = true
-                                }
-                                Divider()
-                                Button(L("快速匯出 HDR JPEG...", "Quick Export HDR JPEG...")) {
-                                    if !viewModel.selectedPhotoIDs.contains(photo.id) {
-                                        viewModel.selectSinglePhoto(photo.id)
+                                    if !viewModel.trashedPhotos.isEmpty {
+                                        Divider()
+                                        Button(L("清空垃圾桶...", "Empty Trash..."), role: .destructive) {
+                                            viewModel.showEmptyTrashAlert = true
+                                        }
                                     }
-                                    viewModel.quickExport(format: .hdrJPEG)
-                                }
-                                Button(L("快速匯出 SDR JPEG...", "Quick Export SDR JPEG...")) {
-                                    if !viewModel.selectedPhotoIDs.contains(photo.id) {
-                                        viewModel.selectSinglePhoto(photo.id)
+                                } else {
+                                    Button(L("匯出所選照片...", "Export Selected...")) {
+                                        if !viewModel.selectedPhotoIDs.contains(photo.id) {
+                                            viewModel.selectSinglePhoto(photo.id)
+                                        }
+                                        viewModel.showExportSheet = true
                                     }
-                                    viewModel.quickExport(format: .sdrJPEG)
+                                    Divider()
+                                    Button(L("快速匯出 HDR JPEG...", "Quick Export HDR JPEG...")) {
+                                        if !viewModel.selectedPhotoIDs.contains(photo.id) {
+                                            viewModel.selectSinglePhoto(photo.id)
+                                        }
+                                        viewModel.quickExport(format: .hdrJPEG)
+                                    }
+                                    Button(L("快速匯出 SDR JPEG...", "Quick Export SDR JPEG...")) {
+                                        if !viewModel.selectedPhotoIDs.contains(photo.id) {
+                                            viewModel.selectSinglePhoto(photo.id)
+                                        }
+                                        viewModel.quickExport(format: .sdrJPEG)
+                                    }
+                                    Divider()
+                                    Button(L("移至垃圾桶 (⌫)", "Move to Trash (⌫)"), role: .destructive) {
+                                        viewModel.moveToTrash(targetID: photo.id)
+                                    }
                                 }
                             }
                         }
@@ -712,6 +898,16 @@ public struct ContentView: View {
             .appendingPathComponent("thumbnails", isDirectory: true)
             .appendingPathComponent("\(photo.id.uuidString).jpg")
     }
+
+    private static func formatImportETA(_ seconds: Double) -> String {
+        let total = max(1, Int(seconds.rounded()))
+        if total < 60 {
+            return "預估剩餘 \(total) 秒"
+        }
+        let mins = total / 60
+        let secs = total % 60
+        return secs > 0 ? "預估剩餘 \(mins) 分 \(secs) 秒" : "預估剩餘 \(mins) 分"
+    }
 }
 
 // MARK: - Floating Active AI Tool Strip (triggered from top "AI 工具" menu)
@@ -736,6 +932,30 @@ struct ActiveAIToolStrip: View {
             switch viewModel.activeAITool {
             case .inpaint:
                 HStack(spacing: 8) {
+                    Picker("", selection: $viewModel.selectedInpaintTier) {
+                        ForEach(InpaintTier.allCases) { tier in
+                            Text(tier.rawValue).tag(tier)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 168)
+                    .controlSize(.mini)
+
+                    if viewModel.selectedInpaintTier == .generative {
+                        TextField("提示詞（選填）", text: $viewModel.inpaintPrompt)
+                            .textFieldStyle(.roundedBorder)
+                            .controlSize(.mini)
+                            .frame(width: 130)
+
+                        Button {
+                            viewModel.rerollInpaintSeed()
+                        } label: {
+                            Label("換一張", systemImage: "dice")
+                        }
+                        .controlSize(.mini)
+                        .buttonStyle(.bordered)
+                    }
+
                     Text("筆刷 \(Int(viewModel.aiMaskBrushSize))px")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
@@ -747,7 +967,7 @@ struct ActiveAIToolStrip: View {
                         in: 8...80,
                         step: 2
                     )
-                    .frame(width: 90)
+                    .frame(width: 80)
                     .controlSize(.mini)
 
                     Button("NPU 偵測人物") { viewModel.detectPersonWithNPU() }
@@ -757,10 +977,30 @@ struct ActiveAIToolStrip: View {
                         viewModel.aiMaskBox = nil
                     }
                     .controlSize(.mini)
-                    Button("預覽移除") { viewModel.applyAIInpaint() }
-                        .controlSize(.mini)
-                        .buttonStyle(.borderedProminent)
-                        .disabled((viewModel.aiMaskStrokes.isEmpty && viewModel.aiMaskBox == nil) || viewModel.isRunningAITask)
+                    Button {
+                        viewModel.applyAIInpaint()
+                    } label: {
+                        HStack(spacing: 4) {
+                            if !viewModel.isGenerativeInpaintAvailable {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.orange)
+                            }
+                            Text("預覽移除")
+                        }
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.borderedProminent)
+                    .opacity(viewModel.isGenerativeInpaintAvailable ? 1.0 : 0.6)
+                    .disabled(
+                        !viewModel.isGenerativeInpaintAvailable
+                            || (viewModel.aiMaskStrokes.isEmpty && viewModel.aiMaskBox == nil)
+                            || viewModel.isRunningAITask
+                    )
+                    .help(
+                        viewModel.isGenerativeInpaintAvailable
+                            ? "使用本機生成式模型移除選取區域"
+                            : "無法啟動：尚未安裝本機生成式推論環境 (.venv/r5_ai_runner.py) 與 LaMa/RealisticVision 模型。目前僅 ANE 主體遮罩與 Core ML 景深/超解析可直接執行。"
+                    )
                 }
 
             case .denoise:
@@ -781,30 +1021,26 @@ struct ActiveAIToolStrip: View {
                 }
 
             case .outpaint:
-                Button("預覽 AI 擴圖 (+12%)") { viewModel.applyAIOutpaint() }
-                    .controlSize(.mini)
-                    .buttonStyle(.bordered)
-                    .disabled(viewModel.isRunningAITask || viewModel.primaryPhoto == nil)
-
-            case .styleTransfer:
-                HStack(spacing: 8) {
-                    Picker("風格", selection: $viewModel.selectedAIStyleLook) {
-                        ForEach(MasterLook.allCases) { look in
-                            Text(look.rawValue).tag(look)
+                Button {
+                    viewModel.applyAIOutpaint()
+                } label: {
+                    HStack(spacing: 4) {
+                        if !viewModel.isGenerativeOutpaintAvailable {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
                         }
+                        Text("預覽 AI 擴圖 (+12%)")
                     }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .controlSize(.mini)
-                    .frame(width: 120)
-                    .onChange(of: viewModel.selectedAIStyleLook) { _, _ in
-                        viewModel.applyAIStyleTransfer()
-                    }
-                    Button("預覽風格") { viewModel.applyAIStyleTransfer() }
-                        .controlSize(.mini)
-                        .buttonStyle(.bordered)
-                        .disabled(viewModel.isRunningAITask || viewModel.primaryPhoto == nil)
                 }
+                .controlSize(.mini)
+                .buttonStyle(.bordered)
+                .opacity(viewModel.isGenerativeOutpaintAvailable ? 1.0 : 0.6)
+                .disabled(!viewModel.isGenerativeOutpaintAvailable || viewModel.isRunningAITask || viewModel.primaryPhoto == nil)
+                .help(
+                    viewModel.isGenerativeOutpaintAvailable
+                        ? "使用 LaMa 生成式模型擴展畫面邊界"
+                        : "無法啟動：尚未安裝本機生成式推論環境 (.venv/r5_ai_runner.py) 與 LaMa/RealisticVision 模型。目前僅 ANE 主體遮罩與 Core ML 景深/超解析可直接執行。"
+                )
 
             case .colorMatch:
                 HStack(spacing: 8) {
@@ -893,8 +1129,122 @@ struct ActiveAIToolStrip: View {
         case .inpaint: return "eraser"
         case .denoise: return "sparkles"
         case .outpaint: return "arrow.up.left.and.arrow.down.right"
-        case .styleTransfer: return "paintpalette"
         case .colorMatch: return "eyedropper.halffull"
+        }
+    }
+}
+
+struct MLModelProgressModalOverlay: View {
+    let title: String
+    let detail: String?
+    let progress: Double?
+    let onCancel: () -> Void
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.45)
+                .ignoresSafeArea()
+
+            VStack(spacing: 14) {
+                HStack(spacing: 10) {
+                    Image(systemName: "cpu.fill")
+                        .font(.title2)
+                        .foregroundStyle(Color.accentColor)
+                    Text(title)
+                        .font(.headline)
+                        .lineLimit(2)
+                }
+
+                if let detail, !detail.isEmpty {
+                    Text(detail)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+
+                if let progress {
+                    let clamped = min(max(progress, 0.0), 1.0)
+                    VStack(spacing: 4) {
+                        ProgressView(value: clamped, total: 1.0)
+                            .progressViewStyle(.linear)
+                        Text("\(Int((clamped * 100).rounded()))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    ProgressView()
+                        .progressViewStyle(.linear)
+                }
+
+                Text("請稍候，正在使用 Apple Silicon 模型運算...")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Button("取消") {
+                    onCancel()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            .padding(24)
+            .frame(width: 380)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .shadow(color: .black.opacity(0.28), radius: 20, x: 0, y: 8)
+        }
+        .transition(.opacity)
+    }
+}
+
+struct AIProgressCapsuleView: View {
+    @Bindable var viewModel: LibraryViewModel
+
+    private var activeLabel: String? {
+        if viewModel.isRunningAITask {
+            return viewModel.aiTaskLabel ?? L("AI 運算中...", "Running AI...")
+        }
+        if viewModel.isGeneratingMask {
+            return L("NPU 遮罩分割中...", "Segmenting Mask...")
+        }
+        if viewModel.isIndexingSimilar {
+            return L("ANE 相似特徵索引中...", "Indexing Similar Photos...")
+        }
+        return nil
+    }
+
+    private var activeProgress: Double? {
+        if viewModel.isRunningAITask {
+            return viewModel.aiProgress
+        }
+        if viewModel.isIndexingSimilar {
+            return viewModel.similarSearchProgress
+        }
+        return nil
+    }
+
+    var body: some View {
+        if let label = activeLabel {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(label)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                if let progress = activeProgress {
+                    Text("\(Int(progress * 100))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
+            )
+            .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
+            .transition(.opacity.combined(with: .scale(scale: 0.94)))
+            .allowsHitTesting(false)
         }
     }
 }
@@ -941,6 +1291,7 @@ struct FilmstripCell: View {
     let isReference: Bool
     let hasToneColorStyle: Bool
     let hasGeometryCrop: Bool
+    var focusScore: Double? = nil
 
     var body: some View {
         VStack(spacing: 4) {
@@ -1001,6 +1352,19 @@ struct FilmstripCell: View {
                     .padding(4)
                 }
             }
+            .overlay(alignment: .bottomTrailing) {
+                if let score = focusScore {
+                    let pct = Int((score * 100).rounded())
+                    Text(String(format: "%@ %d%%", L("對焦", "Focus"), pct))
+                        .font(.system(size: 8.5, weight: .bold).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 2)
+                        .background((score >= 0.7 ? Color.green : Color.orange).opacity(0.9), in: Capsule())
+                        .shadow(color: .black.opacity(0.45), radius: 1.5, x: 0, y: 1)
+                        .padding(4)
+                }
+            }
             .clipShape(RoundedRectangle(cornerRadius: 5))
             .overlay(
                 RoundedRectangle(cornerRadius: 5)
@@ -1050,7 +1414,7 @@ struct ToolbarStarFilterView: View {
                 .frame(height: 11)
                 .padding(.horizontal, 2)
 
-            Text("\(viewModel.filteredPhotos.count)/\(viewModel.photos.count)")
+            Text("\(viewModel.activeScopeLabel) · \(viewModel.filteredPhotos.count)/\(viewModel.viewingTrash ? viewModel.trashedPhotos.count : viewModel.activePhotoCount)")
                 .font(.system(size: 10, weight: .medium, design: .monospaced))
                 .foregroundStyle(.secondary)
                 .padding(.trailing, 2)
@@ -1062,7 +1426,7 @@ struct ToolbarStarFilterView: View {
             Capsule()
                 .stroke(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.6)
         )
-        .help(L("依星等篩選照片（顯示 \(viewModel.filteredPhotos.count) / \(viewModel.photos.count) 張）", "Filter photos by star rating (showing \(viewModel.filteredPhotos.count) / \(viewModel.photos.count))"))
+        .help(L("依星等篩選照片（範圍：\(viewModel.activeScopeLabel)，顯示 \(viewModel.filteredPhotos.count) / \(viewModel.viewingTrash ? viewModel.trashedPhotos.count : viewModel.activePhotoCount) 張）", "Filter photos by star rating (scope: \(viewModel.activeScopeLabel), showing \(viewModel.filteredPhotos.count) / \(viewModel.viewingTrash ? viewModel.trashedPhotos.count : viewModel.activePhotoCount))"))
     }
 }
 

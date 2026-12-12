@@ -1,5 +1,39 @@
 import AppKit
+import ImageIO
 import SwiftUI
+
+private final class ImportThumbnailCache: @unchecked Sendable {
+    static let shared = ImportThumbnailCache()
+    private let cache: NSCache<NSURL, NSImage> = {
+        let c = NSCache<NSURL, NSImage>()
+        c.countLimit = 600
+        return c
+    }()
+
+    func thumbnail(for url: URL, maxPixelSize: Int = 320) -> NSImage? {
+        let key = url as NSURL
+        if let cached = cache.object(forKey: key) {
+            return cached
+        }
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
+            return nil
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: false,
+            kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCache: false
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        let image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        cache.setObject(image, forKey: key)
+        return image
+    }
+}
 
 struct ImportSheetView: View {
     @Environment(\.dismiss) private var dismiss
@@ -8,6 +42,7 @@ struct ImportSheetView: View {
     @State private var skipExisting: Bool = true
     @State private var hideExisting: Bool = false
     @State private var autoApplyVicStyle: Bool = false
+    @State private var extensionFilter: ImportExtensionFilter = .cr3Only
 
     private let columns = [
         GridItem(.adaptive(minimum: 148, maximum: 170), spacing: 12)
@@ -24,6 +59,20 @@ struct ImportSheetView: View {
 
     private var selectedCount: Int {
         viewModel.importCandidates.filter { $0.isSelected && !(skipExisting && $0.alreadyExists) }.count
+    }
+
+    private var estimatedImportTimeText: String? {
+        let selected = viewModel.importCandidates.filter { $0.isSelected && !(skipExisting && $0.alreadyExists) }
+        guard !selected.isEmpty else { return nil }
+        let totalMB = Double(selected.reduce(UInt64(0)) { $0 + $1.fileSize }) / (1024.0 * 1024.0)
+        // Estimate ~120 MB/s copy + ~0.18s per-file EXIF/thumbnail overhead across concurrent workers
+        let seconds = max(1, Int((totalMB / 120.0 + Double(selected.count) * 0.18).rounded()))
+        if seconds < 60 {
+            return "預估匯入時間：約 \(seconds) 秒"
+        }
+        let mins = seconds / 60
+        let secs = seconds % 60
+        return secs > 0 ? "預估匯入時間：約 \(mins) 分 \(secs) 秒" : "預估匯入時間：約 \(mins) 分"
     }
 
     private var newCount: Int {
@@ -62,13 +111,21 @@ struct ImportSheetView: View {
                     }
                 }
                 Spacer()
-                Button("重新偵測") {
-                    if let src = viewModel.importSourceURL {
-                        viewModel.prepareImport(from: src)
+                Picker("格式過濾", selection: $extensionFilter) {
+                    ForEach(ImportExtensionFilter.allCases) { filter in
+                        Text(filter.rawValue).tag(filter)
                     }
                 }
+                .pickerStyle(.menu)
                 .controlSize(.small)
+                .frame(width: 200)
                 .disabled(viewModel.isScanningImport)
+
+                Button("重新偵測") {
+                    viewModel.rescanImport(extensionFilter: extensionFilter)
+                }
+                .controlSize(.small)
+                .disabled(viewModel.isScanningImport || viewModel.importSourceURL == nil)
             }
             .padding(16)
 
@@ -134,7 +191,9 @@ struct ImportSheetView: View {
                 ContentUnavailableView(
                     "找不到支援的照片",
                     systemImage: "photo.badge.exclamationmark",
-                    description: Text("支援 Canon CR3 / CR2 / DNG / JPG / HEIF / PNG / TIFF")
+                    description: Text(extensionFilter == .cr3Only
+                        ? "目前僅載入 .CR3 檔案，可切換上方「格式過濾」檢視所有 RAW 或全部支援格式"
+                        : "支援 Canon CR3 / CR2 / DNG / JPG / HEIF / PNG / TIFF")
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -155,9 +214,16 @@ struct ImportSheetView: View {
 
             // Footer
             HStack {
-                Text("已勾選 \(selectedCount) 張準備匯入至 ~/Pictures/R5Studio")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("已勾選 \(selectedCount) 張準備匯入至 ~/Pictures/R5Studio")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if let etaText = estimatedImportTimeText {
+                        Text(etaText)
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
                 Spacer()
                 Button("取消") {
                     dismiss()
@@ -174,6 +240,14 @@ struct ImportSheetView: View {
             .padding(16)
         }
         .frame(width: 780, height: 560)
+        .onAppear {
+            if viewModel.importExtensionFilter != extensionFilter {
+                viewModel.rescanImport(extensionFilter: extensionFilter)
+            }
+        }
+        .onChange(of: extensionFilter) { _, newValue in
+            viewModel.rescanImport(extensionFilter: newValue)
+        }
     }
 }
 
@@ -182,6 +256,7 @@ struct ImportCandidateCell: View {
     let skipExisting: Bool
 
     @State private var thumbnail: NSImage?
+    @State private var didLoadThumbnail: Bool = false
 
     var body: some View {
         let isDimmed = candidate.alreadyExists && skipExisting
@@ -193,6 +268,13 @@ struct ImportCandidateCell: View {
                         Image(nsImage: thumbnail)
                             .resizable()
                             .scaledToFill()
+                    } else if didLoadThumbnail {
+                        Rectangle()
+                            .fill(Color.gray.opacity(0.2))
+                            .overlay {
+                                Image(systemName: "photo")
+                                    .foregroundStyle(.secondary)
+                            }
                     } else {
                         Rectangle()
                             .fill(Color.gray.opacity(0.2))
@@ -250,9 +332,10 @@ struct ImportCandidateCell: View {
         .task(id: candidate.sourceURL) {
             let url = candidate.sourceURL
             let img = await Task.detached(priority: .utility) {
-                PhotoImporter.loadFastPreviewThumbnail(from: url, maxPixelSize: 280)
+                ImportThumbnailCache.shared.thumbnail(for: url, maxPixelSize: 320)
             }.value
             self.thumbnail = img
+            self.didLoadThumbnail = true
         }
     }
 }

@@ -13,10 +13,9 @@ public struct EditHistoryEntry: Identifiable, Sendable {
 
 public enum AIToolMode: String, CaseIterable, Identifiable, Sendable {
     case none = "未啟用"
-    case denoise = "AI 降噪"
+    case denoise = "GPU 降噪"
     case inpaint = "AI 去人物 / 移除"
     case outpaint = "AI 擴圖"
-    case styleTransfer = "AI 風格轉換"
     case colorMatch = "參考照片色彩匹配"
 
     public var id: String { rawValue }
@@ -41,6 +40,8 @@ public final class ThumbnailMemoryCache: @unchecked Sendable {
 @MainActor
 @Observable
 public final class LibraryViewModel {
+    private static let lastPrimaryPhotoDefaultsKey = "R5Studio.LastPrimaryPhotoID"
+
     public var catalog: CatalogStore?
     public var libraryRoot: URL = CatalogStore.defaultLibraryRoot
     public var photos: [PhotoAsset] = []
@@ -64,10 +65,21 @@ public final class LibraryViewModel {
             }
         }
     }
+    public var viewingTrash: Bool = false {
+        didSet {
+            if oldValue != viewingTrash {
+                rebuildPhotoCollections()
+            }
+        }
+    }
+    public var showEmptyTrashAlert: Bool = false
 
     // Cached filter/sidebar collections (avoid re-evaluating filmstrip & DateFormatter on every slider tick)
     public private(set) var dateFolders: [String] = []
+    public private(set) var datePhotoCounts: [String: Int] = [:]
     public private(set) var filteredPhotos: [PhotoAsset] = []
+    public private(set) var trashedPhotos: [PhotoAsset] = []
+    public private(set) var activePhotoCount: Int = 0
     private var activePrimaryPhoto: PhotoAsset?
     public var activeStyleButtonID: String = "none"
 
@@ -123,8 +135,99 @@ public final class LibraryViewModel {
     public var isRunningAITask: Bool = false
     public var aiProgress: Double? = nil
     public var aiTaskLabel: String? = nil
+    public var selectedInpaintTier: InpaintTier = .fine
+    public var inpaintPrompt: String = ""
+    public var inpaintSeed: Int = 0
+
+    // Similar Photo Search (Vision ANE FeaturePrint)
+    public var similarPhotoIDs: [UUID]? = nil
+    public var isSearchingSimilar: Bool = false
+    public var isIndexingSimilar: Bool = false
+    public var similarSearchProgress: Double? = nil
 
     public var hasStagedAIEdits: Bool { stagedAIEdits != nil }
+
+    // Vision Local Masks & ANE Focus Quality
+    public var selectedMaskID: UUID? = nil
+    public var showMaskOverlay: Bool = false
+    public var faceQualityScores: [UUID: Double] = [:]
+    public var isGeneratingMask: Bool = false
+    public var isPickingFocusPoint: Bool = false
+    public var isSelectingSAMObject: Bool = false
+
+    // Blocking ML Modal Progress State
+    public var mlModalTaskTitle: String? = nil
+    public var mlModalDetail: String? = nil
+    public var mlModalProgress: Double? = nil
+    private var mlModalTask: Task<Void, Never>?
+
+    public var isGenerativeInpaintAvailable: Bool {
+        AppleSiliconAIEngine.shared.isGenerativeInpaintAvailable
+    }
+
+    public var isGenerativeOutpaintAvailable: Bool {
+        AppleSiliconAIEngine.shared.isGenerativeOutpaintAvailable
+    }
+
+    public var isVicLUTAvailable: Bool {
+        AppleSiliconAIEngine.shared.isVicLUTAvailable
+    }
+
+    public var isSuperResModelAvailable: Bool {
+        AppleSiliconAIEngine.shared.isSuperResModelAvailable
+    }
+
+    public var isSAMSelectionAvailable: Bool {
+        SAM2CoreMLService.shared.isAvailable
+    }
+
+    private func clearMLModal() {
+        mlModalTaskTitle = nil
+        mlModalDetail = nil
+        mlModalProgress = nil
+    }
+
+    public func cancelMLModalTask() {
+        mlModalTask?.cancel()
+        mlModalTask = nil
+        clearMLModal()
+        isGeneratingMask = false
+        isSearchingSimilar = false
+        isIndexingSimilar = false
+        similarSearchProgress = nil
+        isRunningAITask = false
+        isExporting = false
+        statusMessage = "已取消模型運算"
+        showToast("已取消模型運算", icon: "xmark.circle")
+    }
+
+    public var masksDirectory: URL? {
+        catalog.map { VisionMaskService.masksDirectory(for: $0.libraryRoot) }
+    }
+
+    public var activeMaskOverlayCIImage: CIImage? {
+        guard showMaskOverlay,
+              let id = selectedMaskID,
+              let layer = primaryPhoto?.edits.maskLayers.first(where: { $0.id == id }),
+              let maskDir = masksDirectory,
+              var mask = VisionMaskService.loadMaskCIImage(fileName: layer.maskFileName, in: maskDir) else {
+            return nil
+        }
+        if layer.invert {
+            mask = mask.applyingFilter("CIColorInvert").cropped(to: mask.extent)
+        }
+        if layer.feather > 0.1 {
+            let longEdge = max(mask.extent.width, mask.extent.height)
+            let scaledRadius = layer.feather * Double(longEdge) / 2560.0
+            if scaledRadius > 0.2 {
+                mask = mask
+                    .clampedToExtent()
+                    .applyingGaussianBlur(sigma: scaledRadius)
+                    .cropped(to: mask.extent)
+            }
+        }
+        return mask
+    }
 
     // Debug Performance Monitor (enabled by default)
     public var debugModeEnabled: Bool = true {
@@ -150,11 +253,13 @@ public final class LibraryViewModel {
     public var detectedCards: [URL] = []
     public var isScanningImport: Bool = false
     public var importSourceURL: URL?
+    public var importExtensionFilter: ImportExtensionFilter = .cr3Only
     public var importCandidates: [ImportCandidate] = []
     public var showImportSheet: Bool = false
     public var showExportSheet: Bool = false
     public var isImporting: Bool = false
     public var importProgress: ImportProgress?
+    private var importTask: Task<Void, Never>?
     public var isExporting: Bool = false
     public var statusMessage: String?
 
@@ -186,8 +291,11 @@ public final class LibraryViewModel {
     @ObservationIgnored private var fileSizeTextCache: [UUID: String] = [:]
     @ObservationIgnored private var dirtyPrimaryEditsPhotoID: UUID?
     @ObservationIgnored private var pendingCoalescedHistoryNode: (photoID: UUID, node: HistoryNode)?
+    @ObservationIgnored private var styleBaselineByPhotoID: [UUID: (edits: EditParameters, sceneBucket: String)] = [:]
 
     @ObservationIgnored private var previewRenderTask: Task<Void, Never>?
+    @ObservationIgnored private var previewLoopGeneration: UInt64 = 0
+    @ObservationIgnored private var photoSwitchCoalesceTask: Task<Void, Never>?
     @ObservationIgnored private var isPreviewLoopRunning: Bool = false
     @ObservationIgnored private var previewRenderDirty: Bool = false
     @ObservationIgnored private var previewRenderInteractive: Bool = false
@@ -217,12 +325,23 @@ public final class LibraryViewModel {
         do {
             let store = try CatalogStore(libraryRoot: libraryRoot)
             self.catalog = store
+            ImagePipeline.shared.configureDiskProxyCache(directory: store.proxiesDirectory)
+            ImagePipeline.shared.refreshCacheBudget()
             self.photos = try await store.loadAllPhotos()
             self.photoURLCache.removeAll()
             self.fileSizeTextCache.removeAll()
+            self.viewingTrash = false
             self.rebuildPhotoCollections()
-            if let first = filteredPhotos.first {
-                selectSinglePhoto(first.id)
+            if let savedID = UserDefaults.standard.string(forKey: Self.lastPrimaryPhotoDefaultsKey)
+                .flatMap(UUID.init(uuidString:)),
+               let savedPhoto = self.photos.first(where: { $0.id == savedID && !$0.isTrashed }) {
+                self.selectedDateFolder = Self.folderDateFormatter.string(from: savedPhoto.captureDate)
+                selectSinglePhoto(savedID)
+            } else if let latestDay = self.dateFolders.last {
+                self.selectedDateFolder = latestDay
+                if let first = self.filteredPhotos.first {
+                    selectSinglePhoto(first.id)
+                }
             }
             refreshMountedCards()
             runLibraryCleanup(silent: true)
@@ -264,6 +383,25 @@ public final class LibraryViewModel {
                 }
             }
             self.isCleaningLibrary = false
+        }
+    }
+
+    public func updateCacheLimitGB(_ gb: Double) {
+        ImagePipeline.cacheLimitGB = gb
+        let maxBytes = ImagePipeline.maxCacheBytes
+        guard let catalog else { return }
+        Task {
+            let report = await LibraryMaintenance.enforceCacheBudget(in: catalog, maxBytes: maxBytes)
+            let cacheMB = Double(report.totalCacheBytes) / (1024.0 * 1024.0)
+            self.libraryCacheMB = cacheMB
+            if report.removedFiles > 0 {
+                let reclaimedMB = Double(report.reclaimedBytes) / (1024.0 * 1024.0)
+                self.lastCleanupSummary = String(
+                    format: "已依快取上限清理 %d 個舊快取 (釋放 %.1f MB)",
+                    report.removedFiles,
+                    reclaimedMB
+                )
+            }
         }
     }
 
@@ -359,26 +497,248 @@ public final class LibraryViewModel {
         var indexMap: [UUID: Int] = [:]
         indexMap.reserveCapacity(photos.count)
         var uniqueDates = Set<String>()
+        var dateCounts: [String: Int] = [:]
         var filtered: [PhotoAsset] = []
         filtered.reserveCapacity(photos.count)
+        var trashed: [PhotoAsset] = []
+        var activeCount = 0
 
         let formatter = Self.folderDateFormatter
+        let similarSet = similarPhotoIDs.map(Set.init)
         for (idx, photo) in photos.enumerated() {
             indexMap[photo.id] = idx
+            if photo.isTrashed {
+                trashed.append(photo)
+                if viewingTrash {
+                    filtered.append(photo)
+                }
+                continue
+            }
+
+            activeCount += 1
             let dateStr = formatter.string(from: photo.captureDate)
             uniqueDates.insert(dateStr)
+            dateCounts[dateStr, default: 0] += 1
 
+            if viewingTrash { continue }
             if photo.rating < minimumRating { continue }
             if let dateFilter = selectedDateFolder, dateStr != dateFilter { continue }
+            if let similarSet, !similarSet.contains(photo.id) { continue }
             filtered.append(photo)
+        }
+
+        if !viewingTrash, let simIDs = similarPhotoIDs {
+            var rank: [UUID: Int] = [:]
+            rank.reserveCapacity(simIDs.count)
+            for (i, id) in simIDs.enumerated() {
+                rank[id] = i
+            }
+            filtered.sort { (rank[$0.id] ?? Int.max) < (rank[$1.id] ?? Int.max) }
         }
 
         photoIndexByID = indexMap
         dateFolders = uniqueDates.sorted(by: <)
+        datePhotoCounts = dateCounts
+        trashedPhotos = trashed
+        activePhotoCount = activeCount
         filteredPhotos = filtered
         if selectionAnchorID == nil, let primaryPhotoID {
             selectionAnchorID = primaryPhotoID
         }
+    }
+
+    public var trashedSizeMB: Double {
+        let totalBytes = trashedPhotos.reduce(Int64(0)) { sum, photo in
+            let url = photoURLCache[photo.id] ?? libraryRoot.appendingPathComponent(photo.relativePath)
+            let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+            return sum + Int64(bytes)
+        }
+        return Double(totalBytes) / (1024.0 * 1024.0)
+    }
+
+    public var activeScopeLabel: String {
+        if viewingTrash { return "垃圾桶" }
+        return selectedDateFolder ?? "全部"
+    }
+
+    public func selectDateScope(_ dateFolder: String?) {
+        let wasViewingTrash = viewingTrash
+        viewingTrash = false
+        selectedDateFolder = dateFolder
+        if wasViewingTrash || primaryPhotoID == nil || !filteredPhotos.contains(where: { $0.id == primaryPhotoID }) {
+            if let first = filteredPhotos.first {
+                selectSinglePhoto(first.id)
+            } else {
+                selectedPhotoIDs.removeAll()
+                selectionAnchorID = nil
+                activatePrimaryPhoto(nil)
+            }
+        }
+    }
+
+    public func enterTrashView() {
+        viewingTrash = true
+        if let first = filteredPhotos.first {
+            selectSinglePhoto(first.id)
+        } else {
+            selectedPhotoIDs.removeAll()
+            selectionAnchorID = nil
+            activatePrimaryPhoto(nil)
+        }
+    }
+
+    public func moveToTrash(targetID: UUID? = nil) {
+        let rawTargets: Set<UUID>
+        if let targetID {
+            rawTargets = selectedPhotoIDs.contains(targetID) ? selectedPhotoIDs : [targetID]
+        } else if !selectedPhotoIDs.isEmpty {
+            rawTargets = selectedPhotoIDs
+        } else if let primaryPhotoID {
+            rawTargets = [primaryPhotoID]
+        } else {
+            return
+        }
+
+        let targetIDs = rawTargets.filter { id in
+            guard let idx = photoIndexByID[id], idx < photos.count else { return false }
+            return !photos[idx].isTrashed
+        }
+        guard !targetIDs.isEmpty else { return }
+
+        let nextPhotoID = nextRemainingPhotoID(excluding: targetIDs)
+        let now = Date()
+        for id in targetIDs {
+            if let idx = photoIndexByID[id], idx < photos.count {
+                photos[idx].isTrashed = true
+                photos[idx].trashedAt = now
+            }
+        }
+
+        rebuildPhotoCollections()
+
+        if let nextPhotoID {
+            selectSinglePhoto(nextPhotoID)
+        } else {
+            selectedPhotoIDs.removeAll()
+            selectionAnchorID = nil
+            activatePrimaryPhoto(nil)
+        }
+
+        let idsArray = Array(targetIDs)
+        let catalogRef = catalog
+        Task {
+            try? await catalogRef?.setTrashed(ids: idsArray, isTrashed: true)
+        }
+        showToast("已移至垃圾桶（可於垃圾桶復原）", icon: "trash")
+    }
+
+    public func restoreFromTrash(targetID: UUID? = nil) {
+        let rawTargets: Set<UUID>
+        if let targetID {
+            rawTargets = selectedPhotoIDs.contains(targetID) ? selectedPhotoIDs : [targetID]
+        } else if !selectedPhotoIDs.isEmpty {
+            rawTargets = selectedPhotoIDs
+        } else if let primaryPhotoID {
+            rawTargets = [primaryPhotoID]
+        } else {
+            return
+        }
+
+        let targetIDs = rawTargets.filter { id in
+            guard let idx = photoIndexByID[id], idx < photos.count else { return false }
+            return photos[idx].isTrashed
+        }
+        guard !targetIDs.isEmpty else { return }
+
+        let nextPhotoID = viewingTrash ? nextRemainingPhotoID(excluding: targetIDs) : nil
+        for id in targetIDs {
+            if let idx = photoIndexByID[id], idx < photos.count {
+                photos[idx].isTrashed = false
+                photos[idx].trashedAt = nil
+            }
+        }
+
+        rebuildPhotoCollections()
+
+        if viewingTrash {
+            if let nextPhotoID {
+                selectSinglePhoto(nextPhotoID)
+            } else {
+                selectedPhotoIDs.removeAll()
+                selectionAnchorID = nil
+                activatePrimaryPhoto(nil)
+            }
+        }
+
+        let idsArray = Array(targetIDs)
+        let catalogRef = catalog
+        Task {
+            try? await catalogRef?.setTrashed(ids: idsArray, isTrashed: false)
+        }
+        showToast("已從垃圾桶復原 \(targetIDs.count) 張照片", icon: "arrow.uturn.backward")
+    }
+
+    public func emptyTrash() {
+        guard let catalog, !trashedPhotos.isEmpty else { return }
+        let idsToDelete = trashedPhotos.map(\.id)
+        let idSet = Set(idsToDelete)
+        let fallbackMB = trashedSizeMB
+
+        Task {
+            do {
+                let reclaimedBytes = try await catalog.permanentlyDeletePhotos(ids: idsToDelete)
+                self.photos.removeAll { idSet.contains($0.id) }
+                for id in idSet {
+                    self.photoURLCache.removeValue(forKey: id)
+                    self.fileSizeTextCache.removeValue(forKey: id)
+                    self.historyGraphs.removeValue(forKey: id)
+                }
+                if let refID = self.referencePhotoID, idSet.contains(refID) {
+                    self.referencePhotoID = nil
+                    self.referenceImage = nil
+                    self.showReferenceSplit = false
+                }
+                self.rebuildPhotoCollections()
+                if let primaryID = self.primaryPhotoID, idSet.contains(primaryID) {
+                    self.selectedPhotoIDs.removeAll()
+                    self.selectionAnchorID = nil
+                    self.activatePrimaryPhoto(nil)
+                } else {
+                    self.selectedPhotoIDs.subtract(idSet)
+                }
+                let report = await LibraryMaintenance.cleanupOrphanedArtifacts(in: catalog)
+                self.libraryCacheMB = Double(report.totalCacheBytes) / (1024.0 * 1024.0)
+                let totalReclaimed = reclaimedBytes + Int64(report.reclaimedBytes)
+                let reclaimedMB = totalReclaimed > 0 ? Double(totalReclaimed) / (1024.0 * 1024.0) : fallbackMB
+                self.showToast(String(format: "已清空垃圾桶，釋放 %.1f MB", reclaimedMB), icon: "trash.slash")
+            } catch {
+                self.statusMessage = "清空垃圾桶失敗：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func nextRemainingPhotoID(excluding excluded: Set<UUID>) -> UUID? {
+        let list = filteredPhotos
+        guard !list.isEmpty else { return nil }
+        let anchorIdx: Int
+        if let primaryPhotoID, let idx = list.firstIndex(where: { $0.id == primaryPhotoID }) {
+            anchorIdx = idx
+        } else if let idx = list.firstIndex(where: { excluded.contains($0.id) }) {
+            anchorIdx = idx
+        } else {
+            anchorIdx = 0
+        }
+        if anchorIdx + 1 < list.count {
+            for idx in (anchorIdx + 1)..<list.count where !excluded.contains(list[idx].id) {
+                return list[idx].id
+            }
+        }
+        if anchorIdx > 0 {
+            for idx in stride(from: anchorIdx - 1, through: 0, by: -1) where !excluded.contains(list[idx].id) {
+                return list[idx].id
+            }
+        }
+        return nil
     }
 
     private func flushPendingPrimaryEdits() {
@@ -560,6 +920,12 @@ public final class LibraryViewModel {
         if edits.aiOutpaintPadding > 0.005 {
             items.append(L("AI擴圖", "Outpaint"))
         }
+        if edits.lensBlur.enabled {
+            items.append(L("景深", "Lens Blur"))
+        }
+        if !edits.maskLayers.isEmpty {
+            items.append(L("遮罩 ×\(edits.maskLayers.count)", "Masks ×\(edits.maskLayers.count)"))
+        }
 
         return items
     }
@@ -615,9 +981,11 @@ public final class LibraryViewModel {
         let prevPhoto = activePrimaryPhoto
         if changed {
             flushPendingPrimaryEdits()
+            recordLearnedPreferenceIfNeeded(for: activePrimaryPhoto ?? prevPhoto)
         }
         primaryPhotoID = id
         if let id {
+            UserDefaults.standard.set(id.uuidString, forKey: Self.lastPrimaryPhotoDefaultsKey)
             if let idx = photoIndexByID[id], idx < photos.count, photos[idx].id == id {
                 activePrimaryPhoto = photos[idx]
             } else {
@@ -646,21 +1014,30 @@ public final class LibraryViewModel {
         }
         isCropping = false
         showBeforeAfter = false
+        selectedMaskID = nil
+        showMaskOverlay = false
         stagedAIEdits = nil
         stagedAIActionLabels.removeAll()
         aiMaskStrokes.removeAll()
         aiMaskBox = nil
         beforePreviewImage = nil
         beforeCIImage = nil
-        previewCIImage = nil
         beforePreviewKey = nil
+        photoSwitchCoalesceTask?.cancel()
+        previewRenderTask?.cancel()
+        isPreviewLoopRunning = false
+        previewRenderDirty = false
+        histogramTask?.cancel()
+        prefetchTask?.cancel()
+        highResRenderTask?.cancel()
         beforeHighResRenderTask?.cancel()
         settleHighResTask?.cancel()
         if let id {
             loadHistoryGraphIfNeeded(for: id)
-            schedulePreviewRender()
+            schedulePreviewRender(coalescePhotoSwitch: true)
             prefetchAdjacentPhotos(around: id)
         } else {
+            previewCIImage = nil
             schedulePreviewRender()
         }
     }
@@ -991,6 +1368,7 @@ public final class LibraryViewModel {
         active.edits = next
         activePrimaryPhoto = active
         dirtyPrimaryEditsPhotoID = id
+        validateSelectedMask()
         if next.selectedLook == nil && activeStyleButtonID == "none" && !next.isDefault {
             activeStyleButtonID = ""
         }
@@ -1012,6 +1390,7 @@ public final class LibraryViewModel {
         historyGraphs[id] = graph
         photos[idx].edits = parentNode.edits
         activePrimaryPhoto = photos[idx]
+        validateSelectedMask()
         syncActiveStyleButtonID(for: parentNode.edits)
         schedulePreviewRender()
         persistHistoryPointer(photoID: id, edits: parentNode.edits, currentID: parentID, tipID: graph.activeTipNodeID)
@@ -1029,6 +1408,7 @@ public final class LibraryViewModel {
         historyGraphs[id] = graph
         photos[idx].edits = nextNode.edits
         activePrimaryPhoto = photos[idx]
+        validateSelectedMask()
         syncActiveStyleButtonID(for: nextNode.edits)
         schedulePreviewRender()
         persistHistoryPointer(photoID: id, edits: nextNode.edits, currentID: nextNode.id, tipID: graph.activeTipNodeID)
@@ -1050,6 +1430,7 @@ public final class LibraryViewModel {
         photos[idx].edits = node.edits
         if primaryPhotoID == id {
             activePrimaryPhoto = photos[idx]
+            validateSelectedMask()
             syncActiveStyleButtonID(for: node.edits)
         }
         schedulePreviewRender()
@@ -1251,6 +1632,75 @@ public final class LibraryViewModel {
         }
     }
 
+    public func resetLensBlur() {
+        isPickingFocusPoint = false
+        updatePrimaryEdits(label: "重設鏡頭景深") { e in
+            e.lensBlur = LensBlurConfig()
+        }
+    }
+
+    public func pickFocusPoint(at normalizedPoint: CGPoint) {
+        isPickingFocusPoint = false
+        guard let asset = primaryPhoto, let catalog else { return }
+        let targetID = asset.id
+        let lensEnabled = asset.edits.lensCorrectionEnabled
+        let clampedX = max(0.0, min(1.0, Double(normalizedPoint.x)))
+        let clampedY = max(0.0, min(1.0, Double(normalizedPoint.y)))
+        let clampedPoint = CGPoint(x: clampedX, y: clampedY)
+        mlModalTaskTitle = "正在計算景深對焦圖"
+        mlModalDetail = "使用 Core ML 深度估測模型分析對焦平面..."
+        mlModalProgress = nil
+
+        mlModalTask?.cancel()
+        mlModalTask = Task {
+            defer {
+                self.clearMLModal()
+                self.mlModalTask = nil
+            }
+            let url: URL
+            if let cached = photoURLCache[targetID] {
+                url = cached
+            } else {
+                let resolved = await catalog.fileURL(for: asset)
+                self.photoURLCache[targetID] = resolved
+                url = resolved
+            }
+            guard !Task.isCancelled else { return }
+
+            let sampledDepth = await Task.detached(priority: .userInitiated) {
+                ImagePipeline.shared.sampleFocusDepth(
+                    from: url,
+                    at: clampedPoint,
+                    lensCorrectionEnabled: lensEnabled
+                )
+            }.value
+
+            guard !Task.isCancelled, self.primaryPhotoID == targetID else { return }
+
+            self.updatePrimaryEdits(label: "設定景深對焦") { e in
+                e.lensBlur.enabled = true
+                e.lensBlur.focusX = clampedX
+                e.lensBlur.focusY = clampedY
+                if let sampledDepth {
+                    e.lensBlur.focusDepth = max(0.0, min(1.0, sampledDepth))
+                }
+            }
+
+            if let sampledDepth {
+                let pct = Int((max(0.0, min(1.0, sampledDepth)) * 100).rounded())
+                self.showToast(
+                    L("已設定景深對焦（深度 \(pct)%）", "Lens Blur Focus Set (\(pct)%)"),
+                    icon: "camera.aperture"
+                )
+            } else {
+                self.showToast(
+                    L("已設定景深對焦", "Lens Blur Focus Set"),
+                    icon: "camera.aperture"
+                )
+            }
+        }
+    }
+
     public func resetGeometry() {
         updatePrimaryEdits(label: "重設空間與裁切") { e in
             e.lensCorrectionEnabled = true
@@ -1292,6 +1742,7 @@ public final class LibraryViewModel {
         let gen = styleActionGeneration
         let targetID = asset.id
         let base = asset.edits
+        let isHDR = hdrPreviewEnabled
         let meta = PhotoImporter.ExtractedMetadata(
             captureDate: asset.captureDate,
             cameraModel: asset.cameraModel,
@@ -1309,16 +1760,18 @@ public final class LibraryViewModel {
         Task {
             let url = await catalog.fileURL(for: asset)
             let result = await Task.detached(priority: .userInitiated) {
-                ImagePipeline.shared.computeAIRecommendedEdits(
+                ImagePipeline.shared.computeAIRecommendedEditsWithSceneBucket(
                     from: url,
                     metadata: meta,
-                    currentEdits: base
+                    currentEdits: base,
+                    hdrEnabled: isHDR
                 )
             }.value
             guard self.primaryPhotoID == targetID, self.styleActionGeneration == gen else { return }
             self.updatePrimaryEdits(label: "AI 建議") { edits in
                 edits = result.edits
             }
+            self.styleBaselineByPhotoID[targetID] = (result.edits, result.sceneBucket)
             self.activeStyleButtonID = "aiRecommend"
             self.statusMessage = result.summary
             self.showToast(L("已套用 AI 建議", "Applied AI Suggestion"), icon: "sparkles")
@@ -1333,14 +1786,21 @@ public final class LibraryViewModel {
         Task {
             let url = await catalog.fileURL(for: asset)
             let base = asset.edits
-            let autoEdits = await Task.detached(priority: .userInitiated) {
-                ImagePipeline.shared.computeAutoTone(from: url, baseEdits: base)
+            let result = await Task.detached(priority: .userInitiated) {
+                ImagePipeline.shared.applyAdaptiveMasterLookWithSceneBucket(
+                    .vicStyle,
+                    from: url,
+                    metadata: nil,
+                    currentEdits: base
+                )
             }.value
             guard self.primaryPhotoID == targetID, self.styleActionGeneration == gen else { return }
+            var autoEdits = result.edits
+            autoEdits.selectedLook = nil
             self.updatePrimaryEdits(label: "自動曝光") { edits in
                 edits = autoEdits
-                edits.selectedLook = nil
             }
+            self.styleBaselineByPhotoID[targetID] = (autoEdits, result.sceneBucket)
             self.syncActiveStyleButtonID(for: self.activePrimaryPhoto?.edits)
             self.statusMessage = L("已套用自動曝光調整", "Applied Auto Tone")
         }
@@ -1365,6 +1825,7 @@ public final class LibraryViewModel {
 
         let targetID = asset.id
         let base = asset.edits
+        let isHDR = hdrPreviewEnabled
         let meta = PhotoImporter.ExtractedMetadata(
             captureDate: asset.captureDate,
             cameraModel: asset.cameraModel,
@@ -1381,11 +1842,12 @@ public final class LibraryViewModel {
         Task {
             let url = await catalog.fileURL(for: asset)
             let result = await Task.detached(priority: .userInitiated) {
-                ImagePipeline.shared.applyAdaptiveMasterLook(
+                ImagePipeline.shared.applyAdaptiveMasterLookWithSceneBucket(
                     look,
                     from: url,
                     metadata: meta,
-                    currentEdits: base
+                    currentEdits: base,
+                    hdrEnabled: isHDR
                 )
             }.value
             guard self.primaryPhotoID == targetID, self.styleActionGeneration == gen else { return }
@@ -1394,10 +1856,23 @@ public final class LibraryViewModel {
             self.updatePrimaryEdits(label: "風格：\(look.rawValue)") { edits in
                 edits = finalEdits
             }
+            self.styleBaselineByPhotoID[targetID] = (finalEdits, result.sceneBucket)
             self.activeStyleButtonID = look.rawValue
             self.statusMessage = result.summary
             self.showToast(L("風格：\(look.rawValue)", "Look: \(look.localizedTitle(for: .english))"), icon: "paintpalette")
         }
+    }
+
+    public func recordLearnedPreferenceIfNeeded(for photo: PhotoAsset?) {
+        guard let photo,
+              let baseline = styleBaselineByPhotoID.removeValue(forKey: photo.id) else {
+            return
+        }
+        VicPreferenceLearner.shared.recordUserAdjustment(
+            from: baseline.edits,
+            to: photo.edits,
+            sceneBucket: baseline.sceneBucket
+        )
     }
 
     private func applyEditsToSelected(_ sourceEdits: EditParameters, options: EditSyncOptions) {
@@ -1445,16 +1920,29 @@ public final class LibraryViewModel {
         setBeforeAfter(!showBeforeAfter)
     }
 
-    public func schedulePreviewRender() {
-        requestPreviewRender(interactive: false)
+    public func schedulePreviewRender(coalescePhotoSwitch: Bool = false) {
+        requestPreviewRender(interactive: false, coalescePhotoSwitch: coalescePhotoSwitch)
     }
 
-    private func requestPreviewRender(interactive: Bool) {
+    private func startPreviewRenderLoopIfNeeded() {
+        guard !isPreviewLoopRunning else { return }
+        isPreviewLoopRunning = true
+        previewLoopGeneration &+= 1
+        let loopGen = previewLoopGeneration
+        previewRenderTask = Task { [weak self] in
+            await self?.runPreviewRenderLoop(generation: loopGen)
+        }
+    }
+
+    private func requestPreviewRender(interactive: Bool, coalescePhotoSwitch: Bool = false) {
         highResRenderTask?.cancel()
         settleHighResTask?.cancel()
         histogramTask?.cancel()
 
         guard primaryPhoto != nil, catalog != nil else {
+            photoSwitchCoalesceTask?.cancel()
+            previewRenderTask?.cancel()
+            isPreviewLoopRunning = false
             previewRenderDirty = false
             previewCIImage = nil
             beforeCIImage = nil
@@ -1465,30 +1953,42 @@ public final class LibraryViewModel {
             return
         }
 
-        // Latest-wins non-blocking render loop: zero artificial sleep, zero queued backlog
-        previewRenderDirty = true
-        previewRenderInteractive = interactive
-
-        if !isPreviewLoopRunning {
-            isPreviewLoopRunning = true
-            previewRenderTask = Task { [weak self] in
-                await self?.runPreviewRenderLoop()
+        if coalescePhotoSwitch && !interactive {
+            photoSwitchCoalesceTask?.cancel()
+            previewRenderTask?.cancel()
+            isPreviewLoopRunning = false
+            previewRenderDirty = true
+            previewRenderInteractive = false
+            photoSwitchCoalesceTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(25))
+                guard !Task.isCancelled, let self else { return }
+                self.startPreviewRenderLoopIfNeeded()
+                self.scheduleHistogramRender()
             }
+            return
         }
 
-        if interactive {
+        // Latest-wins non-blocking render loop: zero artificial sleep, zero queued backlog
+        photoSwitchCoalesceTask?.cancel()
+        previewRenderDirty = true
+        previewRenderInteractive = interactive
+        startPreviewRenderLoopIfNeeded()
+
+        if interactive && zoomScale <= 1.05 {
             scheduleSettleHighResRender()
         }
         scheduleHistogramRender()
     }
 
-    private func runPreviewRenderLoop() async {
-        while previewRenderDirty {
+    private func runPreviewRenderLoop(generation: UInt64) async {
+        while previewRenderDirty && !Task.isCancelled {
             previewRenderDirty = false
             let interactive = previewRenderInteractive
 
             guard let asset = activePrimaryPhoto, let catalog else {
-                isPreviewLoopRunning = false
+                if self.previewLoopGeneration == generation {
+                    isPreviewLoopRunning = false
+                }
                 return
             }
 
@@ -1497,7 +1997,7 @@ public final class LibraryViewModel {
             let settledEdge = currentHighResLongEdge()
             let renderEdge: Int? = interactive ? currentInteractiveLongEdge() : settledEdge
             let beforeKey = BeforePreviewKey(photoID: targetID, longEdge: settledEdge, hdrPreview: hdr)
-            let needsBeforeRender = !interactive && (beforePreviewKey != beforeKey || beforeCIImage == nil)
+            let needsBeforeRender = showBeforeAfter && !interactive && (beforePreviewKey != beforeKey || beforeCIImage == nil)
 
             let showSpinner = (previewCIImage == nil)
             if showSpinner {
@@ -1520,22 +2020,30 @@ public final class LibraryViewModel {
 
             let lensModel = asset.lensModel
             let focalLength = asset.focalLength
+            let maskDir = self.masksDirectory
             let start = CFAbsoluteTimeGetCurrent()
             let renderedCI: CIImage? = await Task.detached(priority: .userInitiated) {
                 if let edge = renderEdge {
-                    return ImagePipeline.shared.renderProxyCIImage(from: url, edits: edits, maxLongEdge: edge, hdrEnabled: hdr, lensModel: lensModel, focalLength: focalLength)
+                    return ImagePipeline.shared.renderProxyCIImage(from: url, edits: edits, maxLongEdge: edge, hdrEnabled: hdr, lensModel: lensModel, focalLength: focalLength, maskDirectory: maskDir)
                 } else {
-                    return ImagePipeline.shared.renderCIImage(from: url, edits: edits, maxLongEdge: nil, hdrEnabled: hdr, lensModel: lensModel, focalLength: focalLength)
+                    return ImagePipeline.shared.renderCIImage(from: url, edits: edits, maxLongEdge: nil, hdrEnabled: hdr, lensModel: lensModel, focalLength: focalLength, maskDirectory: maskDir)
                 }
             }.value
             let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+
+            if Task.isCancelled {
+                if showSpinner { self.isRenderingPreview = false }
+                break
+            }
 
             if self.primaryPhotoID != targetID {
                 if showSpinner { self.isRenderingPreview = false }
                 continue
             }
 
-            self.previewCIImage = renderedCI
+            if let renderedCI {
+                self.previewCIImage = renderedCI
+            }
             if showSpinner { self.isRenderingPreview = false }
             SystemPerformanceMonitor.shared.lastRenderMs = elapsedMs
 
@@ -1544,7 +2052,9 @@ public final class LibraryViewModel {
             }
         }
 
-        isPreviewLoopRunning = false
+        if self.previewLoopGeneration == generation {
+            isPreviewLoopRunning = false
+        }
     }
 
     private func scheduleSettleHighResRender() {
@@ -1556,8 +2066,8 @@ public final class LibraryViewModel {
         }
     }
 
-    private func currentInteractiveLongEdge() -> Int {
-        zoomScale > 1.05 ? 2048 : 1600
+    private func currentInteractiveLongEdge() -> Int? {
+        zoomScale > 1.05 ? currentHighResLongEdge() : 1600
     }
 
     private func scheduleHistogramRender() {
@@ -1584,8 +2094,9 @@ public final class LibraryViewModel {
                 url = resolved
             }
             let edits = isBefore ? EditParameters() : effectiveEdits
+            let maskDir = self.masksDirectory
             let hist = await Task.detached(priority: .utility) {
-                ImagePipeline.shared.computeHistogram(from: url, edits: edits)
+                ImagePipeline.shared.computeHistogram(from: url, edits: edits, maskDirectory: maskDir)
             }.value
             guard !Task.isCancelled, self.primaryPhotoID == targetID else { return }
             self.histogram = hist
@@ -1659,32 +2170,18 @@ public final class LibraryViewModel {
                 }
             }
 
+            let maskDir = self.masksDirectory
             let sharpCI: CIImage? = await Task.detached(priority: .userInitiated) {
                 if let edge = longEdge {
-                    return ImagePipeline.shared.renderProxyCIImage(from: url, edits: edits, maxLongEdge: edge, hdrEnabled: hdr, lensModel: lensModel, focalLength: focalLength)
+                    return ImagePipeline.shared.renderProxyCIImage(from: url, edits: edits, maxLongEdge: edge, hdrEnabled: hdr, lensModel: lensModel, focalLength: focalLength, maskDirectory: maskDir)
                 } else {
-                    return ImagePipeline.shared.renderCIImage(from: url, edits: edits, maxLongEdge: nil, hdrEnabled: hdr, lensModel: lensModel, focalLength: focalLength)
+                    return ImagePipeline.shared.renderCIImage(from: url, edits: edits, maxLongEdge: nil, hdrEnabled: hdr, lensModel: lensModel, focalLength: focalLength, maskDirectory: maskDir)
                 }
             }.value
 
             guard !Task.isCancelled, self.primaryPhotoID == asset.id else { return }
             if let sharpCI {
                 self.previewCIImage = sharpCI
-            }
-
-            if !showBeforeAfter && needsBeforeRender {
-                let beforeCI: CIImage? = await Task.detached(priority: .userInitiated) {
-                    if let edge = longEdge {
-                        return ImagePipeline.shared.renderProxyCIImage(from: url, edits: EditParameters(), maxLongEdge: edge, hdrEnabled: hdr, lensModel: lensModel, focalLength: focalLength)
-                    } else {
-                        return ImagePipeline.shared.renderCIImage(from: url, edits: EditParameters(), maxLongEdge: nil, hdrEnabled: hdr, lensModel: lensModel, focalLength: focalLength)
-                    }
-                }.value
-                guard !Task.isCancelled, self.primaryPhotoID == asset.id else { return }
-                if let beforeCI {
-                    self.beforeCIImage = beforeCI
-                    self.beforePreviewKey = key
-                }
             }
         }
     }
@@ -1694,22 +2191,28 @@ public final class LibraryViewModel {
         let list = filteredPhotos
         guard let idx = list.firstIndex(where: { $0.id == id }), let catalog else { return }
 
-        var neighbors: [PhotoAsset] = []
-        if idx + 1 < list.count { neighbors.append(list[idx + 1]) }
-        if idx - 1 >= 0 { neighbors.append(list[idx - 1]) }
+        let neighbor: PhotoAsset?
+        if idx + 1 < list.count {
+            neighbor = list[idx + 1]
+        } else if idx - 1 >= 0 {
+            neighbor = list[idx - 1]
+        } else {
+            neighbor = nil
+        }
+        guard let neighbor else { return }
         let hdr = hdrPreviewEnabled
 
         prefetchTask = Task.detached(priority: .utility) {
-            for neighbor in neighbors {
-                if Task.isCancelled { return }
-                let url = await catalog.fileURL(for: neighbor)
-                ImagePipeline.shared.prefetchProxy(
-                    url: url,
-                    maxLongEdge: 2560,
-                    hdrEnabled: hdr,
-                    lensCorrectionEnabled: neighbor.edits.lensCorrectionEnabled
-                )
-            }
+            try? await Task.sleep(for: .milliseconds(250))
+            if Task.isCancelled { return }
+            let url = await catalog.fileURL(for: neighbor)
+            if Task.isCancelled { return }
+            ImagePipeline.shared.prefetchProxy(
+                url: url,
+                maxLongEdge: 2560,
+                hdrEnabled: hdr,
+                lensCorrectionEnabled: neighbor.edits.lensCorrectionEnabled
+            )
         }
     }
 
@@ -1742,9 +2245,36 @@ public final class LibraryViewModel {
         showImportSheet = true
 
         let root = libraryRoot
+        let filter = importExtensionFilter
         Task {
             let candidates = await Task.detached(priority: .userInitiated) {
-                PhotoImporter.scanImportCandidates(from: sourceURL, libraryRoot: root)
+                PhotoImporter.scanImportCandidates(
+                    from: sourceURL,
+                    libraryRoot: root,
+                    extensionFilter: filter,
+                    skipCatalogCheck: true
+                )
+            }.value
+            self.importCandidates = candidates
+            self.isScanningImport = false
+        }
+    }
+
+    public func rescanImport(extensionFilter: ImportExtensionFilter) {
+        importExtensionFilter = extensionFilter
+        guard let sourceURL = importSourceURL, !isScanningImport, !isImporting else { return }
+        importCandidates = []
+        isScanningImport = true
+
+        let root = libraryRoot
+        Task {
+            let candidates = await Task.detached(priority: .userInitiated) {
+                PhotoImporter.scanImportCandidates(
+                    from: sourceURL,
+                    libraryRoot: root,
+                    extensionFilter: extensionFilter,
+                    skipCatalogCheck: true
+                )
             }.value
             self.importCandidates = candidates
             self.isScanningImport = false
@@ -1785,6 +2315,16 @@ public final class LibraryViewModel {
         }
     }
 
+    public func cancelImport() {
+        importTask?.cancel()
+        importTask = nil
+        isImporting = false
+        importProgress = nil
+        importCandidates = []
+        statusMessage = "已取消匯入"
+        showToast("已取消匯入", icon: "xmark.circle")
+    }
+
     public func executeSelectedImport(skipExisting: Bool, autoApplyVicStyle: Bool = false) {
         guard let catalog, !isImporting else { return }
         let candidates = importCandidates
@@ -1794,7 +2334,8 @@ public final class LibraryViewModel {
             ? "正在匯入並自動套用 Vic 風格..."
             : "正在匯入已選取的照片..."
 
-        Task {
+        importTask?.cancel()
+        importTask = Task {
             do {
                 let imported = try await PhotoImporter.importCandidates(
                     candidates,
@@ -1803,27 +2344,56 @@ public final class LibraryViewModel {
                     autoApplyVicStyle: autoApplyVicStyle
                 ) { [weak self] progress in
                     Task { @MainActor in
-                        self?.importProgress = progress
+                        guard let self, self.isImporting else { return }
+                        self.importProgress = progress
                     }
                 }
+                guard !Task.isCancelled else { return }
                 self.photos = try await catalog.loadAllPhotos()
+                if self.viewingTrash {
+                    self.viewingTrash = false
+                }
+                if self.selectedDateFolder != nil, let firstImported = imported.first {
+                    self.selectedDateFolder = Self.folderDateFormatter.string(from: firstImported.captureDate)
+                }
                 self.rebuildPhotoCollections()
                 if let currentID = self.primaryPhotoID,
                    let idx = self.photoIndexByID[currentID],
                    idx < self.photos.count {
                     self.activePrimaryPhoto = self.photos[idx]
                 }
-                if self.primaryPhotoID == nil, let first = imported.first ?? self.photos.first {
+                if self.primaryPhotoID == nil, let first = imported.first ?? self.filteredPhotos.first {
                     self.selectSinglePhoto(first.id)
                 }
                 let skippedCount = candidates.filter { $0.isSelected && skipExisting && $0.alreadyExists }.count
                 self.statusMessage = "匯入完成：新增 \(imported.count) 張" + (skippedCount > 0 ? "，略過已存在 \(skippedCount) 張" : "")
+
+                if !imported.isEmpty {
+                    Task.detached(priority: .utility) { [weak self] in
+                        let report = await LibraryMaintenance.scanLibraryDuplicates(in: catalog)
+                        guard !report.isEmpty else { return }
+                        await MainActor.run { [weak self] in
+                            guard let self else { return }
+                            self.duplicateScanReport = report
+                            self.showDuplicateAlert = true
+                        }
+                    }
+                }
+            } catch is CancellationError {
+                self.statusMessage = "已取消匯入"
             } catch {
-                self.statusMessage = "匯入失敗：\(error.localizedDescription)"
+                if Task.isCancelled {
+                    self.statusMessage = "已取消匯入"
+                } else {
+                    self.statusMessage = "匯入失敗：\(error.localizedDescription)"
+                }
             }
-            self.isImporting = false
-            self.importProgress = nil
-            self.importCandidates = []
+            if !Task.isCancelled {
+                self.isImporting = false
+                self.importProgress = nil
+                self.importCandidates = []
+            }
+            self.importTask = nil
         }
     }
 
@@ -1916,10 +2486,29 @@ public final class LibraryViewModel {
         statusMessage = "已取消暫存的 AI 效果"
     }
 
+    public func rerollInpaintSeed() {
+        inpaintSeed = Int.random(in: 1...999_999)
+        if stagedAIEdits != nil {
+            stageAIEdits(categoryPrefix: "AI 去人物", label: "AI 去人物 (\(selectedInpaintTier.rawValue))") { e in
+                e.inpaintTier = self.selectedInpaintTier
+                e.inpaintPrompt = self.inpaintPrompt
+                e.inpaintSeed = self.inpaintSeed
+            }
+        }
+        statusMessage = "已更換生成式隨機種子 (#\(inpaintSeed))"
+    }
+
     public func applyAIInpaint() {
+        guard isGenerativeInpaintAvailable else {
+            showToast("無法啟動：尚未安裝本機生成式推論環境 (.venv/r5_ai_runner.py)", icon: "exclamationmark.triangle.fill")
+            return
+        }
         guard !isRunningAITask, (!aiMaskStrokes.isEmpty || aiMaskBox != nil) else { return }
         isRunningAITask = true
-        aiTaskLabel = "AI 去人物 / 移除預覽中..."
+        let tier = selectedInpaintTier
+        let prompt = inpaintPrompt
+        let seed = inpaintSeed
+        aiTaskLabel = "AI 去人物 / 移除 (\(tier.rawValue)) 預覽中..."
         aiProgress = 0.2
 
         let strokesToSave = aiMaskStrokes.map { stroke in
@@ -1931,16 +2520,19 @@ public final class LibraryViewModel {
 
         Task {
             aiProgress = 0.55
-            self.stageAIEdits(categoryPrefix: "AI 去人物", label: "AI 去人物 / 移除") { e in
+            self.stageAIEdits(categoryPrefix: "AI 去人物", label: "AI 去人物 (\(tier.rawValue))") { e in
                 e.aiInpaintStrokes.append(contentsOf: strokesToSave)
                 if let boxToSave {
                     e.aiInpaintRegions.append(boxToSave)
                 }
+                e.inpaintTier = tier
+                e.inpaintPrompt = prompt
+                e.inpaintSeed = seed
             }
             self.aiMaskStrokes.removeAll()
             self.aiMaskBox = nil
             self.aiProgress = 1.0
-            self.statusMessage = "已暫存 AI 區域移除預覽（可繼續疊加或點「確認套用」）"
+            self.statusMessage = "已暫存 AI 區域移除預覽（\(tier.rawValue)，可繼續疊加或點「確認套用」）"
             try? await Task.sleep(for: .milliseconds(200))
             self.isRunningAITask = false
             self.aiProgress = nil
@@ -1951,13 +2543,17 @@ public final class LibraryViewModel {
     public func applyAIDenoise() {
         guard primaryPhoto != nil else { return }
         let strength = aiDenoiseStrength
-        stageAIEdits(categoryPrefix: "AI 降噪", label: "AI 降噪 (\(Int(strength * 100))%)") { e in
+        stageAIEdits(categoryPrefix: "GPU 降噪", label: "GPU 降噪 (\(Int(strength * 100))%)") { e in
             e.aiDenoiseStrength = strength
         }
-        statusMessage = "已暫存 AI 降噪預覽 (\(Int(strength * 100))%)"
+        statusMessage = "已暫存 GPU 降噪預覽 (\(Int(strength * 100))%)"
     }
 
     public func applyAIOutpaint() {
+        guard isGenerativeOutpaintAvailable else {
+            showToast("無法啟動：尚未安裝本機生成式推論環境 (.venv/r5_ai_runner.py)", icon: "exclamationmark.triangle.fill")
+            return
+        }
         guard primaryPhoto != nil else { return }
         stageAIEdits(categoryPrefix: "AI 擴圖", label: "AI 擴圖 (+12%)") { e in
             e.aiOutpaintPadding = 0.12
@@ -1978,6 +2574,7 @@ public final class LibraryViewModel {
 
         let targetID = asset.id
         let base = stagedAIEdits ?? asset.edits
+        let isHDR = hdrPreviewEnabled
         let meta = PhotoImporter.ExtractedMetadata(
             captureDate: asset.captureDate,
             cameraModel: asset.cameraModel,
@@ -1998,7 +2595,8 @@ public final class LibraryViewModel {
                     look,
                     from: url,
                     metadata: meta,
-                    currentEdits: base
+                    currentEdits: base,
+                    hdrEnabled: isHDR
                 )
             }.value
             guard self.primaryPhotoID == targetID else { return }
@@ -2111,24 +2709,540 @@ public final class LibraryViewModel {
 
         isExporting = true
         statusMessage = "正在匯出 \(targets.count) 張照片 (\(options.format.rawValue))..."
+        let usesMLSuperRes = options.superResScale != .none
+        if usesMLSuperRes {
+            mlModalTaskTitle = "正在執行 \(options.superResScale.label) 超解析匯出"
+            mlModalDetail = "正在處理 \(targets.count) 張相片..."
+            mlModalProgress = 0.0
+        }
+        let maskDir = self.masksDirectory
 
-        Task {
+        let exportTask = Task {
+            defer {
+                if usesMLSuperRes {
+                    self.clearMLModal()
+                    self.mlModalTask = nil
+                }
+            }
             var successCount = 0
             var failCount = 0
 
             await withTaskGroup(of: Bool.self) { group in
                 for asset in targets {
+                    if Task.isCancelled { break }
                     let sourceURL = await catalog.fileURL(for: asset)
                     group.addTask(priority: .userInitiated) {
-                        (try? ImagePipeline.shared.export(asset: asset, sourceURL: sourceURL, options: options)) != nil
+                        guard !Task.isCancelled else { return false }
+                        return (try? ImagePipeline.shared.export(asset: asset, sourceURL: sourceURL, options: options, maskDirectory: maskDir)) != nil
                     }
                 }
                 for await ok in group {
+                    if Task.isCancelled { break }
                     if ok { successCount += 1 } else { failCount += 1 }
+                    if usesMLSuperRes {
+                        self.mlModalProgress = Double(successCount + failCount) / Double(max(1, targets.count))
+                    }
                 }
             }
+            guard !Task.isCancelled else { return }
             self.isExporting = false
             self.statusMessage = "匯出完成：成功 \(successCount) 張" + (failCount > 0 ? "，失敗 \(failCount) 張" : "")
         }
+        if usesMLSuperRes {
+            mlModalTask?.cancel()
+            mlModalTask = exportTask
+        }
+    }
+
+    // MARK: - Vision Local Masks & ANE Focus Quality
+
+    private func validateSelectedMask() {
+        guard let id = selectedMaskID else { return }
+        let exists = activePrimaryPhoto?.edits.maskLayers.contains(where: { $0.id == id }) ?? false
+        if !exists {
+            selectedMaskID = nil
+            showMaskOverlay = false
+        }
+    }
+
+    public func createVisionMask(kind: MaskKind) {
+        guard !isGeneratingMask,
+              let asset = primaryPhoto,
+              let catalog,
+              let maskDir = masksDirectory else { return }
+
+        let targetID = asset.id
+        let lensModel = asset.lensModel
+        let focalLength = asset.focalLength
+        isGeneratingMask = true
+        statusMessage = "正在使用 ANE 產生\(kind.rawValue)遮罩..."
+        mlModalTaskTitle = "正在執行 Apple Vision 遮罩運算"
+        mlModalDetail = "使用 Apple Neural Engine 偵測\(kind.rawValue)區域..."
+        mlModalProgress = 0.25
+
+        mlModalTask?.cancel()
+        mlModalTask = Task {
+            defer {
+                self.clearMLModal()
+                self.mlModalTask = nil
+            }
+            let url: URL
+            if let cached = photoURLCache[targetID] {
+                url = cached
+            } else {
+                let resolved = await catalog.fileURL(for: asset)
+                self.photoURLCache[targetID] = resolved
+                url = resolved
+            }
+
+            do {
+                try Task.checkCancellation()
+                let cgImage: CGImage? = await Task.detached(priority: .userInitiated) {
+                    ImagePipeline.shared.renderProxyCIImage(
+                        from: url,
+                        edits: EditParameters(),
+                        maxLongEdge: 1600,
+                        hdrEnabled: false,
+                        lensModel: lensModel,
+                        focalLength: focalLength
+                    ).flatMap { ci in
+                        ImagePipeline.shared.context.createCGImage(
+                            ci,
+                            from: ci.extent,
+                            format: .RGBA8,
+                            colorSpace: ImagePipeline.shared.srgbColorSpace
+                        )
+                    }
+                }.value
+
+                try Task.checkCancellation()
+                guard let cgImage else {
+                    self.isGeneratingMask = false
+                    self.showToast("無法讀取影像以產生遮罩", icon: "exclamationmark.triangle")
+                    return
+                }
+
+                self.mlModalProgress = 0.6
+                guard let maskCI = try await VisionMaskService.generateMask(kind: kind, from: cgImage) else {
+                    guard !Task.isCancelled else { return }
+                    self.isGeneratingMask = false
+                    self.statusMessage = "未偵測到\(kind.rawValue)區域"
+                    self.showToast("未偵測到\(kind.rawValue)區域", icon: "eye.slash")
+                    return
+                }
+                try Task.checkCancellation()
+
+                let layerID = UUID()
+                let fileName = "\(targetID.uuidString)_\(layerID.uuidString).png"
+                try await Task.detached(priority: .userInitiated) {
+                    try VisionMaskService.saveMaskCIImage(maskCI, fileName: fileName, in: maskDir)
+                }.value
+
+                guard !Task.isCancelled, self.primaryPhotoID == targetID else {
+                    self.isGeneratingMask = false
+                    return
+                }
+
+                let newLayer = MaskLayerConfig(
+                    id: layerID,
+                    name: kind.rawValue,
+                    kind: kind,
+                    maskFileName: fileName
+                )
+                self.updatePrimaryEdits(label: "新增遮罩：\(kind.rawValue)") { edits in
+                    edits.maskLayers.append(newLayer)
+                }
+                self.selectedMaskID = newLayer.id
+                self.showMaskOverlay = true
+                self.isGeneratingMask = false
+                self.statusMessage = "已新增\(kind.rawValue)遮罩"
+                self.showToast("已新增\(kind.rawValue)遮罩", icon: "theatermasks.fill")
+            } catch is CancellationError {
+                self.isGeneratingMask = false
+            } catch {
+                guard !Task.isCancelled else {
+                    self.isGeneratingMask = false
+                    return
+                }
+                self.isGeneratingMask = false
+                self.statusMessage = "產生遮罩失敗：\(error.localizedDescription)"
+                self.showToast("產生遮罩失敗", icon: "exclamationmark.triangle")
+            }
+        }
+    }
+
+    public func toggleSAMObjectSelection() {
+        guard isSAMSelectionAvailable else {
+            showToast(
+                "無法啟動：請至「輔助說明 → AI 模型與開源授權」下載完整 SAM 2.1 Tiny (含 PromptEncoder / MaskDecoder)",
+                icon: "exclamationmark.triangle.fill"
+            )
+            return
+        }
+        isSelectingSAMObject.toggle()
+        if isSelectingSAMObject {
+            isPickingFocusPoint = false
+            showSpatialGuides = false
+            statusMessage = "SAM 2.1 選取模式：點擊物件或拖曳框選"
+        } else {
+            statusMessage = "已退出 SAM 2.1 物件選取模式"
+        }
+    }
+
+    public func selectSAMObject(points: [(point: CGPoint, label: Int)] = [], box: CGRect? = nil) {
+        guard isSAMSelectionAvailable else {
+            showToast(
+                "無法啟動：請至「輔助說明 → AI 模型與開源授權」下載完整 SAM 2.1 Tiny (含 PromptEncoder / MaskDecoder)",
+                icon: "exclamationmark.triangle.fill"
+            )
+            return
+        }
+        guard !points.isEmpty || box != nil else { return }
+        guard !isGeneratingMask,
+              let asset = primaryPhoto,
+              let catalog,
+              let maskDir = masksDirectory else { return }
+
+        let targetID = asset.id
+        let lensModel = asset.lensModel
+        let focalLength = asset.focalLength
+        isGeneratingMask = true
+        statusMessage = "正在執行 SAM 2.1 物件分割..."
+        mlModalTaskTitle = "正在執行 SAM 2.1 物件分割..."
+        mlModalDetail = "使用 Core ML (SAM 2.1 Tiny) 計算物件遮罩..."
+        mlModalProgress = 0.25
+
+        mlModalTask?.cancel()
+        mlModalTask = Task {
+            defer {
+                self.clearMLModal()
+                self.mlModalTask = nil
+            }
+            let url: URL
+            if let cached = photoURLCache[targetID] {
+                url = cached
+            } else {
+                let resolved = await catalog.fileURL(for: asset)
+                self.photoURLCache[targetID] = resolved
+                url = resolved
+            }
+
+            do {
+                try Task.checkCancellation()
+                let baseCI: CIImage? = await Task.detached(priority: .userInitiated) {
+                    ImagePipeline.shared.renderProxyCIImage(
+                        from: url,
+                        edits: EditParameters(),
+                        maxLongEdge: 1600,
+                        hdrEnabled: false,
+                        lensModel: lensModel,
+                        focalLength: focalLength
+                    )
+                }.value
+
+                try Task.checkCancellation()
+                guard let baseCI else {
+                    self.isGeneratingMask = false
+                    self.showToast("無法讀取影像以執行 SAM 2.1 分割", icon: "exclamationmark.triangle")
+                    return
+                }
+
+                self.mlModalProgress = 0.55
+                guard let maskCI = try await SAM2CoreMLService.shared.segment(
+                    in: baseCI,
+                    points: points,
+                    box: box,
+                    cacheKey: targetID.uuidString
+                ) else {
+                    guard !Task.isCancelled else { return }
+                    self.isGeneratingMask = false
+                    self.statusMessage = "未偵測到物件區域"
+                    self.showToast("未偵測到物件區域", icon: "eye.slash")
+                    return
+                }
+                try Task.checkCancellation()
+
+                self.mlModalProgress = 0.85
+                let layerID = UUID()
+                let fileName = "\(targetID.uuidString)_\(layerID.uuidString).png"
+                try await Task.detached(priority: .userInitiated) {
+                    try VisionMaskService.saveMaskCIImage(maskCI, fileName: fileName, in: maskDir)
+                }.value
+
+                guard !Task.isCancelled, self.primaryPhotoID == targetID else {
+                    self.isGeneratingMask = false
+                    return
+                }
+
+                let existingCount = (self.primaryPhoto?.edits.maskLayers.filter { $0.kind == .samObject }.count ?? 0) + 1
+                let layerName = "物件 \(existingCount)"
+                let newLayer = MaskLayerConfig(
+                    id: layerID,
+                    name: layerName,
+                    kind: .samObject,
+                    maskFileName: fileName
+                )
+                self.updatePrimaryEdits(label: "SAM 2.1 選取：\(layerName)") { edits in
+                    edits.maskLayers.append(newLayer)
+                }
+                self.selectedMaskID = newLayer.id
+                self.showMaskOverlay = true
+                self.isSelectingSAMObject = false
+                self.isGeneratingMask = false
+                self.statusMessage = "已選取物件遮罩：\(layerName)（可調色或移除）"
+                self.showToast("已選取物件遮罩（可調色或移除）", icon: "sparkles")
+            } catch is CancellationError {
+                self.isGeneratingMask = false
+            } catch {
+                guard !Task.isCancelled else {
+                    self.isGeneratingMask = false
+                    return
+                }
+                self.isGeneratingMask = false
+                self.statusMessage = "SAM 2.1 物件分割失敗：\(error.localizedDescription)"
+                self.showToast("SAM 2.1 物件分割失敗", icon: "exclamationmark.triangle")
+            }
+        }
+    }
+
+    public func removeAndInpaintSelectedMask(_ maskID: UUID) {
+        guard isGenerativeInpaintAvailable else {
+            showToast(
+                "無法啟動生成式移除：尚未安裝本機生成式推論環境 (.venv/r5_ai_runner.py) 與 LaMa 模型",
+                icon: "exclamationmark.triangle.fill"
+            )
+            return
+        }
+        guard !isRunningAITask,
+              let asset = primaryPhoto,
+              let layer = asset.edits.maskLayers.first(where: { $0.id == maskID }),
+              let maskDir = masksDirectory else { return }
+
+        guard var maskCI = VisionMaskService.loadMaskCIImage(fileName: layer.maskFileName, in: maskDir) else {
+            showToast("無法讀取選取的遮罩檔案", icon: "exclamationmark.triangle")
+            return
+        }
+        if layer.invert {
+            maskCI = maskCI.applyingFilter("CIColorInvert").cropped(to: maskCI.extent)
+        }
+
+        guard let normBox = Self.normalizedBoundingBox(of: maskCI) else {
+            showToast("遮罩區域為空，無法移除", icon: "exclamationmark.triangle")
+            return
+        }
+
+        let tier = selectedInpaintTier
+        let prompt = inpaintPrompt
+        let seed = inpaintSeed
+        stageAIEdits(categoryPrefix: "AI 去人物", label: "AI 去人物 (\(tier.rawValue))") { e in
+            e.aiInpaintRegions.append(normBox)
+            e.inpaintTier = tier
+            e.inpaintPrompt = prompt
+            e.inpaintSeed = seed
+        }
+        showMaskOverlay = false
+        statusMessage = "已將「\(layer.name)」加入生成式移除預覽（\(tier.rawValue)，可點「確認套用」）"
+        showToast("已將「\(layer.name)」加入生成式移除預覽", icon: "wand.and.stars")
+    }
+
+    private static func normalizedBoundingBox(of maskCI: CIImage) -> NormalizedRect? {
+        let extent = maskCI.extent
+        guard extent.width > 0, extent.height > 0 else { return nil }
+        let longEdge = max(extent.width, extent.height)
+        let scale = longEdge > 256.0 ? (256.0 / longEdge) : 1.0
+        let scaled = scale < 1.0
+            ? maskCI.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            : maskCI
+        let targetExtent = scaled.extent
+        guard let cgImage = ImagePipeline.shared.context.createCGImage(
+            scaled,
+            from: targetExtent,
+            format: .RGBA8,
+            colorSpace: ImagePipeline.shared.srgbColorSpace
+        ),
+        let dataProvider = cgImage.dataProvider,
+        let cfData = dataProvider.data,
+        let ptr = CFDataGetBytePtr(cfData) else {
+            return nil
+        }
+
+        let w = cgImage.width
+        let h = cgImage.height
+        let bpr = cgImage.bytesPerRow
+        let bpp = max(1, cgImage.bitsPerPixel / 8)
+        var minX = w
+        var maxX = -1
+        var minY = h
+        var maxY = -1
+
+        for y in 0..<h {
+            let row = ptr + y * bpr
+            for x in 0..<w {
+                let lum = row[x * bpp]
+                if lum >= 128 {
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
+                }
+            }
+        }
+
+        guard maxX >= minX, maxY >= minY else { return nil }
+        let nx = max(0.0, min(1.0, Double(minX) / Double(w)))
+        let ny = max(0.0, min(1.0, Double(minY) / Double(h)))
+        let nw = max(0.01, min(1.0 - nx, Double(maxX - minX + 1) / Double(w)))
+        let nh = max(0.01, min(1.0 - ny, Double(maxY - minY + 1) / Double(h)))
+        return NormalizedRect(x: nx, y: ny, width: nw, height: nh)
+    }
+
+    public func deleteMaskLayer(_ id: UUID) {
+        updatePrimaryEdits(label: "刪除遮罩") { edits in
+            edits.maskLayers.removeAll { $0.id == id }
+        }
+        if selectedMaskID == id {
+            selectedMaskID = nil
+            showMaskOverlay = false
+        }
+        showToast("已刪除遮罩", icon: "trash")
+    }
+
+    public func evaluatePrimaryFaceFocusQuality() {
+        guard let asset = primaryPhoto, let catalog else { return }
+        let targetID = asset.id
+        let lensModel = asset.lensModel
+        let focalLength = asset.focalLength
+        statusMessage = "正在評估人臉對焦品質..."
+        mlModalTaskTitle = "正在評估人臉對焦品質"
+        mlModalDetail = "使用 Apple Vision ANE 分析臉部區域與銳利度..."
+        mlModalProgress = 0.35
+
+        mlModalTask?.cancel()
+        mlModalTask = Task {
+            defer {
+                self.clearMLModal()
+                self.mlModalTask = nil
+            }
+            let url: URL
+            if let cached = photoURLCache[targetID] {
+                url = cached
+            } else {
+                let resolved = await catalog.fileURL(for: asset)
+                self.photoURLCache[targetID] = resolved
+                url = resolved
+            }
+            guard !Task.isCancelled else { return }
+
+            let score: Double? = await Task.detached(priority: .userInitiated) {
+                guard let ci = ImagePipeline.shared.renderProxyCIImage(
+                    from: url,
+                    edits: EditParameters(),
+                    maxLongEdge: 1600,
+                    hdrEnabled: false,
+                    lensModel: lensModel,
+                    focalLength: focalLength
+                ),
+                let cg = ImagePipeline.shared.context.createCGImage(
+                    ci,
+                    from: ci.extent,
+                    format: .RGBA8,
+                    colorSpace: ImagePipeline.shared.srgbColorSpace
+                ) else { return nil }
+                return VisionMaskService.detectFaceFocusQuality(in: cg)
+            }.value
+            guard !Task.isCancelled else { return }
+
+            if let score {
+                self.faceQualityScores[targetID] = score
+                let pct = Int((score * 100).rounded())
+                self.statusMessage = "人臉對焦品質：\(pct)%"
+                self.showToast("人臉對焦品質：\(pct)%", icon: "face.smiling")
+            } else {
+                self.statusMessage = "未偵測到人臉"
+                self.showToast("未偵測到人臉", icon: "person.slash")
+            }
+        }
+    }
+
+    // MARK: - Similar Photo Search (Vision ANE)
+
+    public func findSimilarPhotos() {
+        guard !isSearchingSimilar, let target = primaryPhoto, let catalog else { return }
+        isSearchingSimilar = true
+        isIndexingSimilar = true
+        similarSearchProgress = 0.0
+        statusMessage = "正在透過 ANE 分析相似照片..."
+        mlModalTaskTitle = "正在分析相似照片 (Vision FeaturePrint)"
+        mlModalDetail = "正在建立或比對相片特徵向量..."
+        mlModalProgress = 0.0
+
+        let allAssets = photos
+        let targetID = target.id
+
+        mlModalTask?.cancel()
+        mlModalTask = Task {
+            defer {
+                self.clearMLModal()
+                self.mlModalTask = nil
+            }
+            let prints = await SimilarPhotoIndexer.shared.indexMissingPhotos(
+                assets: allAssets,
+                catalog: catalog
+            ) { done, total in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isSearchingSimilar else { return }
+                    let p = Double(done) / Double(max(1, total))
+                    self.similarSearchProgress = p
+                    self.mlModalProgress = p
+                    self.mlModalDetail = "已索引 \(done) / \(total) 張相片..."
+                }
+            }
+            guard !Task.isCancelled else {
+                self.isIndexingSimilar = false
+                self.isSearchingSimilar = false
+                self.similarSearchProgress = nil
+                return
+            }
+            self.mlModalDetail = "正在比對相似度..."
+
+            let results = await Task.detached(priority: .userInitiated) {
+                SimilarPhotoIndexer.shared.findSimilarPhotos(
+                    to: targetID,
+                    featurePrints: prints,
+                    limit: 20,
+                    maxDistance: nil
+                )
+            }.value
+            guard !Task.isCancelled else {
+                self.isIndexingSimilar = false
+                self.isSearchingSimilar = false
+                self.similarSearchProgress = nil
+                return
+            }
+
+            self.isIndexingSimilar = false
+            self.isSearchingSimilar = false
+            self.similarSearchProgress = nil
+
+            if results.isEmpty {
+                self.statusMessage = "未找到其他相似照片"
+                self.showToast("未找到其他相似照片", icon: "photo.stack")
+                return
+            }
+
+            self.similarPhotoIDs = [targetID] + results.map(\.id)
+            self.rebuildPhotoCollections()
+            let msg = "找到 \(results.count) 張相似照片"
+            self.statusMessage = msg
+            self.showToast(msg, icon: "sparkles.rectangle.stack")
+        }
+    }
+
+    public func clearSimilarFilter() {
+        guard similarPhotoIDs != nil else { return }
+        similarPhotoIDs = nil
+        rebuildPhotoCollections()
+        statusMessage = "已清除相似照片篩選"
+        showToast("已清除相似照片篩選", icon: "line.3.horizontal.decrease.circle")
     }
 }

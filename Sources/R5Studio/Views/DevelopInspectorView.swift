@@ -1,5 +1,14 @@
 import SwiftUI
 
+private struct InspectorControlMetrics {
+    var compact: Bool = false
+    var sliderBarHeight: CGFloat = 16
+    var sliderKnobSize: CGFloat = 14
+    var rowSpacing: CGFloat = 4
+    var buttonHeight: CGFloat = 24
+    var fontSize: CGFloat = 10.5
+}
+
 enum DevelopInspectorLayoutMode {
     case singleColumn
     case dualScreenSpread
@@ -15,6 +24,7 @@ struct DevelopInspectorView: View {
     @State private var expandCurveLevels = false
     @State private var expandDetail = false
     @State private var expandHDR = false
+    @State private var expandLensBlur = false
     @State private var expandGeometry = false
     @State private var showPastePopover = false
     @State private var showSyncPopover = false
@@ -52,13 +62,17 @@ struct DevelopInspectorView: View {
 
                     Divider()
 
+                    maskTargetSelectorBar(photo: photo)
+
+                    Divider()
+
                     CollapsibleInspectorSection(
                         title: "光影",
                         isExpanded: $expandLight,
                         headerActions: {
                             SectionHeaderActions(
-                                onAuto: { viewModel.autoLight() },
-                                onReset: { viewModel.resetLight() }
+                                onAuto: viewModel.selectedMaskID == nil ? { viewModel.autoLight() } : nil,
+                                onReset: { resetCurrentLight() }
                             )
                         }
                     ) {
@@ -72,8 +86,8 @@ struct DevelopInspectorView: View {
                         isExpanded: $expandColor,
                         headerActions: {
                             SectionHeaderActions(
-                                onAuto: { viewModel.autoColor() },
-                                onReset: { viewModel.resetColor() }
+                                onAuto: viewModel.selectedMaskID == nil ? { viewModel.autoColor() } : nil,
+                                onReset: { resetCurrentColor() }
                             )
                         }
                     ) {
@@ -110,8 +124,8 @@ struct DevelopInspectorView: View {
                         isExpanded: $expandDetail,
                         headerActions: {
                             SectionHeaderActions(
-                                onAuto: { viewModel.autoDetail() },
-                                onReset: { viewModel.resetDetail() }
+                                onAuto: viewModel.selectedMaskID == nil ? { viewModel.autoDetail() } : nil,
+                                onReset: { resetCurrentDetail() }
                             )
                         }
                     ) {
@@ -131,6 +145,21 @@ struct DevelopInspectorView: View {
                         }
                     ) {
                         hdrSection()
+                    }
+
+                    Divider()
+
+                    CollapsibleInspectorSection(
+                        title: "鏡頭景深",
+                        isExpanded: $expandLensBlur,
+                        headerActions: {
+                            SectionHeaderActions(
+                                onAuto: nil,
+                                onReset: { viewModel.resetLensBlur() }
+                            )
+                        }
+                    ) {
+                        lensBlurSection()
                     }
 
                     Divider()
@@ -166,24 +195,44 @@ struct DevelopInspectorView: View {
 
     private var dualScreenSpreadBody: some View {
         GeometryReader { geo in
-            let isTight = geo.size.height < 690
-            let colSpacing: CGFloat = isTight ? 6 : 8
-            let pad: CGFloat = isTight ? 6 : 10
+            let widthScale = min(max(geo.size.width / 1100.0, 0.85), 1.55)
+            let heightScale = min(max(geo.size.height / 720.0, 0.85), 1.50)
+            let scale = min(widthScale, heightScale)
+            let t = min(1.0, max(0.0, (scale - 0.85) / (1.50 - 0.85)))
+
+            let sliderBarHeight: CGFloat = 24 + t * 6      // 24...30pt
+            let sliderKnobSize: CGFloat = 18 + t * 4       // 18...22pt
+            let rowSpacing: CGFloat = 7 + t * 3            // 7...10pt
+            let buttonHeight: CGFloat = 26 + t * 6         // 26...32pt
+            let fontSize: CGFloat = 11 + t * 2             // 11...13pt
+
+            let metrics = InspectorControlMetrics(
+                compact: false,
+                sliderBarHeight: sliderBarHeight,
+                sliderKnobSize: sliderKnobSize,
+                rowSpacing: rowSpacing,
+                buttonHeight: buttonHeight,
+                fontSize: fontSize
+            )
+
+            let colSpacing: CGFloat = min(18, max(10, geo.size.width * 0.012))
+            let vSpacing: CGFloat = min(14, max(8, geo.size.height * 0.014))
+            let pad: CGFloat = min(16, max(10, geo.size.width * 0.012))
             let usableW = max(600, geo.size.width - pad * 2 - colSpacing * 2)
-            let col1W = usableW * 0.35
+            let col1W = usableW * 0.34
             let col2W = usableW * 0.33
-            let col3W = usableW * 0.32
+            let col3W = usableW * 0.33
 
             if let photo = viewModel.primaryPhoto {
                 HStack(alignment: .top, spacing: colSpacing) {
-                    // Column 1: Header, Histogram, 3x2 Style Grid, Levels & Tone Curve
-                    VStack(alignment: .leading, spacing: isTight ? 5 : 7) {
-                        headerSection(compact: true)
+                    // Column 1: Header, Histogram, 5-Button Style Grid, Levels & Tone Curve
+                    VStack(alignment: .leading, spacing: vSpacing) {
+                        headerSection(compact: false)
                         HistogramView(histogram: viewModel.histogram)
 
                         CompactSectionCard(
                             title: "風格",
-                            compact: isTight,
+                            compact: false,
                             headerActions: {
                                 SectionHeaderActions(
                                     onAuto: { viewModel.applyAutoTone() },
@@ -191,12 +240,12 @@ struct DevelopInspectorView: View {
                                 )
                             }
                         ) {
-                            looksSection(compact: true)
+                            looksSection(metrics: metrics)
                         }
 
                         CompactSectionCard(
                             title: "色階曲線",
-                            compact: isTight,
+                            compact: false,
                             headerActions: {
                                 SectionHeaderActions(
                                     onAuto: { viewModel.autoLevels() },
@@ -204,8 +253,8 @@ struct DevelopInspectorView: View {
                                 )
                             }
                         ) {
-                            VStack(alignment: .leading, spacing: isTight ? 4 : 6) {
-                                levelsSection(compact: true)
+                            VStack(alignment: .leading, spacing: rowSpacing) {
+                                levelsSection(metrics: metrics)
                                 ToneCurveView(
                                     masterPoints: binding(\.curvePoints),
                                     redPoints: binding(\.curveRed),
@@ -219,63 +268,67 @@ struct DevelopInspectorView: View {
                     }
                     .frame(width: col1W, alignment: .topLeading)
 
-                    // Column 2: Light, Color, Detail & HDR
-                    VStack(alignment: .leading, spacing: isTight ? 5 : 7) {
+                    // Column 2: Target Selector, Light, Color
+                    VStack(alignment: .leading, spacing: vSpacing) {
+                        maskTargetSelectorBar(photo: photo, metrics: metrics)
+
                         CompactSectionCard(
                             title: "光影",
-                            compact: isTight,
+                            compact: false,
                             headerActions: {
                                 SectionHeaderActions(
-                                    onAuto: { viewModel.autoLight() },
-                                    onReset: { viewModel.resetLight() }
+                                    onAuto: viewModel.selectedMaskID == nil ? { viewModel.autoLight() } : nil,
+                                    onReset: { resetCurrentLight() }
                                 )
                             }
                         ) {
-                            lightSection(compact: true)
+                            lightSection(metrics: metrics)
                         }
 
                         CompactSectionCard(
                             title: "色彩",
-                            compact: isTight,
+                            compact: false,
                             headerActions: {
                                 SectionHeaderActions(
-                                    onAuto: { viewModel.autoColor() },
-                                    onReset: { viewModel.resetColor() }
+                                    onAuto: viewModel.selectedMaskID == nil ? { viewModel.autoColor() } : nil,
+                                    onReset: { resetCurrentColor() }
                                 )
                             }
                         ) {
-                            colorSection(compact: true)
-                        }
-
-                        CompactSectionCard(
-                            title: "細節與 HDR",
-                            compact: isTight,
-                            headerActions: {
-                                SectionHeaderActions(
-                                    onAuto: { viewModel.autoDetail() },
-                                    onReset: {
-                                        viewModel.resetDetail()
-                                        viewModel.resetHDR()
-                                    }
-                                )
-                            }
-                        ) {
-                            VStack(alignment: .leading, spacing: isTight ? 4 : 6) {
-                                detailSection(compact: true)
-                                Divider()
-                                hdrSection(compact: true)
-                            }
+                            colorSection(metrics: metrics)
                         }
 
                         Spacer(minLength: 0)
                     }
                     .frame(width: col2W, alignment: .topLeading)
 
-                    // Column 3: Geometry
-                    VStack(alignment: .leading, spacing: isTight ? 5 : 7) {
+                    // Column 3: Detail & HDR, Geometry, Lens Blur
+                    VStack(alignment: .leading, spacing: vSpacing) {
+                        CompactSectionCard(
+                            title: "細節與 HDR",
+                            compact: false,
+                            headerActions: {
+                                SectionHeaderActions(
+                                    onAuto: viewModel.selectedMaskID == nil ? { viewModel.autoDetail() } : nil,
+                                    onReset: {
+                                        resetCurrentDetail()
+                                        if viewModel.selectedMaskID == nil {
+                                            viewModel.resetHDR()
+                                        }
+                                    }
+                                )
+                            }
+                        ) {
+                            VStack(alignment: .leading, spacing: rowSpacing) {
+                                detailSection(metrics: metrics)
+                                Divider()
+                                hdrSection(metrics: metrics)
+                            }
+                        }
+
                         CompactSectionCard(
                             title: "空間裁切",
-                            compact: isTight,
+                            compact: false,
                             headerActions: {
                                 SectionHeaderActions(
                                     autoTitle: viewModel.isComputingAutoGeometry ? "分析中" : "自動",
@@ -285,7 +338,20 @@ struct DevelopInspectorView: View {
                                 )
                             }
                         ) {
-                            geometrySection(photo: photo, compact: true)
+                            geometrySection(photo: photo, metrics: metrics)
+                        }
+
+                        CompactSectionCard(
+                            title: "鏡頭景深",
+                            compact: false,
+                            headerActions: {
+                                SectionHeaderActions(
+                                    onAuto: nil,
+                                    onReset: { viewModel.resetLensBlur() }
+                                )
+                            }
+                        ) {
+                            lensBlurSection(metrics: metrics)
                         }
 
                         Spacer(minLength: 0)
@@ -415,7 +481,8 @@ struct DevelopInspectorView: View {
     }
 
     @ViewBuilder
-    private func looksSection(compact: Bool = false) -> some View {
+    private func looksSection(metrics: InspectorControlMetrics = InspectorControlMetrics()) -> some View {
+        let compact = metrics.compact
         let columns = [
             GridItem(.flexible(), spacing: 4),
             GridItem(.flexible(), spacing: 4),
@@ -426,7 +493,7 @@ struct DevelopInspectorView: View {
         VStack(alignment: .leading, spacing: compact ? 4 : 6) {
             HStack(spacing: 4) {
                 Text("輸出")
-                    .font(.system(size: compact ? 10 : 10.5, weight: .medium))
+                    .font(.system(size: compact ? 10 : metrics.fontSize, weight: .medium))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer(minLength: 2)
@@ -434,22 +501,32 @@ struct DevelopInspectorView: View {
             }
 
             LazyVGrid(columns: columns, spacing: 4) {
-                styleGridButton(title: "無風格", isActive: activeID == "none", compact: compact) {
+                styleGridButton(title: "無風格", isActive: activeID == "none", metrics: metrics) {
                     viewModel.resetLookAndTone()
                 }
-                styleGridButton(title: "自動", isActive: activeID == "aiRecommend", compact: compact) {
+                styleGridButton(title: "強化", isActive: activeID == "aiRecommend", metrics: metrics) {
                     viewModel.applyAIRecommendation()
                 }
-                styleGridButton(title: "Vic", isActive: activeID == MasterLook.vicStyle.rawValue, compact: compact) {
-                    viewModel.applyMasterLook(.vicStyle)
-                }
-                styleGridButton(title: "3D LUT", isActive: activeID == MasterLook.vicNeuralLUT.rawValue, compact: compact) {
+                .help("強化 (直方圖+Vision)：依據影像亮度直方圖與 Apple Vision 分析自動調整曝光與色調")
+
+                styleGridButton(
+                    title: "3D LUT",
+                    isActive: activeID == MasterLook.vicNeuralLUT.rawValue,
+                    isUnavailable: !viewModel.isVicLUTAvailable,
+                    metrics: metrics
+                ) {
                     viewModel.applyMasterLook(.vicNeuralLUT)
                 }
-                styleGridButton(title: "現實", isActive: activeID == MasterLook.natural.rawValue, compact: compact) {
+                .disabled(!viewModel.isVicLUTAvailable)
+                .help(
+                    viewModel.isVicLUTAvailable
+                        ? "套用個人化 Vic 3D LUT Core ML 模型"
+                        : "無法啟動：找不到 VicIA3DLUT.mlpackage 或 vic_basis_luts.bin，請放置於 ~/Library/Application Support/R5Studio/Models/vic_ia3dlut/"
+                )
+                styleGridButton(title: "現實", isActive: activeID == MasterLook.natural.rawValue, metrics: metrics) {
                     viewModel.applyMasterLook(.natural)
                 }
-                styleGridButton(title: "黑白", isActive: activeID == MasterLook.blackAndWhite.rawValue, compact: compact) {
+                styleGridButton(title: "黑白", isActive: activeID == MasterLook.blackAndWhite.rawValue, metrics: metrics) {
                     viewModel.applyMasterLook(.blackAndWhite)
                 }
             }
@@ -457,143 +534,419 @@ struct DevelopInspectorView: View {
     }
 
     @ViewBuilder
-    private func styleGridButton(title: String, isActive: Bool, compact: Bool, action: @escaping () -> Void) -> some View {
-        let height: CGFloat = compact ? 21 : 24
+    private func styleGridButton(
+        title: String,
+        isActive: Bool,
+        isUnavailable: Bool = false,
+        metrics: InspectorControlMetrics,
+        action: @escaping () -> Void
+    ) -> some View {
+        let height: CGFloat = metrics.compact ? 21 : metrics.buttonHeight
+        Button(action: action) {
+            HStack(spacing: 3) {
+                if isUnavailable {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: metrics.compact ? 8 : 9))
+                        .foregroundStyle(.orange)
+                }
+                Text(title)
+                    .font(.system(size: metrics.compact ? 10 : metrics.fontSize, weight: isActive ? .semibold : .regular))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.72)
+                    .foregroundStyle(isActive ? Color.white : (isUnavailable ? Color.secondary : Color.primary))
+            }
+            .frame(maxWidth: .infinity, minHeight: height, maxHeight: height)
+            .padding(.horizontal, 3)
+            .background(
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(isActive ? Color.accentColor : Color(nsColor: .controlBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 5)
+                    .stroke(isActive ? Color.accentColor : Color(nsColor: .separatorColor).opacity(0.7), lineWidth: 0.8)
+            )
+            .opacity(isUnavailable ? 0.65 : 1.0)
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func maskTargetSelectorBar(photo: PhotoAsset, metrics: InspectorControlMetrics = InspectorControlMetrics()) -> some View {
+        let compact = metrics.compact
+        let layers = photo.edits.maskLayers
+        let selectedMask = layers.first(where: { $0.id == viewModel.selectedMaskID })
+
+        VStack(alignment: .leading, spacing: compact ? 4 : 5) {
+            HStack(spacing: 4) {
+                Text("編輯對象")
+                    .font(.system(size: compact ? 10 : metrics.fontSize, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        targetPillButton(
+                            title: "全圖",
+                            isSelected: viewModel.selectedMaskID == nil,
+                            compact: compact
+                        ) {
+                            viewModel.selectedMaskID = nil
+                            viewModel.showMaskOverlay = false
+                        }
+
+                        ForEach(layers) { layer in
+                            targetPillButton(
+                                title: layer.name,
+                                isSelected: viewModel.selectedMaskID == layer.id,
+                                compact: compact
+                            ) {
+                                viewModel.selectedMaskID = layer.id
+                            }
+                        }
+                    }
+                }
+
+                Button {
+                    viewModel.createVisionMask(kind: .subject)
+                } label: {
+                    Text("+主體")
+                        .font(.system(size: compact ? 9.5 : 10, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .lineLimit(1)
+                        .padding(.horizontal, compact ? 6 : 7)
+                        .padding(.vertical, compact ? 2.5 : 3)
+                        .background(
+                            Capsule()
+                                .fill(Color.accentColor.opacity(0.12))
+                        )
+                        .overlay(
+                            Capsule()
+                                .stroke(Color.accentColor.opacity(0.45), lineWidth: 0.7)
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(viewModel.isGeneratingMask)
+                .help("一鍵主體遮罩 (ANE)")
+
+                let samAvailable = SAM2CoreMLService.shared.isAvailable
+                Button {
+                    viewModel.toggleSAMObjectSelection()
+                } label: {
+                    HStack(spacing: 3) {
+                        if !samAvailable {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: compact ? 8.5 : 9))
+                                .foregroundStyle(.orange)
+                        }
+                        Text("+物件")
+                            .font(.system(size: compact ? 9.5 : 10, weight: .semibold))
+                            .foregroundStyle(
+                                samAvailable
+                                    ? (viewModel.isSelectingSAMObject ? Color.white : Color.cyan)
+                                    : Color.secondary
+                            )
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, compact ? 6 : 7)
+                    .padding(.vertical, compact ? 2.5 : 3)
+                    .background(
+                        Capsule()
+                            .fill(
+                                samAvailable
+                                    ? (viewModel.isSelectingSAMObject ? Color.cyan : Color.cyan.opacity(0.12))
+                                    : Color.secondary.opacity(0.12)
+                            )
+                    )
+                    .overlay(
+                        Capsule()
+                            .stroke(
+                                samAvailable ? Color.cyan.opacity(0.55) : Color.secondary.opacity(0.3),
+                                lineWidth: 0.7
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+                .opacity(samAvailable ? 1.0 : 0.65)
+                .disabled(!samAvailable || viewModel.isGeneratingMask)
+                .help(
+                    samAvailable
+                        ? "SAM 2.1 點選或框選物件遮罩 (支援調色或移除)"
+                        : "無法啟動：請至「輔助說明 → AI 模型與開源授權」下載完整 SAM 2.1 Tiny (含 PromptEncoder / MaskDecoder)"
+                )
+
+                Menu {
+                    Button("一鍵主體遮罩") {
+                        viewModel.createVisionMask(kind: .subject)
+                    }
+                    Button("一鍵人像遮罩") {
+                        viewModel.createVisionMask(kind: .person)
+                    }
+                    Button("一鍵天空遮罩") {
+                        viewModel.createVisionMask(kind: .sky)
+                    }
+                } label: {
+                    if viewModel.isGeneratingMask {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .frame(width: 18, height: 18)
+                    } else {
+                        Image(systemName: "plus")
+                            .font(.system(size: compact ? 9.5 : 10.5, weight: .semibold))
+                            .frame(width: 20, height: 18)
+                    }
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .disabled(viewModel.isGeneratingMask)
+                .help("新增 ANE 智慧遮罩")
+            }
+
+            if let selectedMask {
+                VStack(alignment: .leading, spacing: compact ? 3 : 4) {
+                    GradientEditSlider(
+                        title: "羽化",
+                        value: maskPropertyBinding(\.feather, default: 8.0, label: "調整遮罩羽化"),
+                        range: 0.0...40.0,
+                        step: 0.5,
+                        format: "%.0f",
+                        defaultValue: 8.0,
+                        compact: compact,
+                        sliderBarHeight: metrics.sliderBarHeight,
+                        sliderKnobSize: metrics.sliderKnobSize
+                    )
+
+                    HStack(spacing: 4) {
+                        Button {
+                            let current = selectedMask.invert
+                            maskPropertyBinding(\.invert, default: false, label: "反轉遮罩").wrappedValue = !current
+                        } label: {
+                            Label("反轉", systemImage: "circle.lefthalf.filled")
+                                .font(.system(size: compact ? 9.5 : 10))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .tint(selectedMask.invert ? .accentColor : nil)
+
+                        Button {
+                            viewModel.showMaskOverlay.toggle()
+                        } label: {
+                            Label("顯示遮罩", systemImage: viewModel.showMaskOverlay ? "eye.fill" : "eye")
+                                .font(.system(size: compact ? 9.5 : 10))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .tint(viewModel.showMaskOverlay ? .pink : nil)
+
+                        let inpaintAvailable = viewModel.isGenerativeInpaintAvailable
+                        Button {
+                            viewModel.removeAndInpaintSelectedMask(selectedMask.id)
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: inpaintAvailable ? "wand.and.stars" : "exclamationmark.triangle.fill")
+                                    .font(.system(size: compact ? 8.5 : 9))
+                                    .foregroundStyle(inpaintAvailable ? Color.primary : Color.orange)
+                                Text("移除並生成")
+                                    .font(.system(size: compact ? 9.5 : 10))
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .opacity(inpaintAvailable ? 1.0 : 0.65)
+                        .disabled(!inpaintAvailable || viewModel.isRunningAITask)
+                        .help(
+                            inpaintAvailable
+                                ? "使用本機生成式模型移除此遮罩物件"
+                                : "無法啟動生成式移除：尚未安裝本機生成式推論環境 (.venv/r5_ai_runner.py) 與 LaMa 模型；目前仍可直接用右側滑桿對該物件調色"
+                        )
+
+                        Spacer(minLength: 2)
+
+                        Button(role: .destructive) {
+                            viewModel.deleteMaskLayer(selectedMask.id)
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.system(size: compact ? 9.5 : 10))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .help("刪除此遮罩")
+                    }
+                }
+                .padding(compact ? 5 : 6)
+                .background(Color(nsColor: .controlBackgroundColor).opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(Color.accentColor.opacity(0.35), lineWidth: 0.7)
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func targetPillButton(title: String, isSelected: Bool, compact: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: compact ? 10 : 10.5, weight: isActive ? .semibold : .regular))
+                .font(.system(size: compact ? 9.5 : 10, weight: isSelected ? .semibold : .regular))
+                .foregroundStyle(isSelected ? Color.white : Color.primary)
                 .lineLimit(1)
-                .minimumScaleFactor(0.72)
-                .foregroundStyle(isActive ? Color.white : Color.primary)
-                .frame(maxWidth: .infinity, minHeight: height, maxHeight: height)
-                .padding(.horizontal, 3)
+                .padding(.horizontal, compact ? 7 : 8)
+                .padding(.vertical, compact ? 2.5 : 3)
                 .background(
-                    RoundedRectangle(cornerRadius: 5)
-                        .fill(isActive ? Color.accentColor : Color(nsColor: .controlBackgroundColor))
+                    Capsule()
+                        .fill(isSelected ? Color.accentColor : Color(nsColor: .controlBackgroundColor))
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 5)
-                        .stroke(isActive ? Color.accentColor : Color(nsColor: .separatorColor).opacity(0.7), lineWidth: 0.8)
+                    Capsule()
+                        .stroke(isSelected ? Color.accentColor : Color(nsColor: .separatorColor).opacity(0.7), lineWidth: 0.7)
                 )
         }
         .buttonStyle(.plain)
     }
 
     @ViewBuilder
-    private func lightSection(compact: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: compact ? 3 : 4) {
+    private func lightSection(metrics: InspectorControlMetrics = InspectorControlMetrics()) -> some View {
+        let compact = metrics.compact
+        VStack(alignment: .leading, spacing: compact ? 3 : metrics.rowSpacing) {
             GradientEditSlider(
                 title: "曝光",
-                value: binding(\.exposure),
+                value: toneBinding(\.exposure, local: \.exposure),
                 range: -4.0...4.0,
                 step: 0.05,
                 format: "%.2f",
                 gradient: [.black, .gray, .white],
-                compact: compact
+                compact: compact,
+                sliderBarHeight: metrics.sliderBarHeight,
+                sliderKnobSize: metrics.sliderKnobSize
             )
             GradientEditSlider(
                 title: "對比",
-                value: binding(\.contrast),
+                value: toneBinding(\.contrast, local: \.contrast),
                 range: -1.0...1.0,
                 step: 0.02,
                 gradient: [Color(white: 0.45), Color(white: 0.2), .white],
-                compact: compact
+                compact: compact,
+                sliderBarHeight: metrics.sliderBarHeight,
+                sliderKnobSize: metrics.sliderKnobSize
             )
             GradientEditSlider(
                 title: "亮部",
-                value: binding(\.highlights),
+                value: toneBinding(\.highlights, local: \.highlights),
                 range: -1.0...1.0,
                 step: 0.02,
                 gradient: [Color(white: 0.98), Color(white: 0.72), Color(white: 0.42)],
-                compact: compact
+                compact: compact,
+                sliderBarHeight: metrics.sliderBarHeight,
+                sliderKnobSize: metrics.sliderKnobSize
             )
             GradientEditSlider(
                 title: "暗部",
-                value: binding(\.shadows),
+                value: toneBinding(\.shadows, local: \.shadows),
                 range: -1.0...1.0,
                 step: 0.02,
                 gradient: [Color(white: 0.58), Color(white: 0.28), .black],
-                compact: compact
+                compact: compact,
+                sliderBarHeight: metrics.sliderBarHeight,
+                sliderKnobSize: metrics.sliderKnobSize
             )
             GradientEditSlider(
                 title: "白色",
-                value: binding(\.whites),
+                value: toneBinding(\.whites, local: \.whites),
                 range: -1.0...1.0,
                 step: 0.02,
                 gradient: [Color(white: 0.7), .white],
-                compact: compact
+                compact: compact,
+                sliderBarHeight: metrics.sliderBarHeight,
+                sliderKnobSize: metrics.sliderKnobSize
             )
             GradientEditSlider(
                 title: "黑色",
-                value: binding(\.blacks),
+                value: toneBinding(\.blacks, local: \.blacks),
                 range: -1.0...1.0,
                 step: 0.02,
                 gradient: [.black, Color(white: 0.3)],
-                compact: compact
+                compact: compact,
+                sliderBarHeight: metrics.sliderBarHeight,
+                sliderKnobSize: metrics.sliderKnobSize
             )
         }
     }
 
     @ViewBuilder
-    private func colorSection(compact: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: compact ? 3 : 4) {
+    private func colorSection(metrics: InspectorControlMetrics = InspectorControlMetrics()) -> some View {
+        let compact = metrics.compact
+        VStack(alignment: .leading, spacing: compact ? 3 : metrics.rowSpacing) {
             GradientEditSlider(
                 title: "色溫",
-                value: binding(\.temperatureShift),
+                value: toneBinding(\.temperatureShift, local: \.temperatureShift),
                 range: -2000...2000,
                 step: 25,
                 format: "%.0fK",
                 gradient: [.blue, Color(white: 0.85), .orange],
-                compact: compact
+                compact: compact,
+                sliderBarHeight: metrics.sliderBarHeight,
+                sliderKnobSize: metrics.sliderKnobSize
             )
             GradientEditSlider(
                 title: "色調",
-                value: binding(\.tintShift),
+                value: toneBinding(\.tintShift, local: \.tintShift),
                 range: -150...150,
                 step: 2,
                 format: "%.0f",
                 gradient: [.green, Color(white: 0.85), .pink],
-                compact: compact
+                compact: compact,
+                sliderBarHeight: metrics.sliderBarHeight,
+                sliderKnobSize: metrics.sliderKnobSize
             )
-            GradientEditSlider(
-                title: "色相",
-                value: binding(\.hueRotation),
-                range: -180.0...180.0,
-                step: 1.0,
-                format: "%+.0f°",
-                defaultValue: 0.0,
-                gradient: [.cyan, .blue, .purple, .pink, .red, .orange, .yellow, .green, .cyan],
-                compact: compact
-            )
+            if viewModel.selectedMaskID == nil {
+                GradientEditSlider(
+                    title: "色相",
+                    value: binding(\.hueRotation),
+                    range: -180.0...180.0,
+                    step: 1.0,
+                    format: "%+.0f°",
+                    defaultValue: 0.0,
+                    gradient: [.cyan, .blue, .purple, .pink, .red, .orange, .yellow, .green, .cyan],
+                    compact: compact,
+                    sliderBarHeight: metrics.sliderBarHeight,
+                    sliderKnobSize: metrics.sliderKnobSize
+                )
+            }
             GradientEditSlider(
                 title: "鮮豔",
-                value: binding(\.vibrance),
+                value: toneBinding(\.vibrance, local: \.vibrance),
                 range: -1.0...1.0,
                 step: 0.02,
                 gradient: [.gray, .teal, .orange],
-                compact: compact
+                compact: compact,
+                sliderBarHeight: metrics.sliderBarHeight,
+                sliderKnobSize: metrics.sliderKnobSize
             )
             GradientEditSlider(
                 title: "飽和",
-                value: binding(\.saturation),
+                value: toneBinding(\.saturation, local: \.saturation),
                 range: -1.0...1.0,
                 step: 0.02,
                 gradient: [.gray, .red, .yellow, .green, .blue],
-                compact: compact
+                compact: compact,
+                sliderBarHeight: metrics.sliderBarHeight,
+                sliderKnobSize: metrics.sliderKnobSize
             )
         }
     }
 
     @ViewBuilder
-    private func levelsSection(compact: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: compact ? 3 : 4) {
+    private func levelsSection(metrics: InspectorControlMetrics = InspectorControlMetrics()) -> some View {
+        let compact = metrics.compact
+        VStack(alignment: .leading, spacing: compact ? 3 : metrics.rowSpacing) {
             GradientEditSlider(
                 title: "黑階",
                 value: binding(\.levelsBlack),
                 range: 0.0...0.4,
                 step: 0.01,
                 gradient: [.black, .gray],
-                compact: compact
+                compact: compact,
+                sliderBarHeight: metrics.sliderBarHeight,
+                sliderKnobSize: metrics.sliderKnobSize
             )
             GradientEditSlider(
                 title: "灰階",
@@ -602,7 +955,9 @@ struct DevelopInspectorView: View {
                 step: 0.02,
                 defaultValue: 1.0,
                 gradient: [Color(white: 0.25), Color(white: 0.55), Color(white: 0.85)],
-                compact: compact
+                compact: compact,
+                sliderBarHeight: metrics.sliderBarHeight,
+                sliderKnobSize: metrics.sliderKnobSize
             )
             GradientEditSlider(
                 title: "白階",
@@ -611,25 +966,29 @@ struct DevelopInspectorView: View {
                 step: 0.01,
                 defaultValue: 1.0,
                 gradient: [.gray, .white],
-                compact: compact
+                compact: compact,
+                sliderBarHeight: metrics.sliderBarHeight,
+                sliderKnobSize: metrics.sliderKnobSize
             )
         }
     }
 
     @ViewBuilder
-    private func detailSection(compact: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: compact ? 3 : 4) {
-            GradientEditSlider(title: "清晰", value: binding(\.clarity), range: -1.0...1.0, step: 0.02, compact: compact)
-            GradientEditSlider(title: "銳利", value: binding(\.sharpness), range: 0.0...1.0, step: 0.02, defaultValue: 0.35, compact: compact)
+    private func detailSection(metrics: InspectorControlMetrics = InspectorControlMetrics()) -> some View {
+        let compact = metrics.compact
+        VStack(alignment: .leading, spacing: compact ? 3 : metrics.rowSpacing) {
+            GradientEditSlider(title: "清晰", value: toneBinding(\.clarity, local: \.clarity), range: -1.0...1.0, step: 0.02, compact: compact, sliderBarHeight: metrics.sliderBarHeight, sliderKnobSize: metrics.sliderKnobSize)
+            GradientEditSlider(title: "銳利", value: toneBinding(\.sharpness, local: \.sharpness), range: 0.0...1.0, step: 0.02, defaultValue: viewModel.selectedMaskID == nil ? 0.35 : 0.0, compact: compact, sliderBarHeight: metrics.sliderBarHeight, sliderKnobSize: metrics.sliderKnobSize)
         }
     }
 
     @ViewBuilder
-    private func hdrSection(compact: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: compact ? 3 : 4) {
+    private func hdrSection(metrics: InspectorControlMetrics = InspectorControlMetrics()) -> some View {
+        let compact = metrics.compact
+        VStack(alignment: .leading, spacing: compact ? 3 : metrics.rowSpacing) {
             HStack(spacing: 4) {
                 Text("模式")
-                    .font(.system(size: compact ? 10 : 10.5, weight: .medium))
+                    .font(.system(size: compact ? 10 : metrics.fontSize, weight: .medium))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer(minLength: 2)
@@ -643,16 +1002,89 @@ struct DevelopInspectorView: View {
                 format: "%.1f",
                 defaultValue: 2.5,
                 gradient: [.gray, .white, .yellow],
-                compact: compact
+                compact: compact,
+                sliderBarHeight: metrics.sliderBarHeight,
+                sliderKnobSize: metrics.sliderKnobSize
             )
         }
     }
 
     @ViewBuilder
-    private func geometrySection(photo: PhotoAsset, compact: Bool = false) -> some View {
+    private func lensBlurSection(metrics: InspectorControlMetrics = InspectorControlMetrics()) -> some View {
+        let compact = metrics.compact
+        VStack(alignment: .leading, spacing: compact ? 3 : metrics.rowSpacing) {
+            HStack(spacing: 4) {
+                Toggle("啟用", isOn: binding(\.lensBlur.enabled))
+                    .controlSize(.mini)
+                    .font(.system(size: compact ? 10 : metrics.fontSize))
+
+                Spacer(minLength: 2)
+
+                if viewModel.isPickingFocusPoint {
+                    Button {
+                        viewModel.isPickingFocusPoint.toggle()
+                    } label: {
+                        Label("點選對焦", systemImage: "scope")
+                            .lineLimit(1)
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.borderedProminent)
+                    .help("點擊預覽畫面以設定景深對焦點")
+                } else {
+                    Button {
+                        viewModel.isPickingFocusPoint.toggle()
+                    } label: {
+                        Label("點選對焦", systemImage: "scope")
+                            .lineLimit(1)
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.bordered)
+                    .help("點擊預覽畫面以設定景深對焦點")
+                }
+            }
+
+            GradientEditSlider(
+                title: "模糊",
+                value: binding(\.lensBlur.blurAmount),
+                range: 0.0...1.0,
+                step: 0.02,
+                format: "%.2f",
+                defaultValue: 0.45,
+                compact: compact,
+                sliderBarHeight: metrics.sliderBarHeight,
+                sliderKnobSize: metrics.sliderKnobSize
+            )
+            GradientEditSlider(
+                title: "景深",
+                value: binding(\.lensBlur.focusDepth),
+                range: 0.0...1.0,
+                step: 0.01,
+                format: "%.2f",
+                defaultValue: 0.5,
+                compact: compact,
+                sliderBarHeight: metrics.sliderBarHeight,
+                sliderKnobSize: metrics.sliderKnobSize
+            )
+            GradientEditSlider(
+                title: "光斑",
+                value: binding(\.lensBlur.bokehBoost),
+                range: 0.0...1.0,
+                step: 0.02,
+                format: "%.2f",
+                defaultValue: 0.25,
+                compact: compact,
+                sliderBarHeight: metrics.sliderBarHeight,
+                sliderKnobSize: metrics.sliderKnobSize
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func geometrySection(photo: PhotoAsset, metrics: InspectorControlMetrics = InspectorControlMetrics()) -> some View {
+        let compact = metrics.compact
         let edits = photo.edits
         let matchedLens = LensProfileEngine.matchProfile(lensModel: photo.lensModel, focalLength: photo.focalLength)
-        VStack(alignment: .leading, spacing: compact ? 4 : 6) {
+        VStack(alignment: .leading, spacing: compact ? 4 : metrics.rowSpacing) {
             HStack(spacing: 4) {
                 if viewModel.showSpatialGuides {
                     Button {
@@ -703,12 +1135,12 @@ struct DevelopInspectorView: View {
                 .padding(.leading, 2)
             }
 
-            VStack(alignment: .leading, spacing: compact ? 3 : 4) {
-                GradientEditSlider(title: "變形", value: binding(\.lensDistortion), range: -0.5...0.5, step: 0.01, compact: compact)
-                GradientEditSlider(title: "暗角", value: binding(\.lensVignette), range: -1.0...1.0, step: 0.02, compact: compact)
-                GradientEditSlider(title: "垂直", value: binding(\.perspectiveVertical), range: -1.0...1.0, step: 0.02, compact: compact)
-                GradientEditSlider(title: "水平", value: binding(\.perspectiveHorizontal), range: -1.0...1.0, step: 0.02, compact: compact)
-                GradientEditSlider(title: "旋轉", value: binding(\.rotationDegrees), range: -45...45, step: 0.2, format: "%.1f°", compact: compact)
+            VStack(alignment: .leading, spacing: compact ? 3 : metrics.rowSpacing) {
+                GradientEditSlider(title: "變形", value: binding(\.lensDistortion), range: -0.5...0.5, step: 0.01, compact: compact, sliderBarHeight: metrics.sliderBarHeight, sliderKnobSize: metrics.sliderKnobSize)
+                GradientEditSlider(title: "暗角", value: binding(\.lensVignette), range: -1.0...1.0, step: 0.02, compact: compact, sliderBarHeight: metrics.sliderBarHeight, sliderKnobSize: metrics.sliderKnobSize)
+                GradientEditSlider(title: "垂直", value: binding(\.perspectiveVertical), range: -1.0...1.0, step: 0.02, compact: compact, sliderBarHeight: metrics.sliderBarHeight, sliderKnobSize: metrics.sliderKnobSize)
+                GradientEditSlider(title: "水平", value: binding(\.perspectiveHorizontal), range: -1.0...1.0, step: 0.02, compact: compact, sliderBarHeight: metrics.sliderBarHeight, sliderKnobSize: metrics.sliderKnobSize)
+                GradientEditSlider(title: "旋轉", value: binding(\.rotationDegrees), range: -45...45, step: 0.2, format: "%.1f°", compact: compact, sliderBarHeight: metrics.sliderBarHeight, sliderKnobSize: metrics.sliderKnobSize)
             }
 
             HStack(spacing: 4) {
@@ -776,6 +1208,101 @@ struct DevelopInspectorView: View {
                 }
             }
         )
+    }
+
+    private func toneBinding(
+        _ globalKeyPath: WritableKeyPath<EditParameters, Double>,
+        local localKeyPath: WritableKeyPath<LocalToneParameters, Double>
+    ) -> Binding<Double> {
+        Binding(
+            get: {
+                guard let edits = viewModel.primaryPhoto?.edits else {
+                    return EditParameters()[keyPath: globalKeyPath]
+                }
+                if let maskID = viewModel.selectedMaskID,
+                   let layer = edits.maskLayers.first(where: { $0.id == maskID }) {
+                    return layer.tone[keyPath: localKeyPath]
+                }
+                return edits[keyPath: globalKeyPath]
+            },
+            set: { newValue in
+                if let maskID = viewModel.selectedMaskID {
+                    viewModel.updatePrimaryEdits(label: "調整局部遮罩") { edits in
+                        guard let idx = edits.maskLayers.firstIndex(where: { $0.id == maskID }) else { return }
+                        edits.maskLayers[idx].tone[keyPath: localKeyPath] = newValue
+                    }
+                } else {
+                    viewModel.updatePrimaryEdits { edits in
+                        edits[keyPath: globalKeyPath] = newValue
+                    }
+                }
+            }
+        )
+    }
+
+    private func maskPropertyBinding<T>(
+        _ keyPath: WritableKeyPath<MaskLayerConfig, T>,
+        default defaultValue: T,
+        label: String = "調整遮罩屬性"
+    ) -> Binding<T> {
+        Binding(
+            get: {
+                guard let maskID = viewModel.selectedMaskID,
+                      let layer = viewModel.primaryPhoto?.edits.maskLayers.first(where: { $0.id == maskID }) else {
+                    return defaultValue
+                }
+                return layer[keyPath: keyPath]
+            },
+            set: { newValue in
+                guard let maskID = viewModel.selectedMaskID else { return }
+                viewModel.updatePrimaryEdits(label: label) { edits in
+                    guard let idx = edits.maskLayers.firstIndex(where: { $0.id == maskID }) else { return }
+                    edits.maskLayers[idx][keyPath: keyPath] = newValue
+                }
+            }
+        )
+    }
+
+    private func resetCurrentLight() {
+        if let maskID = viewModel.selectedMaskID {
+            viewModel.updatePrimaryEdits(label: "重設遮罩光影") { edits in
+                guard let idx = edits.maskLayers.firstIndex(where: { $0.id == maskID }) else { return }
+                edits.maskLayers[idx].tone.exposure = 0
+                edits.maskLayers[idx].tone.contrast = 0
+                edits.maskLayers[idx].tone.highlights = 0
+                edits.maskLayers[idx].tone.shadows = 0
+                edits.maskLayers[idx].tone.whites = 0
+                edits.maskLayers[idx].tone.blacks = 0
+            }
+        } else {
+            viewModel.resetLight()
+        }
+    }
+
+    private func resetCurrentColor() {
+        if let maskID = viewModel.selectedMaskID {
+            viewModel.updatePrimaryEdits(label: "重設遮罩色彩") { edits in
+                guard let idx = edits.maskLayers.firstIndex(where: { $0.id == maskID }) else { return }
+                edits.maskLayers[idx].tone.temperatureShift = 0
+                edits.maskLayers[idx].tone.tintShift = 0
+                edits.maskLayers[idx].tone.vibrance = 0
+                edits.maskLayers[idx].tone.saturation = 0
+            }
+        } else {
+            viewModel.resetColor()
+        }
+    }
+
+    private func resetCurrentDetail() {
+        if let maskID = viewModel.selectedMaskID {
+            viewModel.updatePrimaryEdits(label: "重設遮罩細節") { edits in
+                guard let idx = edits.maskLayers.firstIndex(where: { $0.id == maskID }) else { return }
+                edits.maskLayers[idx].tone.clarity = 0
+                edits.maskLayers[idx].tone.sharpness = 0
+            }
+        } else {
+            viewModel.resetDetail()
+        }
     }
 
     private func applyAspectCrop(_ ratio: CropAspectRatio) {
@@ -1005,19 +1532,26 @@ struct GradientEditSlider: View {
     var defaultValue: Double = 0.0
     var gradient: [Color]? = nil
     var compact: Bool = false
+    var sliderBarHeight: CGFloat = 16
+    var sliderKnobSize: CGFloat = 14
 
     var body: some View {
         let span = max(0.0001, range.upperBound - range.lowerBound)
         let normalized = max(0, min(1, (value - range.lowerBound) / span))
-        let rowHeight: CGFloat = compact ? 14 : 16
-        let thumbSize: CGFloat = compact ? 9.5 : 11
-        let trackHeight: CGFloat = compact ? 4 : 5
+        let isSpacious = sliderBarHeight > 18
+        let rowHeight: CGFloat = isSpacious ? sliderBarHeight : (compact ? 14 : sliderBarHeight)
+        let thumbSize: CGFloat = isSpacious ? sliderKnobSize : (compact ? min(9.5, sliderKnobSize) : min(11, sliderKnobSize))
+        let trackHeight: CGFloat = isSpacious ? max(8, sliderBarHeight * 0.42) : (compact ? 4 : 5)
+        let titleFontSize: CGFloat = isSpacious ? min(13.5, max(11.5, sliderBarHeight * 0.46)) : (compact ? 10 : 10.5)
+        let valueFontSize: CGFloat = isSpacious ? min(12.5, max(10.5, sliderBarHeight * 0.42)) : (compact ? 9.5 : 10)
+        let labelW: CGFloat = isSpacious ? min(44, max(34, sliderBarHeight * 1.45)) : 26
+        let valueW: CGFloat = isSpacious ? min(54, max(42, sliderBarHeight * 1.75)) : 36
 
-        HStack(spacing: 5) {
+        HStack(spacing: isSpacious ? 8 : 5) {
             Text(title)
-                .font(.system(size: compact ? 10 : 10.5, weight: .medium))
+                .font(.system(size: titleFontSize, weight: .medium))
                 .foregroundStyle(.secondary)
-                .frame(width: 26, alignment: .leading)
+                .frame(width: labelW, alignment: .leading)
                 .lineLimit(1)
                 .contentShape(Rectangle())
                 .onTapGesture(count: 2) {
@@ -1037,7 +1571,7 @@ struct GradientEditSlider: View {
                     } else {
                         Capsule()
                             .fill(Color.white.opacity(0.18))
-                            .frame(height: max(3.5, trackHeight - 1))
+                            .frame(height: isSpacious ? trackHeight : max(3.5, trackHeight - 1))
                     }
 
                     Circle()
@@ -1067,9 +1601,9 @@ struct GradientEditSlider: View {
             .frame(height: rowHeight)
 
             Text(String(format: format, value))
-                .font(.system(size: compact ? 9.5 : 10).monospacedDigit())
+                .font(.system(size: valueFontSize).monospacedDigit())
                 .foregroundStyle(.secondary)
-                .frame(width: 36, alignment: .trailing)
+                .frame(width: valueW, alignment: .trailing)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
                 .contentShape(Rectangle())

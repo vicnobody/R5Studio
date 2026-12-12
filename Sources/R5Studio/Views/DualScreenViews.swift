@@ -32,9 +32,9 @@ final class KeyboardShortcutMonitorNSView: NSView {
     private var lastPanTickTime: CFTimeInterval = 0
     private var lastExpectedPanOffset: CGSize? = nil
 
-    private static let baseAcceleration: CGFloat = 2800.0
-    private static let baseMaxSpeed: CGFloat = 1400.0
-    private static let baseInitialImpulse: CGFloat = 140.0
+    private static let baseAcceleration: CGFloat = 6500.0
+    private static let baseMaxSpeed: CGFloat = 2600.0
+    private static let baseInitialImpulse: CGFloat = 300.0
     private static let dampingRate: CGFloat = 16.0
     private static let stopSpeedThreshold: CGFloat = 1.0
 
@@ -105,6 +105,16 @@ final class KeyboardShortcutMonitorNSView: NSView {
                         return nil
                     }
 
+                    // Cmd+Delete / Cmd+Backspace -> Empty Trash prompt when viewing trash
+                    if flags.subtracting([.numericPad, .function]) == .command && (keyCode == 51 || keyCode == 117) {
+                        let handled = MainActor.assumeIsolated { () -> Bool in
+                            guard viewModel.viewingTrash, !viewModel.trashedPhotos.isEmpty else { return false }
+                            viewModel.showEmptyTrashAlert = true
+                            return true
+                        }
+                        if handled { return nil }
+                    }
+
                     // Zoom shortcuts: Ctrl/Cmd + (+/=), Ctrl/Cmd + (-), Ctrl/Cmd + 0
                     let baseFlags = flags.subtracting([.numericPad, .function])
                     let isZoomModifier = baseFlags == .control
@@ -129,9 +139,19 @@ final class KeyboardShortcutMonitorNSView: NSView {
                         }
                     }
 
-                    // Unmodified single-key shortcuts: 0-5 star ratings, R crop, \ before/after, WASD smooth pan when zoomed
+                    // Unmodified single-key shortcuts: 0-5 star ratings, R crop, \ before/after, Delete/Backspace trash/restore, WASD smooth pan when zoomed
                     let cleanFlags = flags.subtracting([.capsLock, .numericPad, .function])
                     if cleanFlags.isEmpty {
+                        if keyCode == 51 || keyCode == 117 {
+                            MainActor.assumeIsolated {
+                                if viewModel.viewingTrash {
+                                    viewModel.restoreFromTrash()
+                                } else {
+                                    viewModel.moveToTrash()
+                                }
+                            }
+                            return nil
+                        }
                         let lower = chars.lowercased()
                         if let digit = Int(chars), (0...5).contains(digit) {
                             MainActor.assumeIsolated { viewModel.setRating(digit) }
@@ -412,6 +432,7 @@ public final class DualScreenWindowController: NSObject, NSWindowDelegate {
     private var photoWindow: NSWindow?
     private weak var boundViewModel: LibraryViewModel?
     private var photoScreenIndex: Int?
+    private var isSwappingScreens: Bool = false
 
     private override init() {
         super.init()
@@ -434,6 +455,9 @@ public final class DualScreenWindowController: NSObject, NSWindowDelegate {
             existing.makeKeyAndOrderFront(nil)
             return
         }
+
+        // Re-evaluate HDR display priority whenever entering dual-screen mode
+        photoScreenIndex = nil
 
         let targetFrame = preferredPhotoWindowFrame()
         let window = NSWindow(
@@ -479,6 +503,9 @@ public final class DualScreenWindowController: NSObject, NSWindowDelegate {
             boundViewModel?.statusMessage = msg
             return msg
         }
+        guard !isSwappingScreens else {
+            return L("正在交換雙螢幕中…", "Swapping displays…")
+        }
 
         let mainWin = controlWindow()
         let photoWin = photoWindow
@@ -499,8 +526,28 @@ public final class DualScreenWindowController: NSObject, NSWindowDelegate {
 
         photoScreenIndex = screens.firstIndex(of: targetPhotoScreen)
 
-        photoWin?.setFrame(targetPhotoScreen.visibleFrame, display: true, animate: true)
-        mainWin?.setFrame(targetControlScreen.visibleFrame, display: true, animate: true)
+        let photoWasFullScreen = photoWin?.styleMask.contains(.fullScreen) ?? false
+        let mainWasFullScreen = mainWin?.styleMask.contains(.fullScreen) ?? false
+
+        if photoWasFullScreen || mainWasFullScreen {
+            isSwappingScreens = true
+            if photoWasFullScreen { photoWin?.toggleFullScreen(nil) }
+            if mainWasFullScreen { mainWin?.toggleFullScreen(nil) }
+
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(550))
+                guard let self else { return }
+                photoWin?.setFrame(targetPhotoScreen.visibleFrame, display: true, animate: true)
+                mainWin?.setFrame(targetControlScreen.visibleFrame, display: true, animate: true)
+                try? await Task.sleep(for: .milliseconds(250))
+                if photoWasFullScreen { photoWin?.toggleFullScreen(nil) }
+                if mainWasFullScreen { mainWin?.toggleFullScreen(nil) }
+                self.isSwappingScreens = false
+            }
+        } else {
+            photoWin?.setFrame(targetPhotoScreen.visibleFrame, display: true, animate: true)
+            mainWin?.setFrame(targetControlScreen.visibleFrame, display: true, animate: true)
+        }
 
         let msg = L("已交換雙螢幕顯示位置", "Swapped dual-screen displays")
         boundViewModel?.statusMessage = msg
@@ -530,6 +577,13 @@ public final class DualScreenWindowController: NSObject, NSWindowDelegate {
         guard screens.count >= 2 else { return nil }
         if let idx = photoScreenIndex, screens.indices.contains(idx) {
             return screens[idx]
+        }
+        // Auto-select the display with highest HDR headroom (> 1.0) as the Photo Screen
+        if let hdrScreen = screens.max(by: {
+            $0.maximumPotentialExtendedDynamicRangeColorComponentValue < $1.maximumPotentialExtendedDynamicRangeColorComponentValue
+        }), hdrScreen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0 {
+            photoScreenIndex = screens.firstIndex(of: hdrScreen)
+            return hdrScreen
         }
         let controlScreen = controlWindow()?.screen ?? NSScreen.main
         if let secondary = screens.first(where: { $0 != controlScreen }) {
@@ -563,7 +617,17 @@ public final class DualScreenWindowController: NSObject, NSWindowDelegate {
         if let mainWin = controlWindow(),
            mainWin.screen == targetPhotoScreen,
            let otherScreen = screens.first(where: { $0 != targetPhotoScreen }) {
-            mainWin.setFrame(otherScreen.visibleFrame, display: true, animate: true)
+            if mainWin.styleMask.contains(.fullScreen) {
+                mainWin.toggleFullScreen(nil)
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(550))
+                    mainWin.setFrame(otherScreen.visibleFrame, display: true, animate: true)
+                    try? await Task.sleep(for: .milliseconds(250))
+                    mainWin.toggleFullScreen(nil)
+                }
+            } else {
+                mainWin.setFrame(otherScreen.visibleFrame, display: true, animate: true)
+            }
         }
     }
 }
@@ -580,7 +644,10 @@ public struct DualScreenPhotoOnlyView: View {
 
     public var body: some View {
         ZStack(alignment: .top) {
-            Color.black.ignoresSafeArea()
+            (viewModel.hdrPreviewEnabled
+                ? Color.black
+                : Color(red: 0.14, green: 0.14, blue: 0.15))
+                .ignoresSafeArea()
 
             if let ciImage = viewModel.previewCIImage {
                 ZoomablePhotoCanvas(
@@ -600,6 +667,7 @@ public struct DualScreenPhotoOnlyView: View {
                     ),
                     cropAspectRatio: viewModel.primaryPhoto?.edits.cropAspectRatio ?? .free,
                     activeAITool: viewModel.activeAITool,
+                    activeMaskOverlay: viewModel.activeMaskOverlayCIImage,
                     aiMaskBrushSize: viewModel.aiMaskBrushSize,
                     aiMaskStrokes: $viewModel.aiMaskStrokes,
                     aiMaskBox: $viewModel.aiMaskBox,
@@ -626,7 +694,20 @@ public struct DualScreenPhotoOnlyView: View {
                             viewModel.displayedPhotoWidth = width
                         }
                     },
-                    rotationDegrees: viewModel.primaryPhoto?.edits.rotationDegrees ?? 0.0
+                    rotationDegrees: viewModel.primaryPhoto?.edits.rotationDegrees ?? 0.0,
+                    isPickingFocusPoint: viewModel.isPickingFocusPoint,
+                    focusPoint: viewModel.primaryPhoto.map { CGPoint(x: $0.edits.lensBlur.focusX, y: $0.edits.lensBlur.focusY) },
+                    onPickFocusPoint: { viewModel.pickFocusPoint(at: $0) },
+                    isSelectingSAMObject: viewModel.isSelectingSAMObject,
+                    onSAMSelectPoint: { pt in
+                        viewModel.selectSAMObject(points: [(point: pt, label: 1)], box: nil)
+                    },
+                    onSAMSelectBox: { rect in
+                        viewModel.selectSAMObject(points: [], box: rect)
+                    },
+                    onCancelSAMSelection: {
+                        viewModel.isSelectingSAMObject = false
+                    }
                 )
                 .ignoresSafeArea()
             } else if viewModel.photos.isEmpty {
@@ -717,227 +798,354 @@ public struct DualScreenPhotoOnlyView: View {
 struct DualScreenControlWorkspace<Filmstrip: View>: View {
     @Bindable var viewModel: LibraryViewModel
     @ViewBuilder var filmstrip: () -> Filmstrip
-    @State private var workspaceWidth: CGFloat = 900
 
     var body: some View {
-        VStack(spacing: 0) {
-            // Top Control Bar (Star Filter + Quick Actions + Dual-Screen Status)
-            HStack(spacing: 8) {
-                Text(L("篩選星等：", "Rating:"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+        GeometryReader { outerGeo in
+            let wScale = min(max(outerGeo.size.width / 1280.0, 0.92), 1.35)
+            let hScale = min(max(outerGeo.size.height / 760.0, 0.92), 1.30)
+            let uiScale = min(wScale, hScale)
+            let topBarRowHeight = max(28, min(36, 30 * uiScale))
+            let sidebarWidth = max(195, min(280, outerGeo.size.width * 0.175))
 
-                ForEach(0...5, id: \.self) { star in
+            VStack(spacing: 0) {
+                // Top Control Bar (Quick Actions + Dual-Screen Status — Star Filter lives in top .toolbar)
+                HStack(spacing: max(8, 10 * uiScale)) {
                     Button {
-                        viewModel.minimumRating = star
+                        viewModel.toggleBeforeAfter()
                     } label: {
-                        Text(star == 0 ? L("全部", "All") : "★\(star)+")
-                            .font(.caption.weight(viewModel.minimumRating == star ? .bold : .regular))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(viewModel.minimumRating == star ? Color.accentColor : Color.clear, in: Capsule())
-                            .foregroundStyle(viewModel.minimumRating == star ? .white : .primary)
+                        Label(L("原圖對比", "Before/After"), systemImage: "eye")
+                            .font(.system(size: 12 * uiScale, weight: .medium))
+                            .frame(minHeight: topBarRowHeight - 6)
                     }
-                    .buttonStyle(.plain)
+                    .controlSize(.regular)
+                    .buttonStyle(.bordered)
+                    .disabled(viewModel.primaryPhoto == nil)
+
+                    Button {
+                        viewModel.isCropping.toggle()
+                        viewModel.schedulePreviewRender()
+                    } label: {
+                        Label(L("裁切", "Crop"), systemImage: "crop")
+                            .font(.system(size: 12 * uiScale, weight: .medium))
+                            .frame(minHeight: topBarRowHeight - 6)
+                    }
+                    .controlSize(.regular)
+                    .buttonStyle(.bordered)
+                    .disabled(viewModel.primaryPhoto == nil)
+
+                    Button {
+                        viewModel.showSpatialGuides.toggle()
+                    } label: {
+                        Label(L("參考線", "Guides"), systemImage: "grid")
+                            .font(.system(size: 12 * uiScale, weight: .medium))
+                            .frame(minHeight: topBarRowHeight - 6)
+                    }
+                    .controlSize(.regular)
+                    .buttonStyle(.bordered)
+
+                    Spacer()
+
+                    Text(L("\(viewModel.activeScopeLabel) · 顯示 \(viewModel.filteredPhotos.count) / \(viewModel.viewingTrash ? viewModel.trashedPhotos.count : viewModel.activePhotoCount) 張", "\(viewModel.activeScopeLabel) · \(viewModel.filteredPhotos.count) / \(viewModel.viewingTrash ? viewModel.trashedPhotos.count : viewModel.activePhotoCount)"))
+                        .font(.system(size: 12 * uiScale, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
+
+                    HStack(spacing: max(6, 8 * uiScale)) {
+                        Image(systemName: "rectangle.split.2x1.fill")
+                            .font(.system(size: 13 * uiScale))
+                            .foregroundStyle(Color.accentColor)
+                        Text(L("雙螢幕控制面板", "Dual-Screen Controls"))
+                            .font(.system(size: 12 * uiScale, weight: .semibold))
+                        Button {
+                            viewModel.swapDualScreens()
+                        } label: {
+                            Label(L("交換雙螢幕", "Swap"), systemImage: "rectangle.2.swap")
+                                .font(.system(size: 12 * uiScale, weight: .medium))
+                        }
+                        .controlSize(.regular)
+                        .buttonStyle(.bordered)
+                        Button {
+                            viewModel.isDualScreenMode = false
+                        } label: {
+                            Text(L("退出雙螢幕", "Exit"))
+                                .font(.system(size: 12 * uiScale, weight: .medium))
+                        }
+                        .controlSize(.regular)
+                        .buttonStyle(.bordered)
+                    }
+                    .padding(.horizontal, max(10, 12 * uiScale))
+                    .padding(.vertical, max(4, 5 * uiScale))
+                    .background(Color.accentColor.opacity(0.12), in: Capsule())
                 }
+                .padding(.horizontal, max(12, 16 * uiScale))
+                .padding(.vertical, max(6, 8 * uiScale))
+                .background(.bar)
 
                 Divider()
-                    .frame(height: 14)
 
-                Button {
-                    viewModel.toggleBeforeAfter()
-                } label: {
-                    Label(L("原圖對比", "Before/After"), systemImage: "eye")
+                if viewModel.activeAITool != .none || viewModel.hasStagedAIEdits {
+                    ActiveAIToolStrip(viewModel: viewModel)
+                    Divider()
                 }
-                .controlSize(.small)
-                .buttonStyle(.bordered)
-                .disabled(viewModel.primaryPhoto == nil)
 
-                Button {
-                    viewModel.isCropping.toggle()
-                    viewModel.schedulePreviewRender()
-                } label: {
-                    Label(L("裁切", "Crop"), systemImage: "crop")
-                }
-                .controlSize(.small)
-                .buttonStyle(.bordered)
-                .disabled(viewModel.primaryPhoto == nil)
+                // Main Spread-Out Control Area (Zero ScrollViews: Dynamic GeometryReader layout)
+                GeometryReader { geo in
+                    HStack(spacing: 0) {
+                        if viewModel.showSidebar {
+                            DualScreenLibraryColumn(
+                                viewModel: viewModel,
+                                availableHeight: geo.size.height,
+                                uiScale: uiScale
+                            )
+                            .frame(width: sidebarWidth, height: geo.size.height, alignment: .topLeading)
+                        }
 
-                Button {
-                    viewModel.showSpatialGuides.toggle()
-                } label: {
-                    Label(L("參考線", "Guides"), systemImage: "grid")
-                }
-                .controlSize(.small)
-                .buttonStyle(.bordered)
+                        EdgeCollapseBar(
+                            edge: .left,
+                            isExpanded: $viewModel.showSidebar,
+                            tooltip: viewModel.showSidebar ? "收合左側面板" : "展開左側面板"
+                        )
 
-                Spacer()
-
-                Text(L("顯示 \(viewModel.filteredPhotos.count) / \(viewModel.photos.count) 張", "\(viewModel.filteredPhotos.count) / \(viewModel.photos.count)"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                HStack(spacing: 6) {
-                    Image(systemName: "rectangle.split.2x1.fill")
-                        .foregroundStyle(Color.accentColor)
-                    Text(L("雙螢幕控制面板", "Dual-Screen Controls"))
-                        .font(.caption.weight(.semibold))
-                    Button {
-                        viewModel.swapDualScreens()
-                    } label: {
-                        Label(L("交換雙螢幕", "Swap"), systemImage: "rectangle.2.swap")
+                        DevelopInspectorView(viewModel: viewModel, layoutMode: .dualScreenSpread)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-                    .controlSize(.mini)
-                    .buttonStyle(.bordered)
-                    Button(L("退出雙螢幕", "Exit")) {
-                        viewModel.isDualScreenMode = false
-                    }
-                    .controlSize(.mini)
-                    .buttonStyle(.bordered)
+                    .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(Color.accentColor.opacity(0.12), in: Capsule())
+                .overlay(alignment: .bottom) {
+                    ToastHUDView(message: viewModel.toastMessage, icon: viewModel.toastIcon)
+                        .padding(.bottom, 16)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                // Always-Visible Compact Bar + 3-Column Metadata, 3-Line Caption & Edit Summary Panel
+                if let photo = viewModel.primaryPhoto {
+                    DualScreenMetadataCaptionPanel(
+                        photo: photo,
+                        fileSizeText: viewModel.fileSizeText(for: photo),
+                        caption: Binding(
+                            get: { viewModel.primaryPhoto?.caption ?? "" },
+                            set: { viewModel.updatePrimaryCaption($0) }
+                        ),
+                        editSummary: viewModel.editSummaryItems(for: photo.edits),
+                        statusMessage: viewModel.statusMessage,
+                        uiScale: uiScale,
+                        onSetRating: { viewModel.setRating($0) }
+                    )
+                }
+
+                // Bottom Filmstrip Collapse Bar + Filmstrip
+                EdgeCollapseBar(
+                    edge: .bottom,
+                    isExpanded: $viewModel.showFilmstrip,
+                    tooltip: viewModel.showFilmstrip ? "收合下方膠片列" : "展開下方膠片列"
+                )
+
+                if viewModel.showFilmstrip {
+                    filmstrip()
+                        .onHover { hovering in
+                            viewModel.isPointerOverFilmstrip = hovering
+                        }
+                        .onDisappear {
+                            viewModel.isPointerOverFilmstrip = false
+                        }
+                }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 5)
+            .frame(width: outerGeo.size.width, height: outerGeo.size.height, alignment: .topLeading)
+        }
+    }
+}
+
+/// Always-visible compact bar + 3-column Metadata, 3-line Caption TextEditor, and Edit Summary panel for Dual-Screen control workspace.
+private struct DualScreenMetadataCaptionPanel: View {
+    let photo: PhotoAsset
+    let fileSizeText: String?
+    @Binding var caption: String
+    let editSummary: [String]
+    let statusMessage: String?
+    let uiScale: CGFloat
+    let onSetRating: (Int) -> Void
+
+    private static let captureDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        f.locale = Locale(identifier: "en_US_POSIX")
+        return f
+    }()
+
+    private var fileFormatLabel: String {
+        let ext = (photo.fileName as NSString).pathExtension.uppercased()
+        return ext.isEmpty ? "RAW" : ext
+    }
+
+    private var exposureLine: String {
+        var parts: [String] = []
+        if let focal = photo.focalLength {
+            parts.append(String(format: "%.0fmm", focal))
+        }
+        if let aperture = photo.aperture {
+            parts.append(String(format: "f/%.1f", aperture))
+        }
+        if let shutter = photo.shutterSpeed {
+            parts.append(shutter)
+        }
+        if let iso = photo.iso {
+            parts.append("ISO \(iso)")
+        }
+        return parts.isEmpty ? "—" : parts.joined(separator: " · ")
+    }
+
+    private var dimensionsLabel: String {
+        (photo.width > 0 && photo.height > 0) ? "\(photo.width)×\(photo.height)" : "—"
+    }
+
+    var body: some View {
+        let fontBase = max(10.5, min(12.5, 11 * uiScale))
+        let panelHeight = max(68, min(84, 72 * uiScale))
+        let editorHeight = panelHeight - 14
+
+        VStack(spacing: 0) {
+            Divider()
+
+            // Compact top bar: File Name, Star Rating, Status Message
+            HStack(spacing: 10) {
+                Text(photo.fileName)
+                    .font(.system(size: fontBase, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                HStack(spacing: 2) {
+                    ForEach(1...5, id: \.self) { star in
+                        Button {
+                            onSetRating(photo.rating == star ? 0 : star)
+                        } label: {
+                            Image(systemName: star <= photo.rating ? "star.fill" : "star")
+                                .font(.system(size: fontBase))
+                                .foregroundStyle(star <= photo.rating ? Color.yellow : Color.secondary.opacity(0.6))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                if let statusMessage, !statusMessage.isEmpty {
+                    Text(statusMessage)
+                        .font(.system(size: fontBase - 0.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 4)
             .background(.bar)
 
             Divider()
 
-            if viewModel.activeAITool != .none || viewModel.hasStagedAIEdits {
-                ActiveAIToolStrip(viewModel: viewModel)
-                Divider()
-            }
-
-            // Main Spread-Out Control Area (Zero ScrollViews: Dynamic GeometryReader layout)
+            // Always-visible 3-column Metadata + 3-line Caption TextEditor + Edit Summary
             GeometryReader { geo in
-                let sidebarWidth = max(168, min(215, geo.size.width * 0.16))
+                let totalW = max(360, geo.size.width - 28 - 18)
+                let leftW = totalW * 0.28
+                let midW = totalW * 0.44
+                let rightW = totalW * 0.28
 
-                HStack(spacing: 0) {
-                    if viewModel.showSidebar {
-                        DualScreenLibraryColumn(
-                            viewModel: viewModel,
-                            availableHeight: geo.size.height
-                        )
-                        .frame(width: sidebarWidth, height: geo.size.height, alignment: .topLeading)
+                HStack(alignment: .top, spacing: 8) {
+                    // Left Column: Metadata
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 5) {
+                            Text(Self.captureDateFormatter.string(from: photo.captureDate))
+                                .font(.system(size: fontBase - 0.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Text(fileFormatLabel)
+                                .font(.system(size: max(9, fontBase - 1.5), weight: .bold))
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 3))
+                                .foregroundStyle(Color.accentColor)
+                            if let fileSizeText {
+                                Text(fileSizeText)
+                                    .font(.system(size: max(9.5, fontBase - 1), design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 0)
+                        }
+
+                        Text([photo.cameraModel ?? "Canon EOS R5", photo.lensModel].compactMap { $0 }.joined(separator: " · "))
+                            .font(.system(size: fontBase - 0.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        HStack(spacing: 4) {
+                            Text(exposureLine)
+                                .font(.system(size: fontBase - 0.5, design: .monospaced))
+                                .foregroundStyle(.primary.opacity(0.9))
+                                .lineLimit(1)
+                            Spacer(minLength: 2)
+                            Text(dimensionsLabel)
+                                .font(.system(size: max(9.5, fontBase - 1), design: .monospaced))
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                        }
                     }
+                    .frame(width: leftW, alignment: .leading)
 
-                    EdgeCollapseBar(
-                        edge: .left,
-                        isExpanded: $viewModel.showSidebar,
-                        tooltip: viewModel.showSidebar ? "收合左側面板" : "展開左側面板"
+                    Divider()
+
+                    // Middle Column: Always-visible 3-line Photo Caption Editor
+                    ZStack(alignment: .topLeading) {
+                        TextEditor(text: $caption)
+                            .font(.system(size: max(11.5, fontBase + 0.5)))
+                            .scrollContentBackground(.hidden)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 4)
+
+                        if caption.isEmpty {
+                            Text(L("輸入照片說明（匯出時將寫入 IPTC / EXIF Metadata）...", "Enter photo caption (embedded into IPTC / EXIF metadata on export)..."))
+                                .font(.system(size: max(11, fontBase)))
+                                .foregroundStyle(.tertiary)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 5)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .frame(width: midW, height: editorHeight)
+                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color.accentColor.opacity(0.45), lineWidth: 1)
                     )
 
-                    DevelopInspectorView(viewModel: viewModel, layoutMode: .dualScreenSpread)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-                .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
-            }
-            .overlay(alignment: .bottom) {
-                ToastHUDView(message: viewModel.toastMessage, icon: viewModel.toastIcon)
-                    .padding(.bottom, 16)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Divider()
 
-            // EXIF & Status Bar
-            if let photo = viewModel.primaryPhoto {
-                VStack(spacing: 0) {
-                    HStack(spacing: 12) {
-                        Text(photo.fileName)
-                            .fontWeight(.semibold)
-                        Text(photo.cameraModel ?? "Canon EOS R5")
+                    // Right Column: Edit Parameters Summary
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(L("編輯參數", "Edit Parameters"))
+                            .font(.system(size: max(9.5, fontBase - 1), weight: .semibold))
                             .foregroundStyle(.secondary)
-                        if let lens = photo.lensModel {
-                            Text(lens).foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                        if let shutter = photo.shutterSpeed { Text(shutter) }
-                        if let aperture = photo.aperture { Text(String(format: "f/%.1f", aperture)) }
-                        if let iso = photo.iso { Text("ISO \(iso)") }
 
-                        let trimmedCaption = photo.caption.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !trimmedCaption.isEmpty {
-                            Text("·")
+                        if editSummary.isEmpty {
+                            Text(L("尚未編輯", "No Edits"))
+                                .font(.system(size: fontBase - 0.5))
                                 .foregroundStyle(.tertiary)
-                            Text(trimmedCaption.replacingOccurrences(of: "\n", with: " "))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                        }
-
-                        Spacer(minLength: 8)
-
-                        if let msg = viewModel.statusMessage {
-                            Text(msg)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                viewModel.showCaptionEditor.toggle()
+                                .padding(.top, 2)
+                        } else {
+                            ScrollView(.vertical, showsIndicators: false) {
+                                Text(editSummary.joined(separator: " · "))
+                                    .font(.system(size: fontBase - 0.5, design: .monospaced))
+                                    .foregroundStyle(.primary.opacity(0.9))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
-                        } label: {
-                            Image(systemName: viewModel.showCaptionEditor ? "text.bubble.fill" : "text.bubble")
-                                .font(.system(size: 12))
-                                .foregroundStyle(
-                                    (viewModel.showCaptionEditor || !trimmedCaption.isEmpty)
-                                        ? Color.accentColor
-                                        : Color.secondary
-                                )
                         }
-                        .buttonStyle(.plain)
-                        .help(L("編輯照片說明（雙擊照片可開關）", "Edit Photo Caption (Double-click photo to toggle)"))
                     }
-                    .font(.caption)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 4)
-                    .background(.bar)
-
-                    if viewModel.showCaptionEditor {
-                        let editorWidth = max(260, min(max(260, workspaceWidth - 24), viewModel.displayedPhotoWidth))
-                        HStack {
-                            Spacer(minLength: 0)
-                            PhotoCaptionEditorBar(
-                                text: Binding(
-                                    get: { viewModel.primaryPhoto?.caption ?? "" },
-                                    set: { viewModel.updatePrimaryCaption($0) }
-                                ),
-                                width: editorWidth
-                            )
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.vertical, 6)
-                        .background(.bar)
-                        .transition(.opacity.combined(with: .move(edge: .top)))
-                    }
+                    .frame(width: rightW, alignment: .leading)
                 }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
             }
-
-            // Bottom Filmstrip Collapse Bar + Filmstrip
-            EdgeCollapseBar(
-                edge: .bottom,
-                isExpanded: $viewModel.showFilmstrip,
-                tooltip: viewModel.showFilmstrip ? "收合下方膠片列" : "展開下方膠片列"
-            )
-
-            if viewModel.showFilmstrip {
-                filmstrip()
-                    .onHover { hovering in
-                        viewModel.isPointerOverFilmstrip = hovering
-                    }
-                    .onDisappear {
-                        viewModel.isPointerOverFilmstrip = false
-                    }
-            }
-        }
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.width
-        } action: { _, newWidth in
-            if newWidth > 0 {
-                workspaceWidth = newWidth
-            }
+            .frame(height: panelHeight)
+            .background(.bar)
         }
     }
 }
@@ -946,96 +1154,157 @@ struct DualScreenControlWorkspace<Filmstrip: View>: View {
 private struct DualScreenLibraryColumn: View {
     @Bindable var viewModel: LibraryViewModel
     let availableHeight: CGFloat
+    let uiScale: CGFloat
 
     var body: some View {
         let isTight = availableHeight < 680
-        let maxVisibleDates = max(4, Int((availableHeight - 310) / 20))
+        let rowHeight = max(24, min(32, availableHeight * 0.036))
+        let labelFontSize = max(11.5, min(13.5, 11.5 * uiScale))
+        let secondaryFontSize = max(10.5, min(12.5, 10.5 * uiScale))
+        let maxVisibleDates = max(4, Int((availableHeight - 300) / (rowHeight + 4)))
         let visibleDates = Array(viewModel.dateFolders.prefix(maxVisibleDates))
         let overflowDates = viewModel.dateFolders.count > maxVisibleDates
             ? Array(viewModel.dateFolders.dropFirst(maxVisibleDates))
             : []
 
-        VStack(alignment: .leading, spacing: isTight ? 6 : 8) {
-            CompactSectionCard(title: "拍攝日期", compact: isTight) {
-                VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: isTight ? 8 : 12) {
+            CompactSectionCard(title: "拍攝日期 (\(viewModel.activeScopeLabel))", compact: isTight) {
+                VStack(alignment: .leading, spacing: 4) {
                     Button {
-                        viewModel.selectedDateFolder = nil
+                        viewModel.selectDateScope(nil)
                     } label: {
                         HStack {
-                            Label("所有日期", systemImage: "photo.on.rectangle")
-                                .font(.system(size: 10.5))
+                            Label("全部 (所有日期)", systemImage: "photo.on.rectangle")
+                                .font(.system(size: labelFontSize))
                                 .lineLimit(1)
                             Spacer()
-                            Text("\(viewModel.photos.count)")
-                                .font(.system(size: 9.5).monospacedDigit())
+                            Text("\(viewModel.activePhotoCount)")
+                                .font(.system(size: secondaryFontSize).monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
-                        .padding(.vertical, 1.5)
-                        .padding(.horizontal, 4)
+                        .frame(minHeight: rowHeight)
+                        .padding(.horizontal, 6)
                         .background(
-                            viewModel.selectedDateFolder == nil ? Color.accentColor.opacity(0.16) : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 4)
+                            (!viewModel.viewingTrash && viewModel.selectedDateFolder == nil) ? Color.accentColor.opacity(0.16) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 6)
                         )
                     }
                     .buttonStyle(.plain)
-                    .fontWeight(viewModel.selectedDateFolder == nil ? .semibold : .regular)
+                    .fontWeight((!viewModel.viewingTrash && viewModel.selectedDateFolder == nil) ? .semibold : .regular)
 
                     ForEach(visibleDates, id: \.self) { dateStr in
                         Button {
-                            viewModel.selectedDateFolder = dateStr
+                            viewModel.selectDateScope(dateStr)
                         } label: {
                             HStack {
                                 Label(dateStr, systemImage: "calendar")
-                                    .font(.system(size: 10.5))
+                                    .font(.system(size: labelFontSize))
                                     .lineLimit(1)
-                                Spacer(minLength: 0)
+                                Spacer(minLength: 4)
+                                Text("\(viewModel.datePhotoCounts[dateStr, default: 0])")
+                                    .font(.system(size: secondaryFontSize).monospacedDigit())
+                                    .foregroundStyle(.secondary)
                             }
-                            .padding(.vertical, 1.5)
-                            .padding(.horizontal, 4)
+                            .frame(minHeight: rowHeight)
+                            .padding(.horizontal, 6)
                             .background(
-                                viewModel.selectedDateFolder == dateStr ? Color.accentColor.opacity(0.16) : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 4)
+                                (!viewModel.viewingTrash && viewModel.selectedDateFolder == dateStr) ? Color.accentColor.opacity(0.16) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 6)
                             )
                         }
                         .buttonStyle(.plain)
-                        .fontWeight(viewModel.selectedDateFolder == dateStr ? .semibold : .regular)
+                        .fontWeight((!viewModel.viewingTrash && viewModel.selectedDateFolder == dateStr) ? .semibold : .regular)
                     }
 
                     if !overflowDates.isEmpty {
                         Menu("更多日期 (+\(overflowDates.count))") {
                             ForEach(overflowDates, id: \.self) { dateStr in
                                 Button(dateStr) {
-                                    viewModel.selectedDateFolder = dateStr
+                                    viewModel.selectDateScope(dateStr)
                                 }
                             }
                         }
-                        .controlSize(.mini)
-                        .font(.system(size: 10))
+                        .controlSize(.regular)
+                        .font(.system(size: labelFontSize))
+                    }
+                }
+            }
+
+            CompactSectionCard(title: "垃圾桶", compact: isTight) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Button {
+                        viewModel.enterTrashView()
+                    } label: {
+                        HStack {
+                            Label("垃圾桶", systemImage: viewModel.trashedPhotos.isEmpty ? "trash" : "trash.fill")
+                                .font(.system(size: labelFontSize))
+                                .lineLimit(1)
+                            Spacer()
+                            if !viewModel.trashedPhotos.isEmpty {
+                                Text(String(format: "%d (%.1f MB)", viewModel.trashedPhotos.count, viewModel.trashedSizeMB))
+                                    .font(.system(size: secondaryFontSize).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Text("0")
+                                    .font(.system(size: secondaryFontSize).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .frame(minHeight: rowHeight)
+                        .padding(.horizontal, 6)
+                        .background(
+                            viewModel.viewingTrash ? Color.accentColor.opacity(0.16) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 6)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .fontWeight(viewModel.viewingTrash ? .semibold : .regular)
+
+                    if viewModel.viewingTrash || !viewModel.trashedPhotos.isEmpty {
+                        HStack(spacing: 6) {
+                            if viewModel.viewingTrash && !viewModel.selectedPhotoIDs.isEmpty {
+                                Button("復原所選") {
+                                    viewModel.restoreFromTrash()
+                                }
+                                .controlSize(.small)
+                                .buttonStyle(.bordered)
+                            }
+                            if !viewModel.trashedPhotos.isEmpty {
+                                Button("清空垃圾桶", role: .destructive) {
+                                    viewModel.showEmptyTrashAlert = true
+                                }
+                                .controlSize(.small)
+                                .buttonStyle(.bordered)
+                            }
+                        }
                     }
                 }
             }
 
             CompactSectionCard(title: "圖庫快取與維護", compact: isTight) {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text(".r5studio 快取")
-                            .font(.system(size: 10))
+                            .font(.system(size: labelFontSize))
                         Spacer()
                         Text(String(format: "%.1f MB", viewModel.libraryCacheMB))
-                            .font(.system(size: 10).monospacedDigit())
+                            .font(.system(size: secondaryFontSize).monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
+                    .frame(minHeight: rowHeight - 4)
+
                     if let summary = viewModel.lastCleanupSummary {
                         Text(summary)
-                            .font(.system(size: 9))
+                            .font(.system(size: secondaryFontSize))
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
                     }
                     Button(viewModel.isCleaningLibrary ? "清理中..." : "清理孤立快取") {
                         viewModel.runLibraryCleanup(silent: false)
                     }
-                    .controlSize(.mini)
+                    .controlSize(.regular)
                     .buttonStyle(.bordered)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .disabled(viewModel.isCleaningLibrary || viewModel.catalog == nil)
                 }
             }
@@ -1043,11 +1312,11 @@ private struct DualScreenLibraryColumn: View {
             Spacer(minLength: 0)
 
             Text("R5Studio \(AppInfo.displayVersion)")
-                .font(.system(size: 9))
+                .font(.system(size: secondaryFontSize))
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 4)
         }
-        .padding(isTight ? 6 : 8)
+        .padding(isTight ? 8 : 12)
         .background(Color(nsColor: .windowBackgroundColor))
     }
 }

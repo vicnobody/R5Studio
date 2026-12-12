@@ -54,13 +54,16 @@ public struct DuplicateScanReport: Sendable {
 }
 
 public enum LibraryMaintenance {
+    public static var maxCacheBytes: Int64 {
+        ImagePipeline.maxCacheBytes
+    }
     /// Scans the catalog for duplicate photos:
     /// 1) `_1`/`_2` suffix stripped base filename matches on the same date (e.g. `IMG_0001.JPG` & `IMG_0001_1.JPG`)
     /// 2) Same `(captureDate ±1s, fileSize)`
     /// 3) Visually identical thumbnail `dHash` (Hamming distance <= 6)
     /// For each duplicate group, keeps the largest file (tie-breaking by non-`_N` filename, then higher rating).
     public static func scanLibraryDuplicates(in catalog: CatalogStore) async -> DuplicateScanReport {
-        let photos = (try? await catalog.loadAllPhotos()) ?? []
+        let photos = ((try? await catalog.loadAllPhotos()) ?? []).filter { !$0.isTrashed }
         guard photos.count > 1 else {
             return DuplicateScanReport(groups: [], totalScanned: photos.count)
         }
@@ -348,14 +351,23 @@ public enum LibraryMaintenance {
         return (key, false)
     }
 
-    /// Removes orphaned thumbnail/proxy/metadata files whose UUID is no longer in `catalog`,
+    /// Removes orphaned thumbnail/proxy/metadata/mask files whose UUID or mask reference is no longer in `catalog`,
     /// clears stale files in `.r5studio/temp`, and returns the reclaimed + remaining cache bytes.
+    /// Trashed assets remain in `photos` (preserving their thumbnails, proxies, masks, and metadata for restore)
+    /// until `CatalogStore.permanentlyDeletePhotos(ids:)` removes them, after which this cleanup reclaims their artifacts.
     public static func cleanupOrphanedArtifacts(in catalog: CatalogStore) async -> LibraryCleanupReport {
         let validIDs = (try? await catalog.allPhotoIDs()) ?? []
+        let referencedMaskFileNames: Set<String>?
+        if let photos = try? await catalog.loadAllPhotos() {
+            referencedMaskFileNames = Set(photos.flatMap { $0.edits.maskLayers.map(\.maskFileName) })
+        } else {
+            referencedMaskFileNames = nil
+        }
         let thumbsDir = catalog.thumbnailsDirectory
         let proxiesDir = catalog.proxiesDirectory
         let metadataDir = catalog.metadataDirectory
         let tempDir = catalog.tempDirectory
+        let masksDir = VisionMaskService.masksDirectory(for: catalog.libraryRoot)
 
         return await Task.detached(priority: .utility) {
             let fm = FileManager.default
@@ -381,6 +393,25 @@ public enum LibraryMaintenance {
                 }
             }
 
+            if let referencedMasks = referencedMaskFileNames,
+               let maskItems = try? fm.contentsOfDirectory(
+                   at: masksDir,
+                   includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
+                   options: [.skipsHiddenFiles]
+               ) {
+                for fileURL in maskItems {
+                    let fileName = fileURL.lastPathComponent
+                    if !referencedMasks.contains(fileName) {
+                        let size = fileSize(at: fileURL)
+                        if (try? fm.removeItem(at: fileURL)) != nil {
+                            removedFiles += 1
+                            reclaimedBytes += size
+                            VisionMaskService.invalidateCachedMask(fileName: fileName, in: masksDir)
+                        }
+                    }
+                }
+            }
+
             if let tempItems = try? fm.contentsOfDirectory(
                 at: tempDir,
                 includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
@@ -395,7 +426,17 @@ public enum LibraryMaintenance {
                 }
             }
 
-            let totalCacheBytes = [thumbsDir, proxiesDir, metadataDir, tempDir]
+            let budgetEviction = evictProxiesOverBudget(
+                proxiesDir: proxiesDir,
+                thumbsDir: thumbsDir,
+                masksDir: masksDir,
+                maxBytes: maxCacheBytes,
+                fm: fm
+            )
+            removedFiles += budgetEviction.removedFiles
+            reclaimedBytes += budgetEviction.reclaimedBytes
+
+            let totalCacheBytes = [thumbsDir, proxiesDir, metadataDir, tempDir, masksDir]
                 .reduce(UInt64(0)) { $0 + directoryOrFileSize(at: $1, fm: fm) }
 
             return LibraryCleanupReport(
@@ -406,12 +447,112 @@ public enum LibraryMaintenance {
         }.value
     }
 
+    /// Enforces the disk cache budget across `.r5studio/proxies`, `.r5studio/thumbnails`, and `.r5studio/masks`.
+    /// When total size exceeds `maxBytes`, evicts the least-recently-accessed proxy files down to 85% of `maxBytes`.
+    public static func enforceCacheBudget(
+        in catalog: CatalogStore,
+        maxBytes: Int64 = LibraryMaintenance.maxCacheBytes
+    ) async -> LibraryCleanupReport {
+        let thumbsDir = catalog.thumbnailsDirectory
+        let proxiesDir = catalog.proxiesDirectory
+        let metadataDir = catalog.metadataDirectory
+        let tempDir = catalog.tempDirectory
+        let masksDir = VisionMaskService.masksDirectory(for: catalog.libraryRoot)
+
+        return await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            let eviction = evictProxiesOverBudget(
+                proxiesDir: proxiesDir,
+                thumbsDir: thumbsDir,
+                masksDir: masksDir,
+                maxBytes: maxBytes,
+                fm: fm
+            )
+            let totalCacheBytes = [thumbsDir, proxiesDir, metadataDir, tempDir, masksDir]
+                .reduce(UInt64(0)) { $0 + directoryOrFileSize(at: $1, fm: fm) }
+            return LibraryCleanupReport(
+                removedFiles: eviction.removedFiles,
+                reclaimedBytes: eviction.reclaimedBytes,
+                totalCacheBytes: totalCacheBytes
+            )
+        }.value
+    }
+
+    private static func evictProxiesOverBudget(
+        proxiesDir: URL,
+        thumbsDir: URL,
+        masksDir: URL,
+        maxBytes: Int64,
+        fm: FileManager
+    ) -> (removedFiles: Int, reclaimedBytes: UInt64) {
+        let clampedLimit = UInt64(max(0, maxBytes))
+        var trackedTotal = [proxiesDir, thumbsDir, masksDir]
+            .reduce(UInt64(0)) { $0 + directoryOrFileSize(at: $1, fm: fm) }
+
+        guard trackedTotal > clampedLimit else {
+            return (0, 0)
+        }
+
+        let targetBytes = UInt64(Double(clampedLimit) * 0.85)
+        guard let proxyItems = try? fm.contentsOfDirectory(
+            at: proxiesDir,
+            includingPropertiesForKeys: [
+                .fileSizeKey,
+                .isRegularFileKey,
+                .contentAccessDateKey,
+                .contentModificationDateKey
+            ],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return (0, 0)
+        }
+
+        struct ProxyEntry {
+            let url: URL
+            let size: UInt64
+            let lastUsed: Date
+        }
+
+        var entries: [ProxyEntry] = []
+        entries.reserveCapacity(proxyItems.count)
+        for url in proxyItems {
+            let vals = try? url.resourceValues(forKeys: [
+                .fileSizeKey,
+                .isRegularFileKey,
+                .contentAccessDateKey,
+                .contentModificationDateKey
+            ])
+            guard vals?.isRegularFile == true else { continue }
+            let size = UInt64(max(0, vals?.fileSize ?? 0))
+            let accessDate = vals?.contentAccessDate ?? .distantPast
+            let modDate = vals?.contentModificationDate ?? .distantPast
+            let lastUsed = max(accessDate, modDate)
+            entries.append(ProxyEntry(url: url, size: size, lastUsed: lastUsed))
+        }
+
+        entries.sort { $0.lastUsed < $1.lastUsed }
+
+        var removedFiles = 0
+        var reclaimedBytes: UInt64 = 0
+        for entry in entries {
+            if trackedTotal <= targetBytes { break }
+            if (try? fm.removeItem(at: entry.url)) != nil {
+                removedFiles += 1
+                reclaimedBytes += entry.size
+                trackedTotal = trackedTotal > entry.size ? (trackedTotal - entry.size) : 0
+            }
+        }
+
+        return (removedFiles, reclaimedBytes)
+    }
+
     public static func totalCacheSize(in catalog: CatalogStore) async -> UInt64 {
         let dirs = [
             catalog.thumbnailsDirectory,
             catalog.proxiesDirectory,
             catalog.metadataDirectory,
-            catalog.tempDirectory
+            catalog.tempDirectory,
+            VisionMaskService.masksDirectory(for: catalog.libraryRoot)
         ]
         return await Task.detached(priority: .utility) {
             let fm = FileManager.default

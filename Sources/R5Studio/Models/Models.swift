@@ -1,8 +1,8 @@
 import Foundation
 
 public enum AppInfo {
-    public static let version = "0.6.0"
-    public static let build = "2026.12.12.1"
+    public static let version = "0.7.0"
+    public static let build = "2026.12.12.2"
     public static var displayVersion: String { "v\(version) (\(build))" }
 }
 
@@ -110,6 +110,186 @@ public enum MasterLook: String, CaseIterable, Identifiable, Codable, Sendable {
     public var id: String { rawValue }
 }
 
+public struct LocalToneParameters: Codable, Equatable, Sendable {
+    public var exposure: Double = 0.0          // EV: -4.0 ... +4.0
+    public var contrast: Double = 0.0          // -1.0 ... +1.0
+    public var highlights: Double = 0.0        // -1.0 ... +1.0
+    public var shadows: Double = 0.0           // -1.0 ... +1.0
+    public var whites: Double = 0.0            // -1.0 ... +1.0
+    public var blacks: Double = 0.0            // -1.0 ... +1.0
+    public var temperatureShift: Double = 0.0  // -2000 ... +2000 K
+    public var tintShift: Double = 0.0         // -150 ... +150
+    public var vibrance: Double = 0.0          // -1.0 ... +1.0
+    public var saturation: Double = 0.0        // -1.0 ... +1.0
+    public var clarity: Double = 0.0           // -1.0 ... +1.0
+    public var sharpness: Double = 0.0         // 0.0 ... +1.0
+
+    public init(
+        exposure: Double = 0.0,
+        contrast: Double = 0.0,
+        highlights: Double = 0.0,
+        shadows: Double = 0.0,
+        whites: Double = 0.0,
+        blacks: Double = 0.0,
+        temperatureShift: Double = 0.0,
+        tintShift: Double = 0.0,
+        vibrance: Double = 0.0,
+        saturation: Double = 0.0,
+        clarity: Double = 0.0,
+        sharpness: Double = 0.0
+    ) {
+        self.exposure = exposure
+        self.contrast = contrast
+        self.highlights = highlights
+        self.shadows = shadows
+        self.whites = whites
+        self.blacks = blacks
+        self.temperatureShift = temperatureShift
+        self.tintShift = tintShift
+        self.vibrance = vibrance
+        self.saturation = saturation
+        self.clarity = clarity
+        self.sharpness = sharpness
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = LocalToneParameters()
+        self.exposure = try c.decodeIfPresent(Double.self, forKey: .exposure) ?? d.exposure
+        self.contrast = try c.decodeIfPresent(Double.self, forKey: .contrast) ?? d.contrast
+        self.highlights = try c.decodeIfPresent(Double.self, forKey: .highlights) ?? d.highlights
+        self.shadows = try c.decodeIfPresent(Double.self, forKey: .shadows) ?? d.shadows
+        self.whites = try c.decodeIfPresent(Double.self, forKey: .whites) ?? d.whites
+        self.blacks = try c.decodeIfPresent(Double.self, forKey: .blacks) ?? d.blacks
+        self.temperatureShift = try c.decodeIfPresent(Double.self, forKey: .temperatureShift) ?? d.temperatureShift
+        self.tintShift = try c.decodeIfPresent(Double.self, forKey: .tintShift) ?? d.tintShift
+        self.vibrance = try c.decodeIfPresent(Double.self, forKey: .vibrance) ?? d.vibrance
+        self.saturation = try c.decodeIfPresent(Double.self, forKey: .saturation) ?? d.saturation
+        self.clarity = try c.decodeIfPresent(Double.self, forKey: .clarity) ?? d.clarity
+        self.sharpness = try c.decodeIfPresent(Double.self, forKey: .sharpness) ?? d.sharpness
+    }
+
+    public var isDefault: Bool {
+        self == LocalToneParameters()
+    }
+
+    public var hasEdits: Bool {
+        abs(exposure) > 0.001
+            || abs(contrast) > 0.001
+            || abs(highlights) > 0.001
+            || abs(shadows) > 0.001
+            || abs(whites) > 0.001
+            || abs(blacks) > 0.001
+            || abs(temperatureShift) > 1.0
+            || abs(tintShift) > 0.5
+            || abs(vibrance) > 0.001
+            || abs(saturation) > 0.001
+            || abs(clarity) > 0.005
+            || abs(sharpness) > 0.005
+    }
+}
+
+public enum MaskKind: String, Codable, CaseIterable, Identifiable, Sendable {
+    case subject = "主體"
+    case person = "人像"
+    case sky = "天空"
+    case brush = "筆刷"
+    case samObject = "物件"
+
+    public var id: String { rawValue }
+}
+
+public struct MaskLayerConfig: Identifiable, Codable, Equatable, Sendable {
+    public let id: UUID
+    public var name: String
+    public var kind: MaskKind
+    public var maskFileName: String
+    public var feather: Double = 8.0
+    public var invert: Bool = false
+    public var opacity: Double = 1.0
+    public var enabled: Bool = true
+    public var tone: LocalToneParameters = LocalToneParameters()
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        kind: MaskKind,
+        maskFileName: String,
+        feather: Double = 8.0,
+        invert: Bool = false,
+        opacity: Double = 1.0,
+        enabled: Bool = true,
+        tone: LocalToneParameters = LocalToneParameters()
+    ) {
+        self.id = id
+        self.name = name
+        self.kind = kind
+        self.maskFileName = maskFileName
+        self.feather = feather
+        self.invert = invert
+        self.opacity = opacity
+        self.enabled = enabled
+        self.tone = tone
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(UUID.self, forKey: .id)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.kind = try c.decode(MaskKind.self, forKey: .kind)
+        self.maskFileName = try c.decode(String.self, forKey: .maskFileName)
+        self.feather = try c.decodeIfPresent(Double.self, forKey: .feather) ?? 8.0
+        self.invert = try c.decodeIfPresent(Bool.self, forKey: .invert) ?? false
+        self.opacity = try c.decodeIfPresent(Double.self, forKey: .opacity) ?? 1.0
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        self.tone = try c.decodeIfPresent(LocalToneParameters.self, forKey: .tone) ?? LocalToneParameters()
+    }
+}
+
+public struct LensBlurConfig: Codable, Equatable, Sendable {
+    public var enabled: Bool = false
+    public var blurAmount: Double = 0.45       // 0.0 ... 1.0
+    public var focusDepth: Double = 0.5        // 0.0 ... 1.0 (0 = near/foreground, 1 = far/background)
+    public var focusX: Double = 0.5            // 0.0 ... 1.0
+    public var focusY: Double = 0.5            // 0.0 ... 1.0
+    public var bokehBoost: Double = 0.25       // 0.0 ... 1.0
+
+    public init(
+        enabled: Bool = false,
+        blurAmount: Double = 0.45,
+        focusDepth: Double = 0.5,
+        focusX: Double = 0.5,
+        focusY: Double = 0.5,
+        bokehBoost: Double = 0.25
+    ) {
+        self.enabled = enabled
+        self.blurAmount = blurAmount
+        self.focusDepth = focusDepth
+        self.focusX = focusX
+        self.focusY = focusY
+        self.bokehBoost = bokehBoost
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = LensBlurConfig()
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? d.enabled
+        self.blurAmount = try c.decodeIfPresent(Double.self, forKey: .blurAmount) ?? d.blurAmount
+        self.focusDepth = try c.decodeIfPresent(Double.self, forKey: .focusDepth) ?? d.focusDepth
+        self.focusX = try c.decodeIfPresent(Double.self, forKey: .focusX) ?? d.focusX
+        self.focusY = try c.decodeIfPresent(Double.self, forKey: .focusY) ?? d.focusY
+        self.bokehBoost = try c.decodeIfPresent(Double.self, forKey: .bokehBoost) ?? d.bokehBoost
+    }
+}
+
+public enum InpaintTier: String, Codable, CaseIterable, Identifiable, Sendable {
+    case fast = "極速"
+    case fine = "精細"
+    case generative = "生成式"
+
+    public var id: String { rawValue }
+}
+
 public struct EditParameters: Codable, Equatable, Sendable {
     // Tone & Color
     public var exposure: Double = 0.0          // EV: -4.0 ... +4.0
@@ -155,6 +335,9 @@ public struct EditParameters: Codable, Equatable, Sendable {
     public var aiInpaintRegions: [NormalizedRect] = []
     public var aiInpaintStrokes: [[[Double]]] = [] // Array of strokes, each stroke is [[x, y], ...] normalized
     public var aiInpaintBrushNormalized: Double = 0.025
+    public var inpaintTier: InpaintTier = .fine
+    public var inpaintPrompt: String = ""
+    public var inpaintSeed: Int = 0
     public var aiOutpaintPadding: Double = 0.0 // 0.0 ... 0.20
 
     // Reference Color Match (MKL color transfer; target statistics are embedded so export
@@ -162,6 +345,12 @@ public struct EditParameters: Codable, Equatable, Sendable {
     public var aiColorMatchSourceId: UUID? = nil
     // Optional so catalogs/sidecars written before v0.5.0 still decode (missing key -> nil)
     public var aiColorMatch: ColorMatchSettings? = nil
+
+    // Local Masking Layers (non-destructive; mask PNGs stored in .r5studio/masks/)
+    public var maskLayers: [MaskLayerConfig] = []
+
+    // AI Depth Lens Blur / Bokeh
+    public var lensBlur: LensBlurConfig = LensBlurConfig()
 
     private enum CodingKeys: String, CodingKey {
         case exposure
@@ -199,9 +388,14 @@ public struct EditParameters: Codable, Equatable, Sendable {
         case aiInpaintRegions
         case aiInpaintStrokes
         case aiInpaintBrushNormalized
+        case inpaintTier
+        case inpaintPrompt
+        case inpaintSeed
         case aiOutpaintPadding
         case aiColorMatchSourceId
         case aiColorMatch
+        case maskLayers
+        case lensBlur
     }
 
     public init() {}
@@ -244,9 +438,14 @@ public struct EditParameters: Codable, Equatable, Sendable {
         self.aiInpaintRegions = try c.decodeIfPresent([NormalizedRect].self, forKey: .aiInpaintRegions) ?? d.aiInpaintRegions
         self.aiInpaintStrokes = try c.decodeIfPresent([[[Double]]].self, forKey: .aiInpaintStrokes) ?? d.aiInpaintStrokes
         self.aiInpaintBrushNormalized = try c.decodeIfPresent(Double.self, forKey: .aiInpaintBrushNormalized) ?? d.aiInpaintBrushNormalized
+        self.inpaintTier = try c.decodeIfPresent(InpaintTier.self, forKey: .inpaintTier) ?? d.inpaintTier
+        self.inpaintPrompt = try c.decodeIfPresent(String.self, forKey: .inpaintPrompt) ?? d.inpaintPrompt
+        self.inpaintSeed = try c.decodeIfPresent(Int.self, forKey: .inpaintSeed) ?? d.inpaintSeed
         self.aiOutpaintPadding = try c.decodeIfPresent(Double.self, forKey: .aiOutpaintPadding) ?? d.aiOutpaintPadding
         self.aiColorMatchSourceId = try c.decodeIfPresent(UUID.self, forKey: .aiColorMatchSourceId)
         self.aiColorMatch = try c.decodeIfPresent(ColorMatchSettings.self, forKey: .aiColorMatch)
+        self.maskLayers = try c.decodeIfPresent([MaskLayerConfig].self, forKey: .maskLayers) ?? d.maskLayers
+        self.lensBlur = try c.decodeIfPresent(LensBlurConfig.self, forKey: .lensBlur) ?? d.lensBlur
     }
 
     public var isDefault: Bool {
@@ -277,6 +476,8 @@ public struct EditParameters: Codable, Equatable, Sendable {
             || curveBlue != CurvePoint.defaultPoints
             || abs(hdrHeadroom - 2.5) > 0.01
             || aiColorMatch != nil
+            || !maskLayers.isEmpty
+            || lensBlur.enabled
     }
 
     public var hasGeometryOrCropEdits: Bool {
@@ -349,6 +550,9 @@ public struct EditParameters: Codable, Equatable, Sendable {
             result.aiInpaintRegions = source.aiInpaintRegions
             result.aiInpaintStrokes = source.aiInpaintStrokes
             result.aiInpaintBrushNormalized = source.aiInpaintBrushNormalized
+            result.inpaintTier = source.inpaintTier
+            result.inpaintPrompt = source.inpaintPrompt
+            result.inpaintSeed = source.inpaintSeed
             result.aiOutpaintPadding = source.aiOutpaintPadding
         }
 
@@ -461,6 +665,8 @@ public struct PhotoAsset: Identifiable, Codable, Equatable, Sendable {
     public var height: Int
     public var edits: EditParameters
     public var caption: String = ""
+    public var isTrashed: Bool = false
+    public var trashedAt: Date? = nil
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -479,6 +685,8 @@ public struct PhotoAsset: Identifiable, Codable, Equatable, Sendable {
         case height
         case edits
         case caption
+        case isTrashed
+        case trashedAt
     }
 
     public init(
@@ -497,7 +705,9 @@ public struct PhotoAsset: Identifiable, Codable, Equatable, Sendable {
         width: Int = 0,
         height: Int = 0,
         edits: EditParameters = EditParameters(),
-        caption: String = ""
+        caption: String = "",
+        isTrashed: Bool = false,
+        trashedAt: Date? = nil
     ) {
         self.id = id
         self.relativePath = relativePath
@@ -515,6 +725,8 @@ public struct PhotoAsset: Identifiable, Codable, Equatable, Sendable {
         self.height = height
         self.edits = edits
         self.caption = caption
+        self.isTrashed = isTrashed
+        self.trashedAt = trashedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -535,6 +747,8 @@ public struct PhotoAsset: Identifiable, Codable, Equatable, Sendable {
         self.height = try c.decode(Int.self, forKey: .height)
         self.edits = try c.decode(EditParameters.self, forKey: .edits)
         self.caption = try c.decodeIfPresent(String.self, forKey: .caption) ?? ""
+        self.isTrashed = try c.decodeIfPresent(Bool.self, forKey: .isTrashed) ?? false
+        self.trashedAt = try c.decodeIfPresent(Date.self, forKey: .trashedAt)
     }
 }
 
@@ -594,21 +808,40 @@ public enum ExportSizePreset: Hashable, Identifiable, Sendable {
     }
 }
 
+public enum SuperResScale: Int, Codable, CaseIterable, Identifiable, Sendable {
+    case none = 1
+    case x2 = 2
+    case x4 = 4
+
+    public var id: Int { rawValue }
+
+    public var label: String {
+        switch self {
+        case .none: return "1x (原尺寸)"
+        case .x2: return "2x 超解析度"
+        case .x4: return "4x 超解析度"
+        }
+    }
+}
+
 public struct ExportOptions: Sendable {
     public var format: ExportFormat = .hdrJPEG
     public var sizePreset: ExportSizePreset = .large
     public var jpegQuality: Double = 0.92
+    public var superResScale: SuperResScale = .none
     public var destinationDirectory: URL
 
     public init(
         format: ExportFormat = .hdrJPEG,
         sizePreset: ExportSizePreset = .large,
         jpegQuality: Double = 0.92,
+        superResScale: SuperResScale = .none,
         destinationDirectory: URL
     ) {
         self.format = format
         self.sizePreset = sizePreset
         self.jpegQuality = min(1.0, max(0.1, jpegQuality))
+        self.superResScale = superResScale
         self.destinationDirectory = destinationDirectory
     }
 }

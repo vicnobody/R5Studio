@@ -192,6 +192,9 @@ struct ToneCurveView: View {
     @State private var activeIndex: Int?
 
     private static let sampleSegments = 128
+    private static let hitRadius: CGFloat = 14.0
+    private static let minPointGap: Double = 0.02
+    private static let addXRange: ClosedRange<Double> = 0.03...0.97
 
     private var activePointsBinding: Binding<[CurvePoint]> {
         switch selectedChannel {
@@ -340,7 +343,7 @@ struct ToneCurveView: View {
                         .highPriorityGesture(
                             TapGesture(count: 2)
                                 .onEnded {
-                                    resetPointToDiagonal(at: idx)
+                                    handleDoubleClickOnPoint(at: idx)
                                 }
                         )
                         .gesture(
@@ -359,8 +362,8 @@ struct ToneCurveView: View {
                                     } else if idx == updated.count - 1 {
                                         updated[idx] = CurvePoint(x: 1.0, y: ny)
                                     } else {
-                                        let minX = updated[idx - 1].x + 0.04
-                                        let maxX = updated[idx + 1].x - 0.04
+                                        let minX = updated[idx - 1].x + Self.minPointGap
+                                        let maxX = updated[idx + 1].x - Self.minPointGap
                                         let clampedX = minX <= maxX
                                             ? max(minX, min(maxX, nx))
                                             : updated[idx].x
@@ -374,6 +377,13 @@ struct ToneCurveView: View {
                         )
                     }
                 }
+                .contentShape(Rectangle())
+                .gesture(
+                    SpatialTapGesture(count: 2)
+                        .onEnded { value in
+                            handleCanvasDoubleClick(at: value.location, in: size)
+                        }
+                )
                 .overlay(
                     RoundedRectangle(cornerRadius: 6)
                         .stroke(Color.white.opacity(0.12), lineWidth: 0.75)
@@ -381,6 +391,13 @@ struct ToneCurveView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 6))
             }
             .frame(height: 152)
+
+            Text("雙擊曲線新增點 · 雙擊控制點刪除")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+        }
+        .onChange(of: selectedChannel) { _, _ in
+            activeIndex = nil
         }
     }
 
@@ -404,6 +421,57 @@ struct ToneCurveView: View {
         }
     }
 
+    private func handleDoubleClickOnPoint(at idx: Int) {
+        let current = activePointsBinding.wrappedValue
+        guard current.indices.contains(idx) else { return }
+        if idx > 0 && idx < current.count - 1 && current.count > 2 {
+            var updated = current
+            updated.remove(at: idx)
+            activePointsBinding.wrappedValue = updated
+            activeIndex = nil
+        } else {
+            resetPointToDiagonal(at: idx)
+        }
+    }
+
+    private func handleCanvasDoubleClick(at location: CGPoint, in size: CGSize) {
+        let safeW = max(1.0, size.width)
+        let safeH = max(1.0, size.height)
+        let current = activePointsBinding.wrappedValue
+
+        // Check if the double-click landed near an existing control point (within hitRadius).
+        var nearestIdx: Int?
+        var nearestDistSq = Self.hitRadius * Self.hitRadius
+        for (idx, pt) in current.enumerated() {
+            let px = CGFloat(pt.x) * safeW
+            let py = CGFloat(1.0 - pt.y) * safeH
+            let dx = location.x - px
+            let dy = location.y - py
+            let distSq = dx * dx + dy * dy
+            if distSq <= nearestDistSq {
+                nearestDistSq = distSq
+                nearestIdx = idx
+            }
+        }
+
+        if let idx = nearestIdx {
+            handleDoubleClickOnPoint(at: idx)
+            return
+        }
+
+        // Otherwise add a new interior point if X is within the valid interior range.
+        let nx = Double(location.x / safeW)
+        guard Self.addXRange.contains(nx) else { return }
+        let ny = max(0.0, min(1.0, Double(1.0 - location.y / safeH)))
+
+        var updated = current
+        let newPoint = CurvePoint(x: nx, y: ny)
+        let insertIdx = updated.firstIndex(where: { $0.x > nx }) ?? updated.count
+        updated.insert(newPoint, at: insertIdx)
+        activePointsBinding.wrappedValue = updated
+        activeIndex = insertIdx
+    }
+
     private func resetPointToDiagonal(at idx: Int) {
         var updated = activePointsBinding.wrappedValue
         guard updated.indices.contains(idx) else { return }
@@ -416,8 +484,8 @@ struct ToneCurveView: View {
             } else if idx == updated.count - 1 {
                 targetX = 1.0
             } else {
-                let minX = updated[idx - 1].x + 0.04
-                let maxX = updated[idx + 1].x - 0.04
+                let minX = updated[idx - 1].x + Self.minPointGap
+                let maxX = updated[idx + 1].x - Self.minPointGap
                 targetX = minX <= maxX ? max(minX, min(maxX, canonical.x)) : updated[idx].x
             }
             updated[idx] = CurvePoint(x: targetX, y: targetX)
