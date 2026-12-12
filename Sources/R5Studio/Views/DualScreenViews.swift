@@ -62,8 +62,13 @@ final class KeyboardShortcutMonitorNSView: NSView {
                         return consumed ? nil : event
                     }
 
-                    // Do not intercept typing in text fields or text views (e.g. caption TextEditor)
+                    // Priority 1: Do not intercept typing in text fields or text views (e.g. caption TextEditor)
                     if let responder = win.firstResponder, responder is NSText || responder is NSTextView {
+                        MainActor.assumeIsolated {
+                            if !self.heldWASD.isEmpty || self.panTimer != nil {
+                                self.resetWASDState()
+                            }
+                        }
                         return event
                     }
 
@@ -144,13 +149,30 @@ final class KeyboardShortcutMonitorNSView: NSView {
                             return nil
                         }
                         if let wasdKey = Self.wasdCharacter(for: lower, keyCode: keyCode) {
-                            let canPan = MainActor.assumeIsolated {
-                                viewModel.zoomScale > 1.01 && !viewModel.isCropping
-                            }
-                            if canPan {
-                                MainActor.assumeIsolated {
-                                    self.handleWASDKeyDown(wasdKey, isRepeat: event.isARepeat, viewModel: viewModel)
+                            let handled = MainActor.assumeIsolated { () -> Bool in
+                                // Priority 2: Pointer over filmstrip -> navigate previous/next photo
+                                if viewModel.isPointerOverFilmstrip {
+                                    self.resetWASDState()
+                                    switch wasdKey {
+                                    case "a", "w":
+                                        viewModel.selectPreviousPhoto()
+                                    case "d", "s":
+                                        viewModel.selectNextPhoto()
+                                    default:
+                                        break
+                                    }
+                                    return true
                                 }
+
+                                // Priority 3: Pointer over photo canvas -> 120Hz smooth WASD pan when zoomed
+                                if viewModel.zoomScale > 1.01 && !viewModel.isCropping {
+                                    self.handleWASDKeyDown(wasdKey, isRepeat: event.isARepeat, viewModel: viewModel)
+                                    return true
+                                }
+
+                                return false
+                            }
+                            if handled {
                                 return nil
                             }
                         }
@@ -273,6 +295,7 @@ final class KeyboardShortcutMonitorNSView: NSView {
 
     private func stepWASDPan() {
         guard let viewModel = self.viewModel,
+              !viewModel.isPointerOverFilmstrip,
               viewModel.zoomScale > 1.01,
               !viewModel.isCropping else {
             resetWASDState()
@@ -901,6 +924,12 @@ struct DualScreenControlWorkspace<Filmstrip: View>: View {
 
             if viewModel.showFilmstrip {
                 filmstrip()
+                    .onHover { hovering in
+                        viewModel.isPointerOverFilmstrip = hovering
+                    }
+                    .onDisappear {
+                        viewModel.isPointerOverFilmstrip = false
+                    }
             }
         }
         .onGeometryChange(for: CGFloat.self) { proxy in

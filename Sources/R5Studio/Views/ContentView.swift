@@ -3,8 +3,13 @@ import SwiftUI
 
 public struct ContentView: View {
     @Bindable var viewModel: LibraryViewModel
+    @AppStorage("R5Studio.InspectorWidth") private var inspectorWidth: Double = 210.0
     @State private var sidebarHideTask: Task<Void, Never>?
     @State private var centerWorkspaceWidth: CGFloat = 700
+
+    private var clampedInspectorWidth: CGFloat {
+        CGFloat(min(360.0, max(180.0, inspectorWidth)))
+    }
 
     private static let historyTimeFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -164,22 +169,24 @@ public struct ContentView: View {
                     }
                 }
 
-                HSplitView {
-                    HStack(spacing: 0) {
-                        centerWorkspace
-                            .frame(minWidth: 460, maxWidth: .infinity, maxHeight: .infinity)
+                HStack(spacing: 0) {
+                    centerWorkspace
+                        .frame(minWidth: 460, maxWidth: .infinity, maxHeight: .infinity)
 
-                        EdgeCollapseBar(
-                            edge: .right,
-                            isExpanded: $viewModel.showInspector,
-                            tooltip: viewModel.showInspector ? L("收合右側編輯面板", "Collapse Inspector") : L("展開右側編輯面板", "Expand Inspector")
-                        )
+                    if viewModel.showInspector {
+                        InspectorResizeHandle(width: $inspectorWidth, minWidth: 180.0, maxWidth: 360.0)
                     }
-                    .frame(minWidth: 472, maxWidth: .infinity, maxHeight: .infinity)
+
+                    EdgeCollapseBar(
+                        edge: .right,
+                        isExpanded: $viewModel.showInspector,
+                        tooltip: viewModel.showInspector ? L("收合右側編輯面板", "Collapse Inspector") : L("展開右側編輯面板", "Expand Inspector")
+                    )
 
                     if viewModel.showInspector {
                         DevelopInspectorView(viewModel: viewModel)
-                            .frame(minWidth: 210, idealWidth: 245, maxWidth: 420)
+                            .frame(width: clampedInspectorWidth)
+                            .frame(maxHeight: .infinity)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -691,6 +698,12 @@ public struct ContentView: View {
         }
         .frame(height: 124)
         .background(Color(nsColor: .controlBackgroundColor))
+        .onHover { hovering in
+            viewModel.isPointerOverFilmstrip = hovering
+        }
+        .onDisappear {
+            viewModel.isPointerOverFilmstrip = false
+        }
     }
 
     private func thumbnailURL(for photo: PhotoAsset) -> URL {
@@ -1528,5 +1541,60 @@ final class FilmstripClickNSView: NSView {
 
     override func menu(for event: NSEvent) -> NSMenu? {
         nil
+    }
+}
+
+private struct InspectorResizeHandle: View {
+    @Binding var width: Double
+    let minWidth: Double
+    let maxWidth: Double
+
+    @State private var isHovering: Bool = false
+    @State private var isDragging: Bool = false
+    @State private var dragStartWidth: Double? = nil
+
+    var body: some View {
+        ZStack {
+            Color.clear
+            Rectangle()
+                .fill(isDragging ? Color.accentColor : (isHovering ? Color.primary.opacity(0.28) : Color(nsColor: .separatorColor).opacity(0.65)))
+                .frame(width: isDragging || isHovering ? 2 : 1)
+        }
+        .frame(width: 5)
+        .frame(maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            if hovering != isHovering {
+                isHovering = hovering
+                if hovering {
+                    NSCursor.resizeLeftRight.push()
+                } else {
+                    NSCursor.pop()
+                }
+            }
+        }
+        .onDisappear {
+            if isHovering {
+                isHovering = false
+                NSCursor.pop()
+            }
+        }
+        .gesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .onChanged { value in
+                    if dragStartWidth == nil {
+                        dragStartWidth = min(maxWidth, max(minWidth, width))
+                        isDragging = true
+                    }
+                    let start = dragStartWidth ?? width
+                    let proposed = start - Double(value.translation.width)
+                    width = min(maxWidth, max(minWidth, proposed.rounded()))
+                }
+                .onEnded { _ in
+                    dragStartWidth = nil
+                    isDragging = false
+                }
+        )
+        .help("拖曳調整右側工具列寬度（會自動記住）")
     }
 }

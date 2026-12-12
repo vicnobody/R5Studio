@@ -90,6 +90,7 @@ public final class LibraryViewModel {
     public var sidebarPinned: Bool = false
     public var showInspector: Bool = true
     public var showFilmstrip: Bool = true
+    public var isPointerOverFilmstrip: Bool = false
     public var showCaptionEditor: Bool = false
     public var displayedPhotoWidth: CGFloat = 600
     public var isDualScreenMode: Bool = false
@@ -603,8 +604,15 @@ public final class LibraryViewModel {
 
     // MARK: - Selection
 
+    private func effectiveResolution(of photo: PhotoAsset) -> (width: Int, height: Int)? {
+        guard photo.width > 0, photo.height > 0 else { return nil }
+        let isOddTurn = ((photo.edits.quarterTurns % 2) + 2) % 2 == 1
+        return isOddTurn ? (photo.height, photo.width) : (photo.width, photo.height)
+    }
+
     private func activatePrimaryPhoto(_ id: UUID?) {
         let changed = (primaryPhotoID != id)
+        let prevPhoto = activePrimaryPhoto
         if changed {
             flushPendingPrimaryEdits()
         }
@@ -623,8 +631,19 @@ public final class LibraryViewModel {
             schedulePreviewRender()
             return
         }
-        zoomScale = 1.0
-        panOffset = .zero
+        let sameResolution: Bool = {
+            guard let prev = prevPhoto,
+                  let next = activePrimaryPhoto,
+                  let prevRes = effectiveResolution(of: prev),
+                  let nextRes = effectiveResolution(of: next) else {
+                return false
+            }
+            return prevRes.width == nextRes.width && prevRes.height == nextRes.height
+        }()
+        if !(sameResolution && zoomScale > 1.01) {
+            zoomScale = 1.0
+            panOffset = .zero
+        }
         isCropping = false
         showBeforeAfter = false
         stagedAIEdits = nil
