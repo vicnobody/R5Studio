@@ -148,6 +148,15 @@ final class KeyboardShortcutMonitorNSView: NSView {
                             case "m":
                                 viewModel.updatePrimaryEdits(label: "飽和 +") { $0.saturation = min(1.0, $0.saturation + 0.05) }
                                 return true
+                            case "[":
+                                viewModel.adjustActiveBrushSize(delta: -6)
+                                return viewModel.activeAITool == .healingBrush || viewModel.activeAITool == .inpaint
+                            case "]":
+                                viewModel.adjustActiveBrushSize(delta: 6)
+                                return viewModel.activeAITool == .healingBrush || viewModel.activeAITool == .inpaint
+                            case "\\":
+                                viewModel.toggleBeforeAfter()
+                                return true
                             default:
                                 return false
                             }
@@ -765,7 +774,32 @@ public struct DualScreenPhotoOnlyView: View {
                     },
                     onCancelSAMSelection: {
                         viewModel.isSelectingSAMObject = false
-                    }
+                    },
+                    healingStrokes: viewModel.primaryPhoto?.edits.healingStrokes ?? [],
+                    healingBrushMode: viewModel.healingBrushMode,
+                    healingBrushSize: viewModel.healingBrushSize,
+                    healingBrushFeather: viewModel.healingBrushFeather,
+                    healingBrushOpacity: viewModel.healingBrushOpacity,
+                    selectedHealingStrokeID: viewModel.selectedHealingStrokeID,
+                    customHealingSourcePoint: viewModel.customHealingSourcePoint,
+                    onAddHealingStroke: { stroke in
+                        viewModel.addHealingStroke(stroke)
+                    },
+                    onUpdateHealingStrokeSource: { id, offset in
+                        viewModel.updateHealingStrokeSourceOffset(id: id, newOffset: offset)
+                    },
+                    onSelectHealingStroke: { id in
+                        viewModel.selectedHealingStrokeID = id
+                    },
+                    onDeleteHealingStroke: { id in
+                        viewModel.deleteHealingStroke(id: id)
+                    },
+                    onSetCustomHealingSource: { pt in
+                        viewModel.customHealingSourcePoint = pt
+                    },
+                    showHealingBrushCenterPreview: viewModel.showHealingBrushCenterPreview,
+                    isSD15HealingAvailable: viewModel.isSD15InpaintAvailable,
+                    healingSD15Steps: viewModel.healingSD15Steps
                 )
                 .ignoresSafeArea()
             } else if viewModel.photos.isEmpty {

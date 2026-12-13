@@ -59,6 +59,21 @@ struct ZoomablePhotoCanvas: View {
     var onSAMSelectPoint: ((CGPoint) -> Void)? = nil
     var onSAMSelectBox: ((CGRect) -> Void)? = nil
     var onCancelSAMSelection: (() -> Void)? = nil
+    var healingStrokes: [HealingStroke] = []
+    var healingBrushMode: HealingBrushMode = .heal
+    var healingBrushSize: CGFloat = 34
+    var healingBrushFeather: Double = 0.45
+    var healingBrushOpacity: Double = 1.0
+    var selectedHealingStrokeID: UUID? = nil
+    var customHealingSourcePoint: HealingPoint? = nil
+    var onAddHealingStroke: ((HealingStroke) -> Void)? = nil
+    var onUpdateHealingStrokeSource: ((UUID, HealingPoint) -> Void)? = nil
+    var onSelectHealingStroke: ((UUID?) -> Void)? = nil
+    var onDeleteHealingStroke: ((UUID) -> Void)? = nil
+    var onSetCustomHealingSource: ((HealingPoint) -> Void)? = nil
+    var showHealingBrushCenterPreview: Bool = false
+    var isSD15HealingAvailable: Bool = false
+    var healingSD15Steps: Int = 12
 
     @State private var transformRelay = MetalTransformRelay()
     @State private var gestureScratch = CanvasGestureScratch()
@@ -70,6 +85,9 @@ struct ZoomablePhotoCanvas: View {
     @State private var drawnLines: [DrawnGuideLine] = []
     @State private var lastSyncedRotationDegrees: Double = 0.0
     @State private var currentMaskStroke: [CGPoint] = []
+    @State private var currentHealingPoints: [HealingPoint] = []
+    @State private var healingHoverLocation: CGPoint? = nil
+    @State private var isHoveringHealingPin: Bool = false
     @State private var samSelectionBox: CGRect? = nil
     @State private var zoomLimitHintVisible: Bool = false
     @State private var zoomLimitHintTask: Task<Void, Never>? = nil
@@ -86,7 +104,7 @@ struct ZoomablePhotoCanvas: View {
 
     private func applyLiveTransform(zoom: CGFloat, pan: CGSize) {
         transformRelay.push(zoomScale: zoom, panOffset: pan)
-        if interactiveOverlaysEnabled && (activeAITool == .inpaint || showSpatialGuides || isPickingFocusPoint || isSelectingSAMObject) && !isCropping {
+        if interactiveOverlaysEnabled && (activeAITool == .inpaint || activeAITool == .healingBrush || showSpatialGuides || isPickingFocusPoint || isSelectingSAMObject) && !isCropping {
             overlayZoom = zoom
             overlayPan = pan
         }
@@ -164,6 +182,53 @@ struct ZoomablePhotoCanvas: View {
                         .offset(overlayPan)
                         .animation(nil, value: overlayZoom)
                         .animation(nil, value: overlayPan)
+                    }
+
+                    if interactiveOverlaysEnabled && activeAITool == .healingBrush && !isCropping {
+                        HealingBrushOverlay(
+                            imageFrame: imageFrame,
+                            strokes: healingStrokes,
+                            currentPoints: currentHealingPoints,
+                            brushSize: healingBrushSize,
+                            feather: healingBrushFeather,
+                            selectedStrokeID: selectedHealingStrokeID,
+                            customSourcePoint: customHealingSourcePoint,
+                            onSelectStroke: { id in onSelectHealingStroke?(id) },
+                            onDeleteStroke: { id in onDeleteHealingStroke?(id) },
+                            onUpdateSourceOffset: { id, offset in onUpdateHealingStrokeSource?(id, offset) }
+                        )
+                        .scaleEffect(overlayZoom)
+                        .offset(overlayPan)
+                        .animation(nil, value: overlayZoom)
+                        .animation(nil, value: overlayPan)
+                    }
+                }
+
+                let canPaintHealing = (healingBrushMode != .sd15Generative || isSD15HealingAvailable)
+                if interactiveOverlaysEnabled && activeAITool == .healingBrush && !isCropping && canPaintHealing {
+                    if let hoverPt = healingHoverLocation, !isHoveringHealingPin {
+                        FeatherBrushPreviewCircle(
+                            diameter: healingBrushSize * max(1.0, overlayZoom),
+                            feather: healingBrushFeather
+                        )
+                        .position(hoverPt)
+                        .allowsHitTesting(false)
+                    }
+                    if showHealingBrushCenterPreview {
+                        VStack(spacing: 6) {
+                            FeatherBrushPreviewCircle(
+                                diameter: healingBrushSize * max(1.0, overlayZoom),
+                                feather: healingBrushFeather
+                            )
+                            Text("大小 \(Int(healingBrushSize))px · 羽化 \(Int(healingBrushFeather * 100))%")
+                                .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(.ultraThinMaterial, in: Capsule())
+                        }
+                        .position(x: activeContainerSize.width / 2, y: activeContainerSize.height / 2)
+                        .allowsHitTesting(false)
                     }
                 }
 
@@ -260,12 +325,93 @@ struct ZoomablePhotoCanvas: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
             .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                guard interactiveOverlaysEnabled && activeAITool == .healingBrush && !isCropping else {
+                    if healingHoverLocation != nil { healingHoverLocation = nil }
+                    if isHoveringHealingPin { isHoveringHealingPin = false }
+                    return
+                }
+                switch phase {
+                case .active(let location):
+                    healingHoverLocation = location
+                    let hit = hitTestsExistingHealingPin(
+                        at: location,
+                        containerSize: activeContainerSize,
+                        imageFrame: imageFrame
+                    )
+                    if isHoveringHealingPin != hit {
+                        isHoveringHealingPin = hit
+                    }
+                case .ended:
+                    healingHoverLocation = nil
+                    if isHoveringHealingPin { isHoveringHealingPin = false }
+                }
+            }
+            .onChange(of: isHoveringHealingPin) { _, hoveringPin in
+                if interactiveOverlaysEnabled && activeAITool == .healingBrush && !isCropping && hoveringPin {
+                    NSCursor.pointingHand.set()
+                } else {
+                    NSCursor.arrow.set()
+                }
+            }
+            .onChange(of: activeAITool) { _, tool in
+                if tool != .healingBrush {
+                    isHoveringHealingPin = false
+                    healingHoverLocation = nil
+                    NSCursor.arrow.set()
+                }
+            }
+            .onDisappear {
+                NSCursor.arrow.set()
+            }
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
                         guard !isCropping else { return }
 
+                        // Healing / Clone / SD 1.5 Brush mode
+                        if interactiveOverlaysEnabled && activeAITool == .healingBrush {
+                            guard healingBrushMode != .sd15Generative || isSD15HealingAvailable else {
+                                return
+                            }
+                            if NSEvent.modifierFlags.contains(.option) {
+                                let normPt = screenToNormImage(value.location, containerSize: activeContainerSize, imageFrame: imageFrame)
+                                onSetCustomHealingSource?(HealingPoint(x: normPt.x, y: normPt.y))
+                                return
+                            }
+                            let normPt = screenToNormImage(value.location, containerSize: activeContainerSize, imageFrame: imageFrame)
+                            currentHealingPoints.append(HealingPoint(x: normPt.x, y: normPt.y))
+                            return
+                        }
+
                         // AI Mask Brush / Box mode (normalized [0...1] image coordinates)
+                        if interactiveOverlaysEnabled && activeAITool == .healingBrush {
+                            if !currentHealingPoints.isEmpty {
+                                let pts = currentHealingPoints
+                                currentHealingPoints.removeAll()
+                                let longEdge = max(1.0, max(imageFrame.width, imageFrame.height))
+                                let normRadius = max(0.004, min(0.15, Double(healingBrushSize * 0.5 / longEdge)))
+                                let offset: HealingPoint
+                                if let custom = customHealingSourcePoint, let first = pts.first {
+                                    offset = HealingPoint(x: custom.x - first.x, y: custom.y - first.y)
+                                } else {
+                                    offset = HealingBrushEngine.autoSourceOffset(for: pts, radius: normRadius)
+                                }
+                                let stroke = HealingStroke(
+                                    mode: healingBrushMode,
+                                    points: pts,
+                                    sourceOffset: offset,
+                                    radius: normRadius,
+                                    feather: healingBrushFeather,
+                                    opacity: healingBrushOpacity,
+                                    seed: UInt32.random(in: 1...UInt32.max),
+                                    steps: healingSD15Steps
+                                )
+                                onAddHealingStroke?(stroke)
+                            }
+                            return
+                        }
+
                         if interactiveOverlaysEnabled && activeAITool == .inpaint {
                             if NSEvent.modifierFlags.contains(.shift) {
                                 let p1 = screenToNormImage(value.startLocation, containerSize: activeContainerSize, imageFrame: imageFrame)
@@ -410,6 +556,33 @@ struct ZoomablePhotoCanvas: View {
                     }
                     .onEnded { value in
                         guard !isCropping else { return }
+
+                        if interactiveOverlaysEnabled && activeAITool == .healingBrush {
+                            if !currentHealingPoints.isEmpty {
+                                let pts = currentHealingPoints
+                                currentHealingPoints.removeAll()
+                                let longEdge = max(1.0, max(imageFrame.width, imageFrame.height))
+                                let normRadius = max(0.004, min(0.15, Double(healingBrushSize * 0.5 / longEdge)))
+                                let offset: HealingPoint
+                                if let custom = customHealingSourcePoint, let first = pts.first {
+                                    offset = HealingPoint(x: custom.x - first.x, y: custom.y - first.y)
+                                } else {
+                                    offset = HealingBrushEngine.autoSourceOffset(for: pts, radius: normRadius)
+                                }
+                                let stroke = HealingStroke(
+                                    mode: healingBrushMode,
+                                    points: pts,
+                                    sourceOffset: offset,
+                                    radius: normRadius,
+                                    feather: healingBrushFeather,
+                                    opacity: healingBrushOpacity,
+                                    seed: UInt32.random(in: 1...UInt32.max),
+                                    steps: healingSD15Steps
+                                )
+                                onAddHealingStroke?(stroke)
+                            }
+                            return
+                        }
 
                         if interactiveOverlaysEnabled && activeAITool == .inpaint {
                             if !currentMaskStroke.isEmpty {
@@ -1119,6 +1292,33 @@ struct ZoomablePhotoCanvas: View {
         return CGPoint(x: nx, y: ny)
     }
 
+    private func hitTestsExistingHealingPin(at screenPt: CGPoint, containerSize: CGSize, imageFrame: CGRect) -> Bool {
+        guard !healingStrokes.isEmpty else { return false }
+        let normPt = screenToNormImage(screenPt, containerSize: containerSize, imageFrame: imageFrame)
+        let longEdge = max(1.0, max(imageFrame.width, imageFrame.height))
+        let px = normPt.x * imageFrame.width
+        let py = normPt.y * imageFrame.height
+        let showCloneSource = !HealingBrushEngine.isLaMaAvailable
+
+        for stroke in healingStrokes {
+            guard let anchor = stroke.points.first else { continue }
+            let hitRadius = max(10.0, CGFloat(stroke.radius) * longEdge)
+            let ax = anchor.x * imageFrame.width
+            let ay = anchor.y * imageFrame.height
+            if hypot(px - ax, py - ay) <= hitRadius {
+                return true
+            }
+            if stroke.mode == .clone || (stroke.mode == .heal && showCloneSource) {
+                let sx = (anchor.x + stroke.sourceOffset.x) * imageFrame.width
+                let sy = (anchor.y + stroke.sourceOffset.y) * imageFrame.height
+                if hypot(px - sx, py - sy) <= hitRadius {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     private func screenToNormImage(_ pt: CGPoint, containerSize: CGSize, imageFrame: CGRect) -> CGPoint {
         let raw = screenToUnclampedNormImage(pt, containerSize: containerSize, imageFrame: imageFrame)
         return CGPoint(x: max(0, min(1, raw.x)), y: max(0, min(1, raw.y)))
@@ -1638,6 +1838,190 @@ struct SpatialGuideOverlay: View {
                 .background(Color.black.opacity(0.75), in: Capsule())
                 .overlay(Capsule().stroke(color, lineWidth: 1.25))
                 .position(x: badgeX, y: badgeY)
+        }
+    }
+}
+
+struct FeatherBrushPreviewCircle: View {
+    let diameter: CGFloat
+    let feather: Double
+
+    var body: some View {
+        let outerD = max(6.0, diameter)
+        let clampedFeather = max(0.0, min(1.0, feather))
+        let innerD = max(3.0, outerD * CGFloat(1.0 - clampedFeather))
+        let innerFraction = max(0.0, min(1.0, innerD / outerD))
+
+        ZStack {
+            Circle()
+                .fill(
+                    RadialGradient(
+                        gradient: Gradient(stops: [
+                            .init(color: Color.white.opacity(0.16), location: 0.0),
+                            .init(color: Color.white.opacity(0.14), location: innerFraction),
+                            .init(color: Color.clear, location: 1.0)
+                        ]),
+                        center: .center,
+                        startRadius: 0,
+                        endRadius: outerD * 0.5
+                    )
+                )
+                .frame(width: outerD, height: outerD)
+
+            // Outer dashed ring (0% feather falloff boundary)
+            Circle()
+                .stroke(Color.black.opacity(0.65), style: StrokeStyle(lineWidth: 2.0, dash: [4, 3]))
+                .frame(width: outerD, height: outerD)
+            Circle()
+                .stroke(Color.white.opacity(0.92), style: StrokeStyle(lineWidth: 1.0, dash: [4, 3]))
+                .frame(width: outerD, height: outerD)
+
+            // Inner solid ring (100% full-strength core)
+            if clampedFeather > 0.02 {
+                Circle()
+                    .stroke(Color.black.opacity(0.65), lineWidth: 2.0)
+                    .frame(width: innerD, height: innerD)
+                Circle()
+                    .stroke(Color.white, lineWidth: 1.0)
+                    .frame(width: innerD, height: innerD)
+            }
+        }
+    }
+}
+
+struct HealingBrushOverlay: View {
+    let imageFrame: CGRect
+    let strokes: [HealingStroke]
+    let currentPoints: [HealingPoint]
+    let brushSize: CGFloat
+    let feather: Double
+    let selectedStrokeID: UUID?
+    let customSourcePoint: HealingPoint?
+    var onSelectStroke: (UUID?) -> Void
+    var onDeleteStroke: (UUID) -> Void
+    var onUpdateSourceOffset: (UUID, HealingPoint) -> Void
+
+    @State private var dragStartOffset: HealingPoint? = nil
+
+    var body: some View {
+        let longEdge = max(1.0, max(imageFrame.width, imageFrame.height))
+        ZStack {
+            ForEach(strokes) { stroke in
+                if let anchor = stroke.points.first {
+                    let isSelected = stroke.id == selectedStrokeID
+                    let targetCenter = CGPoint(
+                        x: imageFrame.minX + anchor.x * imageFrame.width,
+                        y: imageFrame.minY + anchor.y * imageFrame.height
+                    )
+                    let sourceCenter = CGPoint(
+                        x: imageFrame.minX + (anchor.x + stroke.sourceOffset.x) * imageFrame.width,
+                        y: imageFrame.minY + (anchor.y + stroke.sourceOffset.y) * imageFrame.height
+                    )
+                    let diameter = max(12.0, CGFloat(stroke.radius) * longEdge * 2.0)
+                    let innerDiameter = max(4.0, diameter * CGFloat(1.0 - max(0.0, min(1.0, stroke.feather))))
+
+                    let showSourceHandle = (stroke.mode == .clone || (stroke.mode == .heal && !HealingBrushEngine.isLaMaAvailable))
+                    if showSourceHandle {
+                        Path { p in
+                            p.move(to: targetCenter)
+                            p.addLine(to: sourceCenter)
+                        }
+                        .stroke(
+                            isSelected ? Color.white : Color.white.opacity(0.45),
+                            style: StrokeStyle(lineWidth: 1.0, dash: [4, 3])
+                        )
+                        .allowsHitTesting(false)
+                    }
+
+                    ZStack {
+                        Circle()
+                            .stroke(
+                                isSelected ? Color.white.opacity(0.85) : Color.white.opacity(0.5),
+                                style: StrokeStyle(lineWidth: 1.0, dash: [3, 2])
+                            )
+                            .frame(width: diameter, height: diameter)
+                        Circle()
+                            .strokeBorder(isSelected ? Color.white : Color.white.opacity(0.65), lineWidth: isSelected ? 1.6 : 1.0)
+                            .background(Circle().fill(Color.white.opacity(0.08)))
+                            .frame(width: innerDiameter, height: innerDiameter)
+                    }
+                    .frame(width: diameter, height: diameter)
+                    .contentShape(Circle())
+                    .position(targetCenter)
+                    .onTapGesture {
+                        onSelectStroke(stroke.id)
+                    }
+
+                    if showSourceHandle {
+                        Circle()
+                            .strokeBorder(Color.green, lineWidth: isSelected ? 2.0 : 1.2)
+                            .background(Circle().fill(Color.green.opacity(0.15)))
+                            .frame(width: diameter, height: diameter)
+                            .position(sourceCenter)
+                            .gesture(
+                                DragGesture(minimumDistance: 1)
+                                    .onChanged { drag in
+                                        if dragStartOffset == nil {
+                                            dragStartOffset = stroke.sourceOffset
+                                            onSelectStroke(stroke.id)
+                                        }
+                                        let base = dragStartOffset ?? stroke.sourceOffset
+                                        let dxNorm = Double(drag.translation.width / max(1, imageFrame.width))
+                                        let dyNorm = Double(drag.translation.height / max(1, imageFrame.height))
+                                        onUpdateSourceOffset(
+                                            stroke.id,
+                                            HealingPoint(x: base.x + dxNorm, y: base.y + dyNorm)
+                                        )
+                                    }
+                                    .onEnded { _ in
+                                        dragStartOffset = nil
+                                    }
+                            )
+                    }
+
+                    if isSelected {
+                        Button {
+                            onDeleteStroke(stroke.id)
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 13))
+                                .foregroundStyle(.white, .red)
+                        }
+                        .buttonStyle(.plain)
+                        .position(x: targetCenter.x + diameter * 0.55, y: targetCenter.y - diameter * 0.55)
+                    }
+                }
+            }
+
+            if !currentPoints.isEmpty {
+                Path { p in
+                    for (idx, pt) in currentPoints.enumerated() {
+                        let screenPt = CGPoint(
+                            x: imageFrame.minX + pt.x * imageFrame.width,
+                            y: imageFrame.minY + pt.y * imageFrame.height
+                        )
+                        if idx == 0 {
+                            p.move(to: screenPt)
+                        } else {
+                            p.addLine(to: screenPt)
+                        }
+                    }
+                }
+                .stroke(Color.white.opacity(0.85), style: StrokeStyle(lineWidth: max(6, brushSize), lineCap: .round, lineJoin: .round))
+                .allowsHitTesting(false)
+            }
+
+            if let custom = customSourcePoint {
+                let pt = CGPoint(
+                    x: imageFrame.minX + custom.x * imageFrame.width,
+                    y: imageFrame.minY + custom.y * imageFrame.height
+                )
+                Image(systemName: "plus.circle")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(.green)
+                    .position(pt)
+                    .allowsHitTesting(false)
+            }
         }
     }
 }

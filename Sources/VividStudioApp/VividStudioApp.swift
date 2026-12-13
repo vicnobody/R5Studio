@@ -226,6 +226,25 @@ struct VividStudioApp: App {
                 }
                 .disabled(viewModel.primaryPhoto == nil)
 
+                Button(aiMenuTitle(.healingBrush, L("修復筆刷 (J)", "Healing Brush (J)"))) {
+                    toggleAITool(.healingBrush)
+                }
+                .disabled(viewModel.primaryPhoto == nil)
+
+                Divider()
+
+                Button(L("縮小筆刷 ([)", "Decrease Brush Size ([)")) {
+                    viewModel.adjustActiveBrushSize(delta: -6)
+                }
+                .keyboardShortcut("[", modifiers: .command)
+                .disabled(viewModel.activeAITool != .healingBrush && viewModel.activeAITool != .inpaint)
+
+                Button(L("放大筆刷 (])", "Increase Brush Size (])")) {
+                    viewModel.adjustActiveBrushSize(delta: 6)
+                }
+                .keyboardShortcut("]", modifiers: .command)
+                .disabled(viewModel.activeAITool != .healingBrush && viewModel.activeAITool != .inpaint)
+
                 Divider()
 
                 Button(

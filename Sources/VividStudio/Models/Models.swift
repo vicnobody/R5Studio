@@ -683,6 +683,74 @@ public struct MLEnhanceSettings: Equatable, Codable, Sendable {
     }
 }
 
+public enum HealingBrushMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case heal = "無縫修復"
+    case clone = "仿製圖章"
+    case sd15Generative = "SD 1.5 生成"
+    public var id: String { rawValue }
+}
+
+public struct HealingPoint: Codable, Equatable, Sendable {
+    public var x: Double
+    public var y: Double
+
+    public init(x: Double, y: Double) {
+        self.x = x
+        self.y = y
+    }
+}
+
+public struct HealingStroke: Identifiable, Codable, Equatable, Sendable {
+    public var id: UUID
+    public var mode: HealingBrushMode
+    public var points: [HealingPoint]
+    public var sourceOffset: HealingPoint
+    public var radius: Double
+    public var feather: Double
+    public var opacity: Double
+    public var seed: UInt32
+    public var steps: Int
+
+    public init(
+        id: UUID = UUID(),
+        mode: HealingBrushMode = .heal,
+        points: [HealingPoint],
+        sourceOffset: HealingPoint,
+        radius: Double = 0.025,
+        feather: Double = 0.45,
+        opacity: Double = 1.0,
+        seed: UInt32 = 42,
+        steps: Int = 12
+    ) {
+        self.id = id
+        self.mode = mode
+        self.points = points
+        self.sourceOffset = sourceOffset
+        self.radius = radius
+        self.feather = feather
+        self.opacity = opacity
+        self.seed = seed
+        self.steps = steps
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, mode, points, sourceOffset, radius, feather, opacity, seed, steps
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.mode = try c.decodeIfPresent(HealingBrushMode.self, forKey: .mode) ?? .heal
+        self.points = try c.decodeIfPresent([HealingPoint].self, forKey: .points) ?? []
+        self.sourceOffset = try c.decodeIfPresent(HealingPoint.self, forKey: .sourceOffset) ?? HealingPoint(x: 0.08, y: 0.0)
+        self.radius = try c.decodeIfPresent(Double.self, forKey: .radius) ?? 0.025
+        self.feather = try c.decodeIfPresent(Double.self, forKey: .feather) ?? 0.45
+        self.opacity = try c.decodeIfPresent(Double.self, forKey: .opacity) ?? 1.0
+        self.seed = try c.decodeIfPresent(UInt32.self, forKey: .seed) ?? 42
+        self.steps = try c.decodeIfPresent(Int.self, forKey: .steps) ?? 12
+    }
+}
+
 public struct EditParameters: Codable, Equatable, Sendable {
     // Tone & Color
     public var exposure: Double = 0.0          // EV: -4.0 ... +4.0
@@ -775,6 +843,9 @@ public struct EditParameters: Codable, Equatable, Sendable {
     // ML Enhance (4-Layer Priority Multi-Model Engine)
     public var mlEnhance: MLEnhanceSettings = MLEnhanceSettings()
 
+    // Non-Destructive Healing / Clone Brush Strokes (Stage 0.5)
+    public var healingStrokes: [HealingStroke] = []
+
     private enum CodingKeys: String, CodingKey {
         case exposure
         case contrast
@@ -823,6 +894,7 @@ public struct EditParameters: Codable, Equatable, Sendable {
         case lensBlur
         case smartEnhance
         case mlEnhance
+        case healingStrokes
     }
 
     public init() {}
@@ -877,6 +949,7 @@ public struct EditParameters: Codable, Equatable, Sendable {
         self.lensBlur = try c.decodeIfPresent(LensBlurConfig.self, forKey: .lensBlur) ?? d.lensBlur
         self.smartEnhance = try c.decodeIfPresent(SmartEnhanceSettings.self, forKey: .smartEnhance) ?? d.smartEnhance
         self.mlEnhance = try c.decodeIfPresent(MLEnhanceSettings.self, forKey: .mlEnhance) ?? d.mlEnhance
+        self.healingStrokes = try c.decodeIfPresent([HealingStroke].self, forKey: .healingStrokes) ?? []
     }
 
     public var isDefault: Bool {
@@ -912,6 +985,7 @@ public struct EditParameters: Codable, Equatable, Sendable {
             || lensBlur.enabled
             || smartEnhance.enabled
             || mlEnhance.enabled
+            || !healingStrokes.isEmpty
     }
 
     public var hasGeometryOrCropEdits: Bool {

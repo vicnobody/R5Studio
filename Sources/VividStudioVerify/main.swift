@@ -435,6 +435,9 @@ struct VerifyMain {
         print("31. Testing ML Enhance (Codable Compat, Photometric Auto-Rec & 3-Stage ISP DAG)...")
         verifyMLEnhance()
 
+        print("32. Testing Non-Destructive Healing Brush (Clone, Freq-Sep Heal & Codable)...")
+        try await verifyHealingBrushAndMetalKernels()
+
         print("ALL VERIFICATION CHECKS PASSED!")
     }
 
@@ -2770,5 +2773,114 @@ struct VerifyMain {
               "Inscribed rotation crop fractions must be strictly inside (0.4, 1.0), got \(fracs)")
 
         print("   ML Enhance OK (Codable compat, Auto-Rec skyBoost=\(rec.skyBoost), 3-stage ISP, debug overlay, disk cache & rotation crop)")
+    }
+
+    static func verifyHealingBrushAndMetalKernels() async throws {
+        let ctx = ImagePipeline.shared.context
+
+        // 32a. EditParameters.healingStrokes Codable backward compatibility & round-trip
+        let legacyData = "{}".data(using: .utf8)!
+        let decodedLegacy = try? JSONDecoder().decode(EditParameters.self, from: legacyData)
+        check(decodedLegacy != nil && decodedLegacy?.healingStrokes.isEmpty == true,
+              "Legacy EditParameters JSON must default healingStrokes to empty")
+
+        let stroke = HealingStroke(
+            mode: .heal,
+            points: [HealingPoint(x: 0.25, y: 0.5)],
+            sourceOffset: HealingPoint(x: 0.5, y: 0.0),
+            radius: 0.08,
+            feather: 0.3,
+            opacity: 1.0
+        )
+        var params = EditParameters()
+        params.healingStrokes = [stroke]
+        check(params.hasToneColorOrStyleEdits, "EditParameters with healingStrokes must mark hasToneColorOrStyleEdits")
+        let roundTrip = try? JSONDecoder().decode(EditParameters.self, from: JSONEncoder().encode(params))
+        check(roundTrip?.healingStrokes == [stroke], "HealingStroke Codable round-trip must preserve stroke")
+
+        // 32b. Clone & Frequency-Separation Heal on synthetic blemish (left dark spot at x=0.25, clean white right at x=0.75)
+        let extent = CGRect(x: 0, y: 0, width: 128, height: 128)
+        let bg = CIImage(color: CIColor(red: 0.8, green: 0.8, blue: 0.8, alpha: 1.0)).cropped(to: extent)
+        let darkSpot = CIImage(color: CIColor(red: 0.1, green: 0.1, blue: 0.1, alpha: 1.0))
+            .cropped(to: CGRect(x: 24, y: 56, width: 16, height: 16))
+        let blemished = darkSpot.composited(over: bg).cropped(to: extent)
+
+        let cloneStroke = HealingStroke(
+            mode: .clone,
+            points: [HealingPoint(x: 0.25, y: 0.5)],
+            sourceOffset: HealingPoint(x: 0.5, y: 0.0),
+            radius: 0.09,
+            feather: 0.2,
+            opacity: 1.0
+        )
+        let cloned = HealingBrushEngine.shared.apply(strokes: [cloneStroke], to: blemished)
+        let healed = HealingBrushEngine.shared.apply(strokes: [stroke], to: blemished)
+
+        var clonePx = [Float](repeating: 0, count: 4)
+        var healPx = [Float](repeating: 0, count: 4)
+        ctx.render(cloned, toBitmap: &clonePx, rowBytes: 16, bounds: CGRect(x: 32, y: 64, width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+        ctx.render(healed, toBitmap: &healPx, rowBytes: 16, bounds: CGRect(x: 32, y: 64, width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+        check(clonePx[0].isFinite && clonePx[0] > 0.55, "Clone brush must sample clean neighbor (got \(clonePx[0]))")
+        check(healPx[0].isFinite && healPx[0] > 0.15, "Heal brush must lift dark spot via frequency separation (got \(healPx[0]))")
+
+        // 32c. NAS / SMB @eaDir directory, #recycle, and AppleDouble ._*.CR3 filtering
+        let nasRoot = FileManager.default.temporaryDirectory.appendingPathComponent("nas_scan_verify_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: nasRoot) }
+        let eaDirCR3 = nasRoot.appendingPathComponent("@eaDir/IMG_0001.CR3", isDirectory: true)
+        let recycleDir = nasRoot.appendingPathComponent("#recycle", isDirectory: true)
+        try? FileManager.default.createDirectory(at: eaDirCR3, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: recycleDir, withIntermediateDirectories: true)
+        try? Data("real".utf8).write(to: nasRoot.appendingPathComponent("IMG_0001.CR3"))
+        try? Data("appledouble".utf8).write(to: nasRoot.appendingPathComponent("._IMG_0001.CR3"))
+        try? Data("thumb".utf8).write(to: eaDirCR3.appendingPathComponent("SYNOFILE_THUMB_M.jpg"))
+        try? Data("trashed".utf8).write(to: recycleDir.appendingPathComponent("IMG_0001.CR3"))
+        let scanned = PhotoImporter.scanImageFiles(in: nasRoot, allowedExtensions: ["cr3"])
+        check(scanned.count == 1 && scanned.first?.lastPathComponent == "IMG_0001.CR3",
+              "NAS scanImageFiles must exclude @eaDir/*.CR3, #recycle, and ._*.CR3 (got \(scanned.map(\.path)))")
+
+        // 32d. Trashed photo exclusion in loadFingerprintsReadOnly & relocateTrashedPhotoIfOccupying
+        let trashTestLib = FileManager.default.temporaryDirectory.appendingPathComponent("trash_reimport_verify_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: trashTestLib) }
+        let trashTestCatalog = try CatalogStore(libraryRoot: trashTestLib)
+        let rel = "2026/2026-11-23/VIC_4688.CR3"
+        let diskDest = trashTestLib.appendingPathComponent(rel)
+        try FileManager.default.createDirectory(at: diskDest.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("old-trashed-cr3".utf8).write(to: diskDest)
+        let trashedAsset = PhotoAsset(
+            relativePath: rel,
+            fileName: "VIC_4688.CR3",
+            captureDate: Date(),
+            width: 8192,
+            height: 5464,
+            isTrashed: true,
+            trashedAt: Date()
+        )
+        try await trashTestCatalog.upsertPhoto(trashedAsset, fileSize: 15)
+        let activeFps = CatalogStore.loadFingerprintsReadOnly(libraryRoot: trashTestLib)
+        check(activeFps.isEmpty, "loadFingerprintsReadOnly must exclude trashed photos (got \(activeFps.count))")
+        let relocated = try await trashTestCatalog.relocateTrashedPhotoIfOccupying(relativePath: rel)
+        check(relocated && !FileManager.default.fileExists(atPath: diskDest.path),
+              "relocateTrashedPhotoIfOccupying must move trashed disk file out of the way so re-import avoids _1")
+
+        // 32e. Fuzzy wildcard & subsequence file search
+        check(LibraryViewModel.matchesFuzzySearch(query: "vic_", fileName: "VIC_4688.CR3", caption: ""),
+              "Prefix search 'vic_' must match 'VIC_4688.CR3'")
+        check(LibraryViewModel.matchesFuzzySearch(query: "vic_*88", fileName: "VIC_4688.CR3", caption: ""),
+              "Wildcard search 'vic_*88' must match 'VIC_4688.CR3'")
+        check(LibraryViewModel.matchesFuzzySearch(query: "v4688", fileName: "VIC_4688.CR3", caption: ""),
+              "Subsequence fuzzy search 'v4688' must match 'VIC_4688.CR3'")
+        check(!LibraryViewModel.matchesFuzzySearch(query: "xyz_999", fileName: "VIC_4688.CR3", caption: ""),
+              "Unrelated query 'xyz_999' must not match 'VIC_4688.CR3'")
+
+        // 32f. SD 1.5 Generative Brush Codable compat & model availability check
+        let legacyStrokeJSON = "{\"points\":[{\"x\":0.5,\"y\":0.5}]}".data(using: .utf8)!
+        let decodedLegacyStroke = try? JSONDecoder().decode(HealingStroke.self, from: legacyStrokeJSON)
+        check(decodedLegacyStroke?.seed == 42 && decodedLegacyStroke?.steps == 12,
+              "Legacy HealingStroke JSON must default seed=42 and steps=12")
+        check(SD15InpaintingEngine.requiredModelDirs.count == 4,
+              "SD15InpaintingEngine must require 4 CoreML components (Unet, VAEEncoder, VAEDecoder, TextEncoder)")
+        let _ = SD15InpaintingEngine.isModelInstalled
+
+        print("   Healing Brush (LaMa=\(HealingBrushEngine.isLaMaAvailable), SD15=\(SD15InpaintingEngine.isModelInstalled)), Metal Kernels, NAS Filter, Fuzzy Search & Trash Dedup OK (clone=\(String(format: "%.2f", clonePx[0])), heal=\(String(format: "%.2f", healPx[0])))")
     }
 }

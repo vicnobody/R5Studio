@@ -408,16 +408,65 @@ public actor CatalogStore {
         return readFingerprints(from: dbHandle)
     }
 
+    /// If a trashed photo in the catalog still occupies `relativePath` on disk, moves it
+    /// to `.r5studio/trash/<id>_<fileName>` and updates its SQLite `relative_path` so a
+    /// newly imported photo can keep its clean original filename without `_1`.
+    public func relocateTrashedPhotoIfOccupying(relativePath: String) throws -> Bool {
+        let cols = Self.tableColumns(on: db, table: "photos")
+        guard cols.contains("is_trashed") else { return false }
+
+        let query = "SELECT id, file_name FROM photos WHERE relative_path = ? AND COALESCE(is_trashed, 0) = 1 LIMIT 1;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, query, -1, &stmt, nil) == SQLITE_OK else { return false }
+        sqlite3_bind_text(stmt, 1, relativePath, -1, SQLITE_TRANSIENT)
+        guard sqlite3_step(stmt) == SQLITE_ROW,
+              let idCStr = sqlite3_column_text(stmt, 0),
+              let nameCStr = sqlite3_column_text(stmt, 1) else {
+            sqlite3_finalize(stmt)
+            return false
+        }
+        let photoID = String(cString: idCStr)
+        let fileName = String(cString: nameCStr)
+        sqlite3_finalize(stmt)
+
+        let trashDir = libraryRoot
+            .appendingPathComponent(".r5studio", isDirectory: true)
+            .appendingPathComponent("trash", isDirectory: true)
+        try FileManager.default.createDirectory(at: trashDir, withIntermediateDirectories: true)
+
+        let oldURL = libraryRoot.appendingPathComponent(relativePath)
+        let newRelPath = ".r5studio/trash/\(photoID)_\(fileName)"
+        let newURL = libraryRoot.appendingPathComponent(newRelPath)
+
+        if FileManager.default.fileExists(atPath: oldURL.path) {
+            if FileManager.default.fileExists(atPath: newURL.path) {
+                try? FileManager.default.removeItem(at: newURL)
+            }
+            try FileManager.default.moveItem(at: oldURL, to: newURL)
+        }
+
+        let update = "UPDATE photos SET relative_path = ? WHERE id = ?;"
+        var upStmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, update, -1, &upStmt, nil) == SQLITE_OK else { return false }
+        defer { sqlite3_finalize(upStmt) }
+        sqlite3_bind_text(upStmt, 1, newRelPath, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(upStmt, 2, photoID, -1, SQLITE_TRANSIENT)
+        guard sqlite3_step(upStmt) == SQLITE_DONE else { return false }
+        return true
+    }
+
     private static func readFingerprints(from db: OpaquePointer) -> [PhotoFingerprint] {
         let cols = tableColumns(on: db, table: "photos")
         let hasFileSize = cols.contains("file_size")
         let hasThumbDHash = cols.contains("thumb_dhash")
+        let hasIsTrashed = cols.contains("is_trashed")
 
         let sql = """
         SELECT id, relative_path, file_name, capture_date, width, height, camera_model,
                \(hasFileSize ? "file_size" : "NULL"),
                \(hasThumbDHash ? "thumb_dhash" : "NULL")
-        FROM photos;
+        FROM photos
+        \(hasIsTrashed ? "WHERE COALESCE(is_trashed, 0) = 0" : "");
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {

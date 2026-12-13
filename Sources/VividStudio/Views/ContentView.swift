@@ -304,7 +304,70 @@ public struct ContentView: View {
 
             Divider()
 
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                TextField(L("搜尋檔名或說明...", "Search filename or caption..."), text: $viewModel.searchQuery)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                if !viewModel.searchQuery.isEmpty {
+                    Text("\(viewModel.filteredPhotos.count)")
+                        .font(.system(size: 10).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Button {
+                        viewModel.searchQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(L("清除搜尋", "Clear Search"))
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(Color(nsColor: .textBackgroundColor).opacity(0.65), in: RoundedRectangle(cornerRadius: 6))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(Color.secondary.opacity(0.2), lineWidth: 0.75)
+            )
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+
+            Divider()
+
             List {
+                if !viewModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Section(L("搜尋結果 (\(viewModel.filteredPhotos.count))", "Search Results (\(viewModel.filteredPhotos.count))")) {
+                        if viewModel.filteredPhotos.isEmpty {
+                            Text(L("找不到符合的檔案", "No matching files"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(viewModel.filteredPhotos.prefix(80)) { photo in
+                                Button {
+                                    viewModel.selectSinglePhoto(photo.id)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "photo")
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(viewModel.primaryPhotoID == photo.id ? Color.accentColor : .secondary)
+                                        Text(photo.fileName)
+                                            .font(.system(size: 11.5))
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        Spacer()
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .fontWeight(viewModel.primaryPhotoID == photo.id ? .semibold : .regular)
+                            }
+                        }
+                    }
+                }
+
                 Section {
                     Button {
                         viewModel.selectDateScope(nil)
@@ -639,6 +702,20 @@ public struct ContentView: View {
                                 .lineLimit(1)
                         }
 
+                        if let bgStatus = viewModel.backgroundPreAnalyzeStatus {
+                            HStack(spacing: 4) {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                Text(bgStatus)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.secondary.opacity(0.12), in: Capsule())
+                        }
+
                         Button {
                             withAnimation(.easeInOut(duration: 0.18)) {
                                 viewModel.showCaptionEditor.toggle()
@@ -748,7 +825,32 @@ public struct ContentView: View {
                     },
                     onCancelSAMSelection: {
                         viewModel.isSelectingSAMObject = false
-                    }
+                    },
+                    healingStrokes: viewModel.primaryPhoto?.edits.healingStrokes ?? [],
+                    healingBrushMode: viewModel.healingBrushMode,
+                    healingBrushSize: viewModel.healingBrushSize,
+                    healingBrushFeather: viewModel.healingBrushFeather,
+                    healingBrushOpacity: viewModel.healingBrushOpacity,
+                    selectedHealingStrokeID: viewModel.selectedHealingStrokeID,
+                    customHealingSourcePoint: viewModel.customHealingSourcePoint,
+                    onAddHealingStroke: { stroke in
+                        viewModel.addHealingStroke(stroke)
+                    },
+                    onUpdateHealingStrokeSource: { id, offset in
+                        viewModel.updateHealingStrokeSourceOffset(id: id, newOffset: offset)
+                    },
+                    onSelectHealingStroke: { id in
+                        viewModel.selectedHealingStrokeID = id
+                    },
+                    onDeleteHealingStroke: { id in
+                        viewModel.deleteHealingStroke(id: id)
+                    },
+                    onSetCustomHealingSource: { pt in
+                        viewModel.customHealingSourcePoint = pt
+                    },
+                    showHealingBrushCenterPreview: viewModel.showHealingBrushCenterPreview,
+                    isSD15HealingAvailable: viewModel.isSD15InpaintAvailable,
+                    healingSD15Steps: viewModel.healingSD15Steps
                 )
                 .contextMenu {
                     Button {
@@ -823,6 +925,7 @@ public struct ContentView: View {
                                 hasToneColorStyle: categories.toneColorStyle,
                                 hasGeometryCrop: categories.geometryCrop,
                                 hasMLEnhance: categories.mlEnhanced,
+                                hasHealing: categories.healed,
                                 focusScore: viewModel.faceQualityScores[photo.id]
                             )
                             .id(photo.id)
@@ -938,6 +1041,7 @@ public struct ContentView: View {
 
 struct ActiveAIToolStrip: View {
     @Bindable var viewModel: LibraryViewModel
+    @State private var showHealingLegend: Bool = false
 
     var body: some View {
         HStack(spacing: 10) {
@@ -1114,6 +1218,164 @@ struct ActiveAIToolStrip: View {
                     )
                 }
 
+            case .healingBrush:
+                HStack(spacing: 8) {
+                    Picker("", selection: $viewModel.healingBrushMode) {
+                        ForEach(HealingBrushMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 224)
+                    .controlSize(.mini)
+                    .help(L("無縫修復：CoreML LaMa 自動補全；仿製圖章：綠色圈取樣；SD 1.5 生成：CoreML Diffusion 局部重繪", "Heal: LaMa; Clone: sample source; SD 1.5: CoreML Diffusion inpaint"))
+
+                    if viewModel.healingBrushMode == .sd15Generative {
+                        if !viewModel.isSD15InpaintAvailable {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                            Button(L("下載 SD 1.5 模型", "Download SD 1.5")) {
+                                viewModel.downloadSD15InpaintModel()
+                            }
+                            .controlSize(.mini)
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                            .help(L("需先下載 CoreML SD 1.5 Inpainting 模型才能使用生成筆刷", "Download SD 1.5 Inpainting model to enable generative brush"))
+                        } else {
+                            Picker("", selection: $viewModel.healingSD15Steps) {
+                                Text("8 步").tag(8)
+                                Text("12 步").tag(12)
+                                Text("16 步").tag(16)
+                                Text("20 步").tag(20)
+                            }
+                            .controlSize(.mini)
+                            .frame(width: 68)
+                            .help(L("SD 1.5 DDIM 推論步數", "SD 1.5 DDIM inference steps"))
+
+                            Button {
+                                viewModel.rerollSelectedSD15Stroke()
+                            } label: {
+                                Label("換一張", systemImage: "dice")
+                                    .font(.caption2)
+                            }
+                            .controlSize(.mini)
+                            .buttonStyle(.bordered)
+                            .disabled(!(viewModel.primaryPhoto?.edits.healingStrokes.contains(where: { $0.mode == .sd15Generative }) ?? false))
+                            .help(L("用新的隨機種子重新生成選取的 SD 1.5 區域", "Re-roll seed for selected SD 1.5 stroke"))
+                        }
+                    }
+
+                    Text("大小 \(Int(viewModel.healingBrushSize))px")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Slider(
+                        value: Binding(
+                            get: { Double(viewModel.healingBrushSize) },
+                            set: { viewModel.healingBrushSize = CGFloat($0) }
+                        ),
+                        in: 8...120,
+                        step: 2
+                    )
+                    .frame(width: 72)
+                    .controlSize(.mini)
+                    .help(L("調整修復筆刷直徑（快捷鍵 [ / ]）", "Adjust healing brush diameter ([ / ])"))
+                    .onChange(of: viewModel.healingBrushSize) { _, _ in
+                        viewModel.flashHealingBrushPreview()
+                    }
+
+                    Text("羽化 \(Int(viewModel.healingBrushFeather * 100))%")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Slider(value: $viewModel.healingBrushFeather, in: 0.0...1.0, step: 0.05)
+                        .frame(width: 56)
+                        .controlSize(.mini)
+                        .help(L("調整柔邊羽化比例（外虛線與內實線之間的漸層寬度）", "Adjust edge feather falloff"))
+                        .onChange(of: viewModel.healingBrushFeather) { _, _ in
+                            viewModel.flashHealingBrushPreview()
+                        }
+
+                    Text("不透明 \(Int(viewModel.healingBrushOpacity * 100))%")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Slider(value: $viewModel.healingBrushOpacity, in: 0.1...1.0, step: 0.05)
+                        .frame(width: 56)
+                        .controlSize(.mini)
+                        .help(L("調整修補強度不透明度", "Adjust healing patch opacity"))
+
+                    Button("復原一筆") { viewModel.undoLastHealingStroke() }
+                        .controlSize(.mini)
+                        .disabled(viewModel.primaryPhoto?.edits.healingStrokes.isEmpty ?? true)
+                        .help(L("移除最後一筆修復筆劃", "Remove last healing stroke"))
+                    Button("清除全部") { viewModel.clearAllHealingStrokes() }
+                        .controlSize(.mini)
+                        .disabled(viewModel.primaryPhoto?.edits.healingStrokes.isEmpty ?? true)
+                        .help(L("清除此照片所有修復筆劃", "Clear all healing strokes"))
+
+                    Button {
+                        showHealingLegend.toggle()
+                    } label: {
+                        Label(L("圖示說明", "Legend"), systemImage: "questionmark.circle")
+                            .font(.caption2)
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.bordered)
+                    .help(L("查看修復筆刷圖示與操作說明", "View healing brush icon legend & shortcuts"))
+                    .popover(isPresented: $showHealingLegend, arrowEdge: .bottom) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(L("修復筆刷圖示與操作說明", "Healing Brush Legend"))
+                                .font(.headline)
+
+                            HStack(spacing: 10) {
+                                FeatherBrushPreviewCircle(diameter: 24, feather: 0.5)
+                                    .frame(width: 28, height: 28)
+                                Text(L("雙同心圓筆刷：內實線為 100% 修復核心，外虛線為羽化衰減外緣", "Dual-ring cursor: inner solid core (100%), outer dashed feather edge"))
+                                    .font(.caption)
+                            }
+                            HStack(spacing: 10) {
+                                Image(systemName: "bandage.fill")
+                                    .foregroundStyle(.teal)
+                                    .frame(width: 28)
+                                Text(L("無縫修復：使用 CoreML LaMa 自動生成自然背景（不需手動指定來源）", "Heal: CoreML LaMa seamless synthesis"))
+                                    .font(.caption)
+                            }
+                            HStack(spacing: 10) {
+                                Circle()
+                                    .strokeBorder(Color.green, lineWidth: 2)
+                                    .background(Circle().fill(Color.green.opacity(0.18)))
+                                    .frame(width: 20, height: 20)
+                                    .frame(width: 28)
+                                Text(L("仿製圖章：綠色圈為取樣來源（可拖曳微調，⌥+點擊自訂取樣點）", "Clone: green circle is sample source (drag to adjust, ⌥+click to set)"))
+                                    .font(.caption)
+                            }
+                            HStack(spacing: 10) {
+                                Image(systemName: "wand.and.stars")
+                                    .foregroundStyle(.orange)
+                                    .frame(width: 28)
+                                Text(L("SD 1.5 生成：CoreML 9 通道 Diffusion 局部重繪，支援「換一張」重骰隨機種子（需先下載模型）", "SD 1.5: CoreML 9-channel Diffusion inpaint with seed re-roll (requires download)"))
+                                    .font(.caption)
+                            }
+                            HStack(spacing: 10) {
+                                Image(systemName: "hand.point.up.left.fill")
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 28)
+                                Text(L("手指游標：移到既有筆劃範圍內可點選、拖曳來源圈或按 × 刪除", "Pointing hand: hover existing stroke to select, drag source, or delete (×)"))
+                                    .font(.caption)
+                            }
+                            HStack(spacing: 10) {
+                                Image(systemName: "keyboard")
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 28)
+                                Text(L("快捷鍵：[ / ] 調整筆刷大小 · \\ 切換原圖對比", "Shortcuts: [ / ] brush size · \\ Before/After"))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(14)
+                        .frame(width: 390)
+                    }
+                }
+
             case .none:
                 EmptyView()
             }
@@ -1154,6 +1416,7 @@ struct ActiveAIToolStrip: View {
         case .denoise: return "sparkles"
         case .outpaint: return "arrow.up.left.and.arrow.down.right"
         case .colorMatch: return "eyedropper.halffull"
+        case .healingBrush: return "bandage"
         }
     }
 }
@@ -1316,6 +1579,7 @@ struct FilmstripCell: View {
     let hasToneColorStyle: Bool
     let hasGeometryCrop: Bool
     var hasMLEnhance: Bool = false
+    var hasHealing: Bool = false
     var focusScore: Double? = nil
 
     @State private var loadedImage: NSImage? = nil
@@ -1352,8 +1616,19 @@ struct FilmstripCell: View {
                 }
             }
             .overlay(alignment: .topLeading) {
-                if hasToneColorStyle || hasGeometryCrop || hasMLEnhance {
+                if hasToneColorStyle || hasGeometryCrop || hasMLEnhance || hasHealing {
                     HStack(spacing: 3) {
+                        if hasHealing {
+                            Image(systemName: "bandage.fill")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 4.5)
+                                .padding(.vertical, 2.5)
+                                .background(Color.teal.opacity(0.92), in: Capsule())
+                                .shadow(color: .black.opacity(0.45), radius: 1.5, x: 0, y: 1)
+                                .help(L("已套用修復筆刷", "Healing Brush Applied"))
+                                .accessibilityLabel(L("已套用修復筆刷", "Healing Brush Applied"))
+                        }
                         if hasMLEnhance {
                             HStack(spacing: 2) {
                                 Image(systemName: "brain")

@@ -120,9 +120,16 @@ public enum PhotoImporter {
     }
 
     public static func scanImageFiles(in directory: URL, allowedExtensions: Set<String>? = nil) -> [URL] {
+        let keys: [URLResourceKey] = [
+            .isRegularFileKey,
+            .isDirectoryKey,
+            .fileSizeKey,
+            .creationDateKey,
+            .contentModificationDateKey
+        ]
         guard let enumerator = FileManager.default.enumerator(
             at: directory,
-            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .creationDateKey, .contentModificationDateKey],
+            includingPropertiesForKeys: keys,
             options: [.skipsHiddenFiles, .skipsPackageDescendants]
         ) else {
             return []
@@ -131,6 +138,21 @@ public enum PhotoImporter {
         let allowed = allowedExtensions ?? supportedExtensions
         var files: [URL] = []
         for case let fileURL as URL in enumerator {
+            let name = fileURL.lastPathComponent
+            let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey, .fileSizeKey])
+            if vals?.isDirectory == true {
+                // Skip NAS metadata/recycle/snapshot directories (e.g. Synology @eaDir/IMG_0001.CR3/, #recycle, #snapshot, .@__thumb)
+                if name.hasPrefix(".") || name.hasPrefix("@") || name.hasPrefix("#") {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
+            if name.hasPrefix(".") || name.hasPrefix("._") {
+                continue
+            }
+            guard vals?.isRegularFile == true else { continue }
+            if let size = vals?.fileSize, size <= 0 { continue }
+
             let ext = fileURL.pathExtension.lowercased()
             if allowed.contains(ext) {
                 files.append(fileURL)
@@ -305,6 +327,10 @@ public enum PhotoImporter {
             }
 
             let candidateDestURL = targetDir.appendingPathComponent(candidate.fileName)
+            let candidateRelPath = "\(candidate.targetRelativeDir)/\(candidate.fileName)"
+            if FileManager.default.fileExists(atPath: candidateDestURL.path) {
+                _ = try? await catalog.relocateTrashedPhotoIfOccupying(relativePath: candidateRelPath)
+            }
             let finalDestURL = uniqueDestinationURL(for: candidateDestURL, reservedPaths: &reservedDestPaths)
             let finalRelPath = "\(candidate.targetRelativeDir)/\(finalDestURL.lastPathComponent)"
             let assetID = UUID()

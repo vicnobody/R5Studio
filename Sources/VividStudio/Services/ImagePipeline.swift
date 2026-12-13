@@ -584,6 +584,11 @@ public final class ImagePipeline: @unchecked Sendable {
             current = applyInpainting(to: current, edits: edits, cacheKeyPrefix: aiCachePrefix)
         }
 
+        // 0b.5 Non-Destructive Healing / Clone Brush (Stage 0.5 before tone & ML grading)
+        if !edits.healingStrokes.isEmpty {
+            current = HealingBrushEngine.shared.apply(strokes: edits.healingStrokes, to: current)
+        }
+
         // 0c. AI Denoise (if enabled via explicit AI Denoise tool)
         if edits.aiDenoiseStrength > 0.005 {
             current = applyAIDenoise(
@@ -1048,26 +1053,6 @@ public final class ImagePipeline: @unchecked Sendable {
         return (fix.outputImage ?? sum).cropped(to: extent)
     }
 
-    private static let hdrRecombineKernel: CIColorKernel? = {
-        let source = """
-        kernel vec4 recombineHDRExcess(__sample preTone, __sample gradedLinear, float excessScale, float maxExcess, float desaturateExcess) {
-            vec3 hdrExcess = max(preTone.rgb - vec3(1.0), vec3(0.0));
-            if (desaturateExcess > 0.5) {
-                float luma = dot(hdrExcess, vec3(0.2126, 0.7152, 0.0722));
-                hdrExcess = vec3(luma);
-            }
-            vec3 deficit = clamp(vec3(1.0) - gradedLinear.rgb, vec3(0.0), vec3(1.0));
-            vec3 blend = clamp(hdrExcess * 8.0, vec3(0.0), vec3(1.0));
-            vec3 lifted = gradedLinear.rgb + deficit * blend;
-            vec3 scaledExcess = hdrExcess * excessScale;
-            vec3 existingExcess = max(lifted - vec3(1.0), vec3(0.0));
-            vec3 missingExcess = clamp(scaledExcess - existingExcess, vec3(0.0), vec3(maxExcess));
-            return vec4(lifted + missingExcess, 1.0);
-        }
-        """
-        return CIColorKernel(source: source)
-    }()
-
     private func recombineLinearHDRExcess(
         preTone: CIImage,
         into gradedLinear: CIImage,
@@ -1086,16 +1071,15 @@ public final class ImagePipeline: @unchecked Sendable {
         let excessScale = CGFloat(highlightScale * headroomGain)
         let maxExcess = CGFloat(max(0.25, pow(2.0, clampedHeadroom) - 1.0))
 
-        // Fast single-pass fused GPU kernel (replaces 14 separate Core Image filter nodes per HDR frame)
-        if let kernel = Self.hdrRecombineKernel,
-           let out = kernel.apply(
-               extent: extent,
+        // Fast single-pass fused Metal compute kernel (zero deprecation warnings, full RGBA16F HDR precision)
+        if ImagePipelineMetalKernels.shared.hdrRecombinePipeline != nil,
+           let out = try? HDRRecombineProcessorKernel.apply(
+               withExtent: extent,
+               inputs: [preTone, gradedLinear],
                arguments: [
-                   preTone,
-                   gradedLinear,
-                   Float(excessScale),
-                   Float(maxExcess),
-                   Float(edits.saturation <= -0.99 ? 1.0 : 0.0)
+                   "excessScale": Float(excessScale),
+                   "maxExcess": Float(maxExcess),
+                   "desaturateExcess": Float(edits.saturation <= -0.99 ? 1.0 : 0.0)
                ]
            ) {
             return out.cropped(to: extent)
@@ -2514,106 +2498,23 @@ public final class ImagePipeline: @unchecked Sendable {
         }
     }
 
-    private static let defringeKernel: CIColorKernel? = {
-        let source = """
-        kernel vec4 highlightDefringe(__sample s) {
-            float r = s.r;
-            float g = s.g;
-            float b = s.b;
-            float luma = dot(s.rgb, vec3(0.2126, 0.7152, 0.0722));
-            float maxC = max(r, max(g, b));
-            // Purple / magenta fringing has both R and B significantly above G
-            float minRB = min(r, b);
-            float purpleExcess = minRB - g;
-            float purpleRatio = purpleExcess / max(maxC, 0.05);
-
-            // 1. Mid-to-high luminance backlit purple fringing (tree branches against bright sky)
-            float lumaMask = smoothstep(0.18, 0.65, maxC);
-            float purpleMask = smoothstep(0.02, 0.14, purpleRatio);
-
-            // 2. Highlight magenta clipping (green channel clips earlier than R/B in linear HDR RAW)
-            float clipMask = smoothstep(0.70, 1.05, maxC) * smoothstep(0.005, 0.06, purpleRatio);
-
-            float strength = clamp(max(lumaMask * purpleMask, clipMask) * 1.15, 0.0, 1.0);
-
-            // Reconstruct neutral highlight brightness without purple cast
-            float targetNeutral = mix(luma, maxC, smoothstep(0.75, 1.20, maxC) * 0.65);
-            vec3 outRGB = mix(s.rgb, vec3(targetNeutral), strength);
-            return vec4(outRGB, s.a);
-        }
-        """
-        return CIColorKernel(source: source)
-    }()
-
     public static func applyHighlightDefringe(_ image: CIImage) -> CIImage {
-        guard let kernel = defringeKernel,
-              let out = kernel.apply(extent: image.extent, arguments: [image]) else {
+        guard ImagePipelineMetalKernels.shared.defringePipeline != nil,
+              let out = try? HighlightDefringeProcessorKernel.apply(
+                  withExtent: image.extent,
+                  inputs: [image],
+                  arguments: nil
+              ) else {
             return image
         }
         return out
     }
 
-    private static let colorMixerKernel: CIColorKernel? = {
-        let source = """
-        float bandWeight(float hueDeg, float centerDeg, float halfWidth) {
-            float d = abs(hueDeg - centerDeg);
-            d = min(d, 360.0 - d);
-            return clamp(1.0 - d / halfWidth, 0.0, 1.0);
-        }
-        vec3 rgb2hsv_vs(vec3 c) {
-            float maxC = max(c.r, max(c.g, c.b));
-            float minC = min(c.r, min(c.g, c.b));
-            float delta = maxC - minC;
-            float h = 0.0;
-            if (delta > 0.00001) {
-                if (maxC == c.r) {
-                    h = mod((c.g - c.b) / delta, 6.0);
-                } else if (maxC == c.g) {
-                    h = (c.b - c.r) / delta + 2.0;
-                } else {
-                    h = (c.r - c.g) / delta + 4.0;
-                }
-                h *= 60.0;
-                if (h < 0.0) h += 360.0;
-            }
-            float s = maxC > 0.00001 ? delta / maxC : 0.0;
-            return vec3(h, s, maxC);
-        }
-        vec3 hsv2rgb_vs(vec3 hsv) {
-            float h = mod(hsv.x, 360.0);
-            if (h < 0.0) h += 360.0;
-            float s = clamp(hsv.y, 0.0, 1.5);
-            float v = hsv.z;
-            float c = v * s;
-            float x = c * (1.0 - abs(mod(h / 60.0, 2.0) - 1.0));
-            float m = v - c;
-            vec3 rgb;
-            if (h < 60.0) rgb = vec3(c, x, 0.0);
-            else if (h < 120.0) rgb = vec3(x, c, 0.0);
-            else if (h < 180.0) rgb = vec3(0.0, c, x);
-            else if (h < 240.0) rgb = vec3(0.0, x, c);
-            else if (h < 300.0) rgb = vec3(x, 0.0, c);
-            else rgb = vec3(c, 0.0, x);
-            return max(rgb + vec3(m), vec3(0.0));
-        }
-        kernel vec4 colorMixerBand(__sample s, float centerDeg, float halfWidth, float hueShiftDeg, float satDelta, float lumDelta) {
-            vec3 hsv = rgb2hsv_vs(max(s.rgb, vec3(0.0)));
-            float w = bandWeight(hsv.x, centerDeg, halfWidth) * smoothstep(0.03, 0.18, hsv.y);
-            if (w <= 0.0001) return s;
-            hsv.x = hsv.x + hueShiftDeg * w;
-            hsv.y = clamp(hsv.y * (1.0 + satDelta * w), 0.0, 1.4);
-            hsv.z = hsv.z * pow(2.0, lumDelta * 0.65 * w);
-            return vec4(hsv2rgb_vs(hsv), s.a);
-        }
-        """
-        return CIColorKernel(source: source)
-    }()
-
     public static func applyColorMixer(
         to image: CIImage,
         mixer: [HSLColorBand: HSLChannelAdjustment]
     ) -> CIImage {
-        guard let kernel = colorMixerKernel else { return image }
+        guard ImagePipelineMetalKernels.shared.colorMixerPipeline != nil else { return image }
         var current = image
         for band in HSLColorBand.allCases {
             guard let adj = mixer[band], !adj.isZero else { continue }
@@ -2621,13 +2522,291 @@ public final class ImagePipeline: @unchecked Sendable {
             let hueDeg = Float(adj.hue * 36.0)
             let satDelta = Float(adj.saturation)
             let lumDelta = Float(adj.luminance)
-            if let out = kernel.apply(
-                extent: current.extent,
-                arguments: [current, band.centerHueDegrees, halfWidth, hueDeg, satDelta, lumDelta]
+            if let out = try? ColorMixerBandProcessorKernel.apply(
+                withExtent: current.extent,
+                inputs: [current],
+                arguments: [
+                    "centerDeg": band.centerHueDegrees,
+                    "halfWidth": halfWidth,
+                    "hueShiftDeg": hueDeg,
+                    "satDelta": satDelta,
+                    "lumDelta": lumDelta
+                ]
             ) {
                 current = out
             }
         }
         return current
+    }
+}
+
+// MARK: - Native Metal Compute Kernels (Replaces Deprecated CIColorKernel(source:))
+
+private final class ImagePipelineMetalKernels: @unchecked Sendable {
+    static let shared = ImagePipelineMetalKernels()
+
+    let hdrRecombinePipeline: MTLComputePipelineState?
+    let defringePipeline: MTLComputePipelineState?
+    let colorMixerPipeline: MTLComputePipelineState?
+
+    private static let shaderSource = """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct HDRRecombineParams {
+        float excessScale;
+        float maxExcess;
+        float desaturateExcess;
+    };
+
+    struct ColorMixerParams {
+        float centerDeg;
+        float halfWidth;
+        float hueShiftDeg;
+        float satDelta;
+        float lumDelta;
+    };
+
+    kernel void recombineHDRExcessKernel(
+        texture2d<float, access::read> preTone [[texture(0)]],
+        texture2d<float, access::read> gradedLinear [[texture(1)]],
+        texture2d<float, access::write> outTex [[texture(2)]],
+        constant HDRRecombineParams &p [[buffer(0)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        if (gid.x >= outTex.get_width() || gid.y >= outTex.get_height()) return;
+        float4 pre = preTone.read(gid);
+        float4 graded = gradedLinear.read(gid);
+        float3 hdrExcess = max(pre.rgb - float3(1.0), float3(0.0));
+        if (p.desaturateExcess > 0.5) {
+            float luma = dot(hdrExcess, float3(0.2126, 0.7152, 0.0722));
+            hdrExcess = float3(luma);
+        }
+        float3 deficit = clamp(float3(1.0) - graded.rgb, float3(0.0), float3(1.0));
+        float3 blend = clamp(hdrExcess * 8.0, float3(0.0), float3(1.0));
+        float3 lifted = graded.rgb + deficit * blend;
+        float3 scaledExcess = hdrExcess * p.excessScale;
+        float3 existingExcess = max(lifted - float3(1.0), float3(0.0));
+        float3 missingExcess = clamp(scaledExcess - existingExcess, float3(0.0), float3(p.maxExcess));
+        outTex.write(float4(lifted + missingExcess, 1.0), gid);
+    }
+
+    kernel void highlightDefringeKernel(
+        texture2d<float, access::read> inTex [[texture(0)]],
+        texture2d<float, access::write> outTex [[texture(1)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        if (gid.x >= outTex.get_width() || gid.y >= outTex.get_height()) return;
+        float4 s = inTex.read(gid);
+        float r = s.r;
+        float g = s.g;
+        float b = s.b;
+        float luma = dot(s.rgb, float3(0.2126, 0.7152, 0.0722));
+        float maxC = max(r, max(g, b));
+        float minRB = min(r, b);
+        float purpleExcess = minRB - g;
+        float purpleRatio = purpleExcess / max(maxC, 0.05);
+
+        float lumaMask = smoothstep(0.18, 0.65, maxC);
+        float purpleMask = smoothstep(0.02, 0.14, purpleRatio);
+        float clipMask = smoothstep(0.70, 1.05, maxC) * smoothstep(0.005, 0.06, purpleRatio);
+        float strength = clamp(max(lumaMask * purpleMask, clipMask) * 1.15, 0.0, 1.0);
+
+        float targetNeutral = mix(luma, maxC, smoothstep(0.75, 1.20, maxC) * 0.65);
+        float3 outRGB = mix(s.rgb, float3(targetNeutral), strength);
+        outTex.write(float4(outRGB, s.a), gid);
+    }
+
+    static inline float bandWeight(float hueDeg, float centerDeg, float halfWidth) {
+        float d = abs(hueDeg - centerDeg);
+        d = min(d, 360.0 - d);
+        return clamp(1.0 - d / halfWidth, 0.0, 1.0);
+    }
+
+    static inline float3 rgb2hsv_vs(float3 c) {
+        float maxC = max(c.r, max(c.g, c.b));
+        float minC = min(c.r, min(c.g, c.b));
+        float delta = maxC - minC;
+        float h = 0.0;
+        if (delta > 0.00001) {
+            if (maxC == c.r) {
+                h = fmod((c.g - c.b) / delta, 6.0);
+            } else if (maxC == c.g) {
+                h = (c.b - c.r) / delta + 2.0;
+            } else {
+                h = (c.r - c.g) / delta + 4.0;
+            }
+            h *= 60.0;
+            if (h < 0.0) h += 360.0;
+        }
+        float s = maxC > 0.00001 ? delta / maxC : 0.0;
+        return float3(h, s, maxC);
+    }
+
+    static inline float3 hsv2rgb_vs(float3 hsv) {
+        float h = fmod(hsv.x, 360.0);
+        if (h < 0.0) h += 360.0;
+        float s = clamp(hsv.y, 0.0, 1.5);
+        float v = hsv.z;
+        float c = v * s;
+        float x = c * (1.0 - abs(fmod(h / 60.0, 2.0) - 1.0));
+        float m = v - c;
+        float3 rgb;
+        if (h < 60.0) rgb = float3(c, x, 0.0);
+        else if (h < 120.0) rgb = float3(x, c, 0.0);
+        else if (h < 180.0) rgb = float3(0.0, c, x);
+        else if (h < 240.0) rgb = float3(0.0, x, c);
+        else if (h < 300.0) rgb = float3(x, 0.0, c);
+        else rgb = float3(c, 0.0, x);
+        return max(rgb + float3(m), float3(0.0));
+    }
+
+    kernel void colorMixerBandKernel(
+        texture2d<float, access::read> inTex [[texture(0)]],
+        texture2d<float, access::write> outTex [[texture(1)]],
+        constant ColorMixerParams &p [[buffer(0)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        if (gid.x >= outTex.get_width() || gid.y >= outTex.get_height()) return;
+        float4 s = inTex.read(gid);
+        float3 hsv = rgb2hsv_vs(max(s.rgb, float3(0.0)));
+        float w = bandWeight(hsv.x, p.centerDeg, p.halfWidth) * smoothstep(0.03, 0.18, hsv.y);
+        if (w <= 0.0001) {
+            outTex.write(s, gid);
+            return;
+        }
+        hsv.x = hsv.x + p.hueShiftDeg * w;
+        hsv.y = clamp(hsv.y * (1.0 + p.satDelta * w), 0.0, 1.4);
+        hsv.z = hsv.z * pow(2.0, p.lumDelta * 0.65 * w);
+        outTex.write(float4(hsv2rgb_vs(hsv), s.a), gid);
+    }
+    """
+
+    private init() {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let library = try? device.makeLibrary(source: Self.shaderSource, options: nil) else {
+            self.hdrRecombinePipeline = nil
+            self.defringePipeline = nil
+            self.colorMixerPipeline = nil
+            return
+        }
+        self.hdrRecombinePipeline = library.makeFunction(name: "recombineHDRExcessKernel")
+            .flatMap { try? device.makeComputePipelineState(function: $0) }
+        self.defringePipeline = library.makeFunction(name: "highlightDefringeKernel")
+            .flatMap { try? device.makeComputePipelineState(function: $0) }
+        self.colorMixerPipeline = library.makeFunction(name: "colorMixerBandKernel")
+            .flatMap { try? device.makeComputePipelineState(function: $0) }
+    }
+}
+
+private struct HDRRecombineParamsCPU {
+    var excessScale: Float
+    var maxExcess: Float
+    var desaturateExcess: Float
+}
+
+private struct ColorMixerParamsCPU {
+    var centerDeg: Float
+    var halfWidth: Float
+    var hueShiftDeg: Float
+    var satDelta: Float
+    var lumDelta: Float
+}
+
+private final class HDRRecombineProcessorKernel: CIImageProcessorKernel {
+    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAh }
+    override class var outputFormat: CIFormat { .RGBAh }
+    override class var synchronizeInputs: Bool { false }
+    override class func roi(forInput input: Int32, arguments: [String: Any]?, outputRect: CGRect) -> CGRect { outputRect }
+
+    override class func process(with inputs: [CIImageProcessorInput]?, arguments: [String: Any]?, output: CIImageProcessorOutput) throws {
+        guard let inputs, inputs.count >= 2,
+              let preTex = inputs[0].metalTexture,
+              let gradedTex = inputs[1].metalTexture,
+              let outTex = output.metalTexture,
+              let cmd = output.metalCommandBuffer,
+              let pipeline = ImagePipelineMetalKernels.shared.hdrRecombinePipeline,
+              let encoder = cmd.makeComputeCommandEncoder() else { return }
+
+        var params = HDRRecombineParamsCPU(
+            excessScale: (arguments?["excessScale"] as? Float) ?? 1.0,
+            maxExcess: (arguments?["maxExcess"] as? Float) ?? 1.0,
+            desaturateExcess: (arguments?["desaturateExcess"] as? Float) ?? 0.0
+        )
+        encoder.setComputePipelineState(pipeline)
+        encoder.setTexture(preTex, index: 0)
+        encoder.setTexture(gradedTex, index: 1)
+        encoder.setTexture(outTex, index: 2)
+        encoder.setBytes(&params, length: MemoryLayout<HDRRecombineParamsCPU>.stride, index: 0)
+        let tgSize = MTLSize(width: 16, height: 16, depth: 1)
+        let tgCount = MTLSize(
+            width: (outTex.width + tgSize.width - 1) / tgSize.width,
+            height: (outTex.height + tgSize.height - 1) / tgSize.height,
+            depth: 1
+        )
+        encoder.dispatchThreadgroups(tgCount, threadsPerThreadgroup: tgSize)
+        encoder.endEncoding()
+    }
+}
+
+private final class HighlightDefringeProcessorKernel: CIImageProcessorKernel {
+    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAh }
+    override class var outputFormat: CIFormat { .RGBAh }
+    override class var synchronizeInputs: Bool { false }
+    override class func roi(forInput input: Int32, arguments: [String: Any]?, outputRect: CGRect) -> CGRect { outputRect }
+
+    override class func process(with inputs: [CIImageProcessorInput]?, arguments: [String: Any]?, output: CIImageProcessorOutput) throws {
+        guard let inTex = inputs?.first?.metalTexture,
+              let outTex = output.metalTexture,
+              let cmd = output.metalCommandBuffer,
+              let pipeline = ImagePipelineMetalKernels.shared.defringePipeline,
+              let encoder = cmd.makeComputeCommandEncoder() else { return }
+
+        encoder.setComputePipelineState(pipeline)
+        encoder.setTexture(inTex, index: 0)
+        encoder.setTexture(outTex, index: 1)
+        let tgSize = MTLSize(width: 16, height: 16, depth: 1)
+        let tgCount = MTLSize(
+            width: (outTex.width + tgSize.width - 1) / tgSize.width,
+            height: (outTex.height + tgSize.height - 1) / tgSize.height,
+            depth: 1
+        )
+        encoder.dispatchThreadgroups(tgCount, threadsPerThreadgroup: tgSize)
+        encoder.endEncoding()
+    }
+}
+
+private final class ColorMixerBandProcessorKernel: CIImageProcessorKernel {
+    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAh }
+    override class var outputFormat: CIFormat { .RGBAh }
+    override class var synchronizeInputs: Bool { false }
+    override class func roi(forInput input: Int32, arguments: [String: Any]?, outputRect: CGRect) -> CGRect { outputRect }
+
+    override class func process(with inputs: [CIImageProcessorInput]?, arguments: [String: Any]?, output: CIImageProcessorOutput) throws {
+        guard let inTex = inputs?.first?.metalTexture,
+              let outTex = output.metalTexture,
+              let cmd = output.metalCommandBuffer,
+              let pipeline = ImagePipelineMetalKernels.shared.colorMixerPipeline,
+              let encoder = cmd.makeComputeCommandEncoder() else { return }
+
+        var params = ColorMixerParamsCPU(
+            centerDeg: (arguments?["centerDeg"] as? Float) ?? 0.0,
+            halfWidth: (arguments?["halfWidth"] as? Float) ?? 35.0,
+            hueShiftDeg: (arguments?["hueShiftDeg"] as? Float) ?? 0.0,
+            satDelta: (arguments?["satDelta"] as? Float) ?? 0.0,
+            lumDelta: (arguments?["lumDelta"] as? Float) ?? 0.0
+        )
+        encoder.setComputePipelineState(pipeline)
+        encoder.setTexture(inTex, index: 0)
+        encoder.setTexture(outTex, index: 1)
+        encoder.setBytes(&params, length: MemoryLayout<ColorMixerParamsCPU>.stride, index: 0)
+        let tgSize = MTLSize(width: 16, height: 16, depth: 1)
+        let tgCount = MTLSize(
+            width: (outTex.width + tgSize.width - 1) / tgSize.width,
+            height: (outTex.height + tgSize.height - 1) / tgSize.height,
+            depth: 1
+        )
+        encoder.dispatchThreadgroups(tgCount, threadsPerThreadgroup: tgSize)
+        encoder.endEncoding()
     }
 }

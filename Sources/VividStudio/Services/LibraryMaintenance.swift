@@ -224,7 +224,7 @@ public enum LibraryMaintenance {
                 byDateSize[DateSizeKey(captureSecond: e.captureSecond, fileSize: e.fileSize), default: []].append(idx)
             }
 
-            // 3) Visually identical thumbnail dHash (<= 6)
+            // 3) Visually identical thumbnail dHash (<= 3), avoiding false positives across burst shots
             var hashEntries: [(index: Int, hash: UInt64)] = []
             hashEntries.reserveCapacity(count)
             for idx in 0..<count {
@@ -232,15 +232,27 @@ public enum LibraryMaintenance {
                     hashEntries.append((idx, h))
                 }
             }
-            let threshold = PhotoImporter.maxDHashHammingDistance
+            let threshold = min(3, PhotoImporter.maxDHashHammingDistance)
             if hashEntries.count > 1 {
                 for iPos in 0..<hashEntries.count {
                     let (idxA, hashA) = hashEntries[iPos]
                     for jPos in (iPos + 1)..<hashEntries.count {
                         let (idxB, hashB) = hashEntries[jPos]
-                        if find(idxA) != find(idxB) && PhotoImporter.hammingDistance(hashA, hashB) <= threshold {
-                            union(idxA, idxB)
+                        guard find(idxA) != find(idxB) else { continue }
+                        let dist = PhotoImporter.hammingDistance(hashA, hashB)
+                        guard dist <= threshold else { continue }
+
+                        let eA = entries[idxA]
+                        let eB = entries[idxB]
+                        let sameBaseName = (eA.baseNameKey == eB.baseNameKey)
+                        let sameSize = (eA.fileSize > 0 && eA.fileSize == eB.fileSize)
+                        let sameCameraSameDay = (eA.asset.cameraModel != nil && eA.asset.cameraModel == eB.asset.cameraModel && eA.captureDay == eB.captureDay)
+                        // Different filename stem + different file size on the same camera & day with non-identical hash (> 1)
+                        // is a burst/similar frame (e.g. VIC_4688 vs VIC_4689), not a duplicate file.
+                        if !sameBaseName && !sameSize && sameCameraSameDay && dist > 1 {
+                            continue
                         }
+                        union(idxA, idxB)
                     }
                 }
             }

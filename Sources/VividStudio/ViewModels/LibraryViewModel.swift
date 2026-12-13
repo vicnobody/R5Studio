@@ -18,6 +18,7 @@ public enum AIToolMode: String, CaseIterable, Identifiable, Sendable {
     case inpaint = "AI 去人物 / 移除"
     case outpaint = "AI 擴圖"
     case colorMatch = "參考照片色彩匹配"
+    case healingBrush = "修復筆刷"
 
     public var id: String { rawValue }
 }
@@ -103,6 +104,13 @@ public final class LibraryViewModel {
     public var minimumRating: Int = 0 {
         didSet {
             if oldValue != minimumRating, !suppressCollectionRebuild {
+                rebuildPhotoCollections()
+            }
+        }
+    }
+    public var searchQuery: String = "" {
+        didSet {
+            if oldValue != searchQuery, !suppressCollectionRebuild {
                 rebuildPhotoCollections()
             }
         }
@@ -254,6 +262,204 @@ public final class LibraryViewModel {
     public var isGeneratingMask: Bool = false
     public var isPickingFocusPoint: Bool = false
     public var isSelectingSAMObject: Bool = false
+
+    // Healing / Clone Brush Tool State
+    public var healingBrushMode: HealingBrushMode = .heal
+    public var healingBrushSize: CGFloat = 34
+    public var healingBrushFeather: Double = 0.45
+    public var healingBrushOpacity: Double = 1.0
+    public var selectedHealingStrokeID: UUID? = nil
+    public var customHealingSourcePoint: HealingPoint? = nil
+    public var showHealingBrushCenterPreview: Bool = false
+    private var healingBrushPreviewTask: Task<Void, Never>?
+
+    public func flashHealingBrushPreview() {
+        healingBrushPreviewTask?.cancel()
+        showHealingBrushCenterPreview = true
+        healingBrushPreviewTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 650_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.showHealingBrushCenterPreview = false
+        }
+    }
+
+    public var sd15ModelRevision: Int = 0
+    public var isSD15InpaintAvailable: Bool {
+        let _ = sd15ModelRevision
+        return SD15InpaintingEngine.isModelInstalled
+    }
+    public var healingSD15Steps: Int = 12
+
+    public func downloadSD15InpaintModel() {
+        guard mlModalTask == nil else { return }
+        mlModalTaskTitle = "下載 SD 1.5 Inpainting 模型"
+        mlModalDetail = "正在連線至 HuggingFace (jc-builds/sd-v1-5-inpainting-coreml)..."
+        mlModalProgress = 0.02
+
+        mlModalTask = Task {
+            do {
+                try await SD15InpaintingEngine.downloadModel { [weak self] frac, fileName in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.mlModalTaskTitle != nil else { return }
+                        self.mlModalProgress = frac
+                        self.mlModalDetail = "正在下載：\(fileName)"
+                    }
+                }
+                guard !Task.isCancelled else { return }
+                self.sd15ModelRevision &+= 1
+                self.clearMLModal()
+                self.statusMessage = "SD 1.5 生成筆刷模型下載完成"
+                self.showToast("SD 1.5 模型下載完成，可開始塗抹生成", icon: "checkmark.circle.fill")
+            } catch is CancellationError {
+                self.clearMLModal()
+                self.statusMessage = "已取消下載 SD 1.5 模型"
+            } catch {
+                self.clearMLModal()
+                self.statusMessage = "下載 SD 1.5 模型失敗：\(error.localizedDescription)"
+                self.showToast("下載失敗：\(error.localizedDescription)", icon: "exclamationmark.triangle.fill")
+            }
+        }
+    }
+
+    public func addHealingStroke(_ stroke: HealingStroke) {
+        if stroke.mode == .sd15Generative {
+            guard isSD15InpaintAvailable else {
+                statusMessage = "請先下載 SD 1.5 Inpainting 模型才能使用生成筆刷"
+                showToast("請先下載 SD 1.5 模型", icon: "exclamationmark.triangle")
+                return
+            }
+            runSD15StrokeAndCommit(stroke, isReroll: false)
+            return
+        }
+        updatePrimaryEdits(label: "修復筆刷") { edits in
+            edits.healingStrokes.append(stroke)
+        }
+        selectedHealingStrokeID = stroke.id
+    }
+
+    public func rerollSelectedSD15Stroke() {
+        guard isSD15InpaintAvailable, let asset = primaryPhoto else { return }
+        let targetStroke: HealingStroke?
+        if let selID = selectedHealingStrokeID,
+           let matched = asset.edits.healingStrokes.first(where: { $0.id == selID && $0.mode == .sd15Generative }) {
+            targetStroke = matched
+        } else {
+            targetStroke = asset.edits.healingStrokes.last(where: { $0.mode == .sd15Generative })
+        }
+        guard var updated = targetStroke else {
+            showToast("請先用 SD 1.5 生成筆刷塗抹目標區域", icon: "wand.and.stars")
+            return
+        }
+        updated.seed = UInt32.random(in: 1...UInt32.max)
+        updated.steps = healingSD15Steps
+        runSD15StrokeAndCommit(updated, isReroll: true)
+    }
+
+    private func runSD15StrokeAndCommit(_ stroke: HealingStroke, isReroll: Bool) {
+        guard mlModalTask == nil, let asset = primaryPhoto, let catalog else { return }
+        let targetID = asset.id
+        let isHDR = hdrPreviewEnabled
+        let edge = currentHighResLongEdge() ?? 1600
+        var baseEdits = EditParameters()
+        baseEdits.selectedLook = nil
+        baseEdits.healingStrokes = asset.edits.healingStrokes.filter { $0.id != stroke.id }
+
+        mlModalTaskTitle = isReroll ? "SD 1.5 重新生成中" : "SD 1.5 生成修復中"
+        mlModalDetail = "準備 1:1 ROI 與 CoreML 模型..."
+        mlModalProgress = 0.04
+
+        mlModalTask = Task {
+            let url: URL
+            if let cached = self.photoURLCache[targetID] {
+                url = cached
+            } else {
+                url = await catalog.fileURL(for: asset)
+                self.photoURLCache[targetID] = url
+            }
+
+            let baseCI = await Task.detached(priority: .userInitiated) {
+                ImagePipeline.shared.renderProxyCIImage(
+                    from: url,
+                    edits: baseEdits,
+                    maxLongEdge: edge,
+                    hdrEnabled: isHDR
+                )
+            }.value
+            guard !Task.isCancelled, self.primaryPhotoID == targetID, let baseCI else {
+                self.clearMLModal()
+                return
+            }
+
+            let patch = await SD15InpaintingEngine.shared.inpaint(stroke: stroke, on: baseCI) { [weak self] frac, detail in
+                Task { @MainActor [weak self] in
+                    guard let self, self.mlModalTaskTitle != nil else { return }
+                    self.mlModalProgress = frac
+                    self.mlModalDetail = detail
+                }
+            }
+            guard !Task.isCancelled, self.primaryPhotoID == targetID else {
+                self.clearMLModal()
+                return
+            }
+
+            self.clearMLModal()
+            if patch != nil {
+                self.updatePrimaryEdits(label: isReroll ? "SD 1.5 換一張" : "SD 1.5 生成修復") { edits in
+                    if let idx = edits.healingStrokes.firstIndex(where: { $0.id == stroke.id }) {
+                        edits.healingStrokes[idx] = stroke
+                    } else {
+                        edits.healingStrokes.append(stroke)
+                    }
+                }
+                self.selectedHealingStrokeID = stroke.id
+                self.statusMessage = isReroll ? "SD 1.5 重新生成完成 (seed \(stroke.seed))" : "SD 1.5 生成修復完成"
+            } else {
+                self.statusMessage = "SD 1.5 生成失敗，請確認模型檔案完整"
+                self.showToast("SD 1.5 生成失敗", icon: "exclamationmark.triangle")
+            }
+        }
+    }
+
+    public func updateHealingStrokeSourceOffset(id: UUID, newOffset: HealingPoint) {
+        updatePrimaryEdits(label: "調整修復取樣點") { edits in
+            guard let idx = edits.healingStrokes.firstIndex(where: { $0.id == id }) else { return }
+            edits.healingStrokes[idx].sourceOffset = newOffset
+        }
+    }
+
+    public func deleteHealingStroke(id: UUID) {
+        updatePrimaryEdits(label: "刪除修復筆劃") { edits in
+            edits.healingStrokes.removeAll { $0.id == id }
+        }
+        if selectedHealingStrokeID == id {
+            selectedHealingStrokeID = nil
+        }
+    }
+
+    public func undoLastHealingStroke() {
+        guard let last = primaryPhoto?.edits.healingStrokes.last else { return }
+        deleteHealingStroke(id: last.id)
+    }
+
+    public func clearAllHealingStrokes() {
+        guard !(primaryPhoto?.edits.healingStrokes.isEmpty ?? true) else { return }
+        updatePrimaryEdits(label: "清除所有修復筆劃") { edits in
+            edits.healingStrokes.removeAll()
+        }
+        selectedHealingStrokeID = nil
+        customHealingSourcePoint = nil
+    }
+
+    public func adjustActiveBrushSize(delta: CGFloat) {
+        if activeAITool == .healingBrush {
+            healingBrushSize = max(8, min(120, healingBrushSize + delta))
+            statusMessage = "修復筆刷大小：\(Int(healingBrushSize))px"
+            flashHealingBrushPreview()
+        } else if activeAITool == .inpaint {
+            aiMaskBrushSize = max(8, min(80, aiMaskBrushSize + delta))
+            statusMessage = "AI 塗抹筆刷大小：\(Int(aiMaskBrushSize))px"
+        }
+    }
 
     // Blocking ML Modal Progress State
     public var mlModalTaskTitle: String? = nil
@@ -709,6 +915,55 @@ public final class LibraryViewModel {
         }
     }
 
+    nonisolated public static func matchesFuzzySearch(query: String, fileName: String, caption: String) -> Bool {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return true }
+        let lowerName = fileName.lowercased()
+        let lowerCaption = caption.lowercased()
+
+        let tokens = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        for token in tokens {
+            if token.contains("*") || token.contains("?") {
+                var pattern = NSRegularExpression.escapedPattern(for: token)
+                pattern = pattern.replacingOccurrences(of: "\\*", with: ".*")
+                pattern = pattern.replacingOccurrences(of: "\\?", with: ".")
+                if let regex = try? NSRegularExpression(pattern: pattern, options: []) {
+                    let nameRange = NSRange(lowerName.startIndex..., in: lowerName)
+                    let capRange = NSRange(lowerCaption.startIndex..., in: lowerCaption)
+                    let mName = regex.firstMatch(in: lowerName, range: nameRange) != nil
+                    let mCap = regex.firstMatch(in: lowerCaption, range: capRange) != nil
+                    if !mName && !mCap { return false }
+                    continue
+                }
+            }
+
+            if lowerName.contains(token) || lowerCaption.contains(token) {
+                continue
+            }
+
+            // Ordered subsequence fuzzy match (e.g. "v4688" matches "VIC_4688.CR3")
+            func isSubsequence(_ needle: String, in haystack: String) -> Bool {
+                var it = needle.makeIterator()
+                guard var cur = it.next() else { return true }
+                for ch in haystack {
+                    if ch == cur {
+                        if let next = it.next() {
+                            cur = next
+                        } else {
+                            return true
+                        }
+                    }
+                }
+                return false
+            }
+
+            if !isSubsequence(token, in: lowerName) && !isSubsequence(token, in: lowerCaption) {
+                return false
+            }
+        }
+        return true
+    }
+
     private func rebuildPhotoCollections() {
         var indexMap: [UUID: Int] = [:]
         indexMap.reserveCapacity(photos.count)
@@ -721,11 +976,13 @@ public final class LibraryViewModel {
 
         let formatter = Self.folderDateFormatter
         let similarSet = similarPhotoIDs.map(Set.init)
+        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isSearching = !trimmedQuery.isEmpty
         for (idx, photo) in photos.enumerated() {
             indexMap[photo.id] = idx
             if photo.isTrashed {
                 trashed.append(photo)
-                if viewingTrash {
+                if viewingTrash && (!isSearching || Self.matchesFuzzySearch(query: trimmedQuery, fileName: photo.fileName, caption: photo.caption)) {
                     filtered.append(photo)
                 }
                 continue
@@ -738,7 +995,10 @@ public final class LibraryViewModel {
 
             if viewingTrash { continue }
             if photo.rating < minimumRating { continue }
-            if let dateFilter = selectedDateFolder, dateStr != dateFilter { continue }
+            if !isSearching, let dateFilter = selectedDateFolder, dateStr != dateFilter { continue }
+            if isSearching && !Self.matchesFuzzySearch(query: trimmedQuery, fileName: photo.fileName, caption: photo.caption) {
+                continue
+            }
             if let similarSet, !similarSet.contains(photo.id) { continue }
             filtered.append(photo)
         }
@@ -849,7 +1109,7 @@ public final class LibraryViewModel {
                 }
             }
 
-            if MLEnhanceEngine.isModelAvailable {
+            if MLEnhanceEngine.isModelAvailable && !ProcessInfo.processInfo.isLowPowerModeEnabled {
                 let starred = ordered.filter { $0.rating >= 1 }
                 for photo in starred {
                     guard await waitWhileForegroundBusy(), !Task.isCancelled else { return }
@@ -1219,7 +1479,7 @@ public final class LibraryViewModel {
         return !photo.edits.isDefault
     }
 
-    public func photoEditCategories(_ photo: PhotoAsset) -> (toneColorStyle: Bool, geometryCrop: Bool, mlEnhanced: Bool) {
+    public func photoEditCategories(_ photo: PhotoAsset) -> (toneColorStyle: Bool, geometryCrop: Bool, mlEnhanced: Bool, healed: Bool) {
         let edits: EditParameters
         if let active = activePrimaryPhoto, active.id == photo.id {
             edits = active.edits
@@ -1228,7 +1488,7 @@ public final class LibraryViewModel {
         } else {
             edits = photo.edits
         }
-        return (edits.hasToneColorOrStyleEdits, edits.hasGeometryOrCropEdits, edits.mlEnhance.enabled)
+        return (edits.hasToneColorOrStyleEdits, edits.hasGeometryOrCropEdits, edits.mlEnhance.enabled, !edits.healingStrokes.isEmpty)
     }
 
     public func editSummaryItems(for edits: EditParameters) -> [String] {
