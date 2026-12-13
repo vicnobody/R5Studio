@@ -58,7 +58,7 @@ public actor CatalogStore {
     public static var defaultLibraryRoot: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Pictures", isDirectory: true)
-            .appendingPathComponent("PhotoStudio", isDirectory: true)
+            .appendingPathComponent("VividStudio", isDirectory: true)
     }
 
     public init(libraryRoot: URL = CatalogStore.defaultLibraryRoot) throws {
@@ -86,10 +86,10 @@ public actor CatalogStore {
         var handle: OpaquePointer?
         if sqlite3_open(dbURL.path, &handle) != SQLITE_OK {
             let msg = handle.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "Unknown SQLite error"
-            throw NSError(domain: "PhotoStudio.Catalog", code: 1, userInfo: [NSLocalizedDescriptionKey: msg])
+            throw NSError(domain: "VividStudio.Catalog", code: 1, userInfo: [NSLocalizedDescriptionKey: msg])
         }
         guard let handle else {
-            throw NSError(domain: "PhotoStudio.Catalog", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to open SQLite database"])
+            throw NSError(domain: "VividStudio.Catalog", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to open SQLite database"])
         }
         sqlite3_exec(handle, "PRAGMA journal_mode=WAL;", nil, nil, nil)
         return handle
@@ -143,7 +143,7 @@ public actor CatalogStore {
         if sqlite3_exec(db, sql, nil, nil, &errMsg) != SQLITE_OK {
             let msg = errMsg.map { String(cString: $0) } ?? "Failed to create tables"
             sqlite3_free(errMsg)
-            throw NSError(domain: "PhotoStudio.Catalog", code: 2, userInfo: [NSLocalizedDescriptionKey: msg])
+            throw NSError(domain: "VividStudio.Catalog", code: 2, userInfo: [NSLocalizedDescriptionKey: msg])
         }
         try migrateSchemaIfNeeded(on: db)
     }
@@ -190,7 +190,7 @@ public actor CatalogStore {
             if sqlite3_exec(db, stmtSQL, nil, nil, &errMsg) != SQLITE_OK {
                 let msg = errMsg.map { String(cString: $0) } ?? "Schema migration failed"
                 sqlite3_free(errMsg)
-                throw NSError(domain: "PhotoStudio.Catalog", code: 2, userInfo: [NSLocalizedDescriptionKey: msg])
+                throw NSError(domain: "VividStudio.Catalog", code: 2, userInfo: [NSLocalizedDescriptionKey: msg])
             }
         }
     }
@@ -903,6 +903,6 @@ public actor CatalogStore {
 
     private func lastSQLiteError() -> NSError {
         let msg = String(cString: sqlite3_errmsg(db))
-        return NSError(domain: "PhotoStudio.Catalog", code: 3, userInfo: [NSLocalizedDescriptionKey: msg])
+        return NSError(domain: "VividStudio.Catalog", code: 3, userInfo: [NSLocalizedDescriptionKey: msg])
     }
 }

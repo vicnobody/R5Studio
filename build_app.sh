@@ -2,7 +2,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")"
-swift build -c release --disable-sandbox --product PhotoStudio
+swift build -c release --disable-sandbox --product VividStudio
 
 # Build AppIcon.icns from Resources/AppIcon_1024.png if present
 if [[ -f "Resources/AppIcon_1024.png" ]]; then
@@ -23,14 +23,14 @@ if [[ -f "Resources/AppIcon_1024.png" ]]; then
     rm -rf "$ICONSET"
 fi
 
-APP_DIR="PhotoStudio.app"
+APP_DIR="VividStudio.app"
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS"
 mkdir -p "$APP_DIR/Contents/Resources"
 mkdir -p "$APP_DIR/Contents/Resources/zh-Hant.lproj"
 mkdir -p "$APP_DIR/Contents/Resources/en.lproj"
 
-cp ".build/release/PhotoStudio" "$APP_DIR/Contents/MacOS/PhotoStudio"
+cp ".build/release/VividStudio" "$APP_DIR/Contents/MacOS/VividStudio"
 if [[ -f "Resources/AppIcon.icns" ]]; then
     cp "Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 fi
@@ -48,13 +48,13 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
         <string>en</string>
     </array>
     <key>CFBundleExecutable</key>
-    <string>PhotoStudio</string>
+    <string>VividStudio</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.r5studio.app</string>
     <key>CFBundleName</key>
-    <string>PhotoStudio</string>
+    <string>VividStudio</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

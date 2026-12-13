@@ -270,7 +270,7 @@ public final class ModelDownloader {
 
                     guard process.terminationStatus == 0 else {
                         throw NSError(
-                            domain: "PhotoStudio.ModelDownloader",
+                            domain: "VividStudio.ModelDownloader",
                             code: Int(process.terminationStatus),
                             userInfo: [NSLocalizedDescriptionKey: "Failed to extract archive (status \(process.terminationStatus))."]
                         )
@@ -287,7 +287,7 @@ public final class ModelDownloader {
                         try fm.moveItem(at: target, to: destinationURL)
                     } else {
                         throw NSError(
-                            domain: "PhotoStudio.ModelDownloader",
+                            domain: "VividStudio.ModelDownloader",
                             code: -1,
                             userInfo: [NSLocalizedDescriptionKey: "Downloaded archive was empty."]
                         )
@@ -348,7 +348,7 @@ public final class ModelDownloader {
                 }
                 guard !files.isEmpty else {
                     throw NSError(
-                        domain: "PhotoStudio.ModelDownloader",
+                        domain: "VividStudio.ModelDownloader",
                         code: -1,
                         userInfo: [NSLocalizedDescriptionKey: "遠端模型目錄為空或不存在。"]
                     )
@@ -369,7 +369,7 @@ public final class ModelDownloader {
 
             guard let baseResolveURL = URL(string: "https://huggingface.co/\(repoID)/resolve/main") else {
                 throw NSError(
-                    domain: "PhotoStudio.ModelDownloader",
+                    domain: "VividStudio.ModelDownloader",
                     code: -1,
                     userInfo: [NSLocalizedDescriptionKey: "無效的模型倉庫路徑：\(repoID)"]
                 )
@@ -490,7 +490,7 @@ public final class ModelDownloader {
                             continuation.resume(returning: tempURL)
                         } else {
                             continuation.resume(throwing: NSError(
-                                domain: "PhotoStudio.ModelDownloader",
+                                domain: "VividStudio.ModelDownloader",
                                 code: -1,
                                 userInfo: [NSLocalizedDescriptionKey: "Download completed without a temporary file."]
                             ))
@@ -522,7 +522,7 @@ private struct HFTreeEntry: Decodable, Sendable {
 
 private func httpStatusError(_ statusCode: Int) -> NSError {
     NSError(
-        domain: "PhotoStudio.ModelDownloader",
+        domain: "VividStudio.ModelDownloader",
         code: statusCode,
         userInfo: [NSLocalizedDescriptionKey: "HTTP \(statusCode)：遠端模型檔案不存在或無法存取"]
     )

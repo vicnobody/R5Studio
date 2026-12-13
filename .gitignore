@@ -1,5 +1,5 @@
 .build/
 .swiftpm/
-PhotoStudio.app/
+VividStudio.app/
 *.zip
 .DS_Store

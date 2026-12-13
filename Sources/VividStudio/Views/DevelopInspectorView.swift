@@ -23,6 +23,8 @@ struct DevelopInspectorView: View {
     @State private var expandColor = false
     @State private var expandCurveLevels = false
     @State private var expandDetail = false
+    @State private var showingStyleExportSheet = false
+    @State private var exportedStyleJSON: String = ""
     @State private var expandHDR = false
     @State private var expandLensBlur = false
     @State private var expandGeometry = false
@@ -521,7 +523,7 @@ struct DevelopInspectorView: View {
                 .help(
                     viewModel.isVicLUTAvailable
                         ? "套用個人化 Vic 3D LUT Core ML 模型"
-                        : "無法啟動：找不到 VicIA3DLUT.mlpackage 或 vic_basis_luts.bin，請放置於 ~/Library/Application Support/PhotoStudio/Models/vic_ia3dlut/"
+                        : "無法啟動：找不到 VicIA3DLUT.mlpackage 或 vic_basis_luts.bin，請放置於 ~/Library/Application Support/VividStudio/Models/vic_ia3dlut/"
                 )
                 styleGridButton(title: "現實", isActive: activeID == MasterLook.natural.rawValue, metrics: metrics) {
                     viewModel.applyMasterLook(.natural)
@@ -529,6 +531,33 @@ struct DevelopInspectorView: View {
                 styleGridButton(title: "黑白", isActive: activeID == MasterLook.blackAndWhite.rawValue, metrics: metrics) {
                     viewModel.applyMasterLook(.blackAndWhite)
                 }
+                styleGridButton(title: "匯出參數", isActive: false, metrics: metrics) {
+                    let encoder = JSONEncoder()
+                    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                    if let current = viewModel.selectedPhotos.first?.edits,
+                       let data = try? encoder.encode(current),
+                       let json = String(data: data, encoding: .utf8) {
+                        exportedStyleJSON = json
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(json, forType: .string)
+                        showingStyleExportSheet = true
+                    }
+                }
+                .help("讀出並匯出目前照片的風格與調色參數 (JSON)，同時複製到剪貼簿")
+            }
+            .sheet(isPresented: $showingStyleExportSheet) {
+                StyleParametersExportSheet(
+                    jsonText: $exportedStyleJSON,
+                    onApplyJSON: { json in
+                        if let data = json.data(using: .utf8),
+                           let decoded = try? JSONDecoder().decode(EditParameters.self, from: data),
+                           let id = viewModel.selectedPhotos.first?.id,
+                           let idx = viewModel.photos.firstIndex(where: { $0.id == id }) {
+                            viewModel.photos[idx].edits = decoded
+                            showingStyleExportSheet = false
+                        }
+                    }
+                )
             }
         }
     }
@@ -1613,5 +1642,48 @@ struct GradientEditSlider: View {
         }
         .frame(height: rowHeight)
         .help("雙擊標題、滑桿或數值可立即歸零")
+    }
+}
+
+private struct StyleParametersExportSheet: View {
+    @Binding var jsonText: String
+    var onApplyJSON: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("風格與調色參數 (JSON)")
+                    .font(.headline)
+                Spacer()
+                Text("已自動複製到剪貼簿")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Text("可直接修改下方數值後點「套用到目前照片」，或複製給其他照片 / 腳本使用。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            TextEditor(text: $jsonText)
+                .font(.system(.caption, design: .monospaced))
+                .frame(minHeight: 280)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(Color.secondary.opacity(0.3), lineWidth: 1)
+                )
+            HStack {
+                Button("複製") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(jsonText, forType: .string)
+                }
+                Spacer()
+                Button("關閉") { dismiss() }
+                Button("套用到目前照片") {
+                    onApplyJSON(jsonText)
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(16)
+        .frame(width: 520, height: 420)
     }
 }

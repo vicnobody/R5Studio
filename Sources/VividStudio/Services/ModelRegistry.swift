@@ -50,7 +50,7 @@ public struct AIModelSpec: Identifiable, Sendable, Equatable {
 public enum ModelRegistry {
     public static var modelsDirectory: URL {
         FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/PhotoStudio/Models", isDirectory: true)
+            .appendingPathComponent("Library/Application Support/VividStudio/Models", isDirectory: true)
     }
 
     public static func model(for id: String) -> AIModelSpec? {

@@ -2,17 +2,17 @@
 import PackageDescription
 
 let package = Package(
-    name: "PhotoStudio",
+    name: "VividStudio",
     platforms: [
         .macOS(.v15)
     ],
     products: [
-        .executable(name: "PhotoStudio", targets: ["PhotoStudio"])
+        .executable(name: "VividStudio", targets: ["VividStudio"])
     ],
     targets: [
         .target(
-            name: "PhotoStudioCore",
-            path: "Sources/PhotoStudio",
+            name: "VividStudioCore",
+            path: "Sources/VividStudio",
             linkerSettings: [
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("AppKit"),
@@ -28,14 +28,14 @@ let package = Package(
             ]
         ),
         .executableTarget(
-            name: "PhotoStudio",
-            dependencies: ["PhotoStudioCore"],
-            path: "Sources/PhotoStudioApp"
+            name: "VividStudio",
+            dependencies: ["VividStudioCore"],
+            path: "Sources/VividStudioApp"
         ),
         .executableTarget(
-            name: "PhotoStudioVerify",
-            dependencies: ["PhotoStudioCore"],
-            path: "Sources/PhotoStudioVerify"
+            name: "VividStudioVerify",
+            dependencies: ["VividStudioCore"],
+            path: "Sources/VividStudioVerify"
         )
     ]
 )

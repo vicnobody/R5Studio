@@ -2,7 +2,7 @@ import CoreImage
 import Foundation
 import ImageIO
 import Metal
-import PhotoStudioCore
+import VividStudioCore
 
 @main
 struct VerifyMain {
@@ -139,7 +139,7 @@ struct VerifyMain {
     static func main() async throws {
         print("1. Testing CatalogStore...")
         let tempRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("PhotoStudioVerify_\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("VividStudioVerify_\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
         let catalog = try CatalogStore(libraryRoot: tempRoot)
@@ -1127,7 +1127,7 @@ struct VerifyMain {
 
             manager.language = .zhHant
             check(L("繁體中文", "English") == "繁體中文", "L() must return Traditional Chinese after switching back")
-            UserDefaults.standard.removeObject(forKey: "PhotoStudio.AppLanguage")
+            UserDefaults.standard.removeObject(forKey: "VividStudio.AppLanguage")
         }
         print("   AppLanguage & L(_:_:) OK (default .zhHant, live toggle to .english and back)")
     }
@@ -2039,7 +2039,7 @@ struct VerifyMain {
     }
 
     static func verifyDiskProxyCacheAndLRUBudget(tempRoot: URL) async throws {
-        check(ImagePipeline.cacheLimitUserDefaultsKey == "PhotoStudio.CacheLimitGB", "CacheLimitGB key mismatch")
+        check(ImagePipeline.cacheLimitUserDefaultsKey == "VividStudio.CacheLimitGB", "CacheLimitGB key mismatch")
         check(ImagePipeline.defaultCacheLimitGB == 2.0, "Default cache limit should be 2.0 GB")
 
         let ctx = ImagePipeline.shared.context

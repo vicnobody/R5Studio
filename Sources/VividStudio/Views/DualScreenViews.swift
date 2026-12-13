@@ -466,7 +466,7 @@ public final class DualScreenWindowController: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        window.title = L("PhotoStudio — 照片預覽 (雙螢幕)", "PhotoStudio — Photo Preview (Dual Screen)")
+        window.title = L("VividStudio — 照片預覽 (雙螢幕)", "VividStudio — Photo Preview (Dual Screen)")
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
         window.backgroundColor = .black
@@ -1311,7 +1311,7 @@ private struct DualScreenLibraryColumn: View {
 
             Spacer(minLength: 0)
 
-            Text("PhotoStudio \(AppInfo.displayVersion)")
+            Text("VividStudio \(AppInfo.displayVersion)")
                 .font(.system(size: secondaryFontSize))
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 4)

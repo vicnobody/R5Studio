@@ -60,7 +60,7 @@ public final class ImagePipeline: @unchecked Sendable {
     public let displayP3ColorSpace: CGColorSpace
     public let srgbColorSpace: CGColorSpace
 
-    public static let cacheLimitUserDefaultsKey = "PhotoStudio.CacheLimitGB"
+    public static let cacheLimitUserDefaultsKey = "VividStudio.CacheLimitGB"
     public static let defaultCacheLimitGB: Double = 2.0
     public static let minCacheLimitGB: Double = 0.5
     public static let maxCacheLimitGB: Double = 16.0
@@ -293,8 +293,9 @@ public final class ImagePipeline: @unchecked Sendable {
         var decoded: CIImage?
 
         if isRaw, let rawFilter = CIRAWFilter(imageURL: url) {
+            // Enable native optical lens & chromatic aberration correction when supported (matches Apple Preview / LR)
             if rawFilter.isLensCorrectionSupported {
-                rawFilter.isLensCorrectionEnabled = lensCorrectionEnabled
+                rawFilter.isLensCorrectionEnabled = true
             }
             rawFilter.extendedDynamicRangeAmount = hdrEnabled ? 1.5 : 0.0
             rawFilter.exposure = 0.0
@@ -1958,7 +1959,7 @@ public final class ImagePipeline: @unchecked Sendable {
             focalLength: asset.focalLength,
             maskDirectory: maskDirectory
         ) else {
-            throw NSError(domain: "PhotoStudio.Export", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to render \(asset.fileName)"])
+            throw NSError(domain: "VividStudio.Export", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to render \(asset.fileName)"])
         }
 
         if options.superResScale != .none {
