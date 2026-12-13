@@ -161,7 +161,8 @@ public final class SD15InpaintingEngine: @unchecked Sendable {
             return cached
         }
 
-        return await Task.detached(priority: .userInitiated) {
+        let work = Task.detached(priority: .userInitiated) { () -> CIImage? in
+            if Task.isCancelled { return nil }
             onProgress?(0.05, "裁切 1:1 ROI 與筆刷遮罩...")
             let shortEdge = min(extent.width, extent.height)
             let longEdge = max(extent.width, extent.height)
@@ -210,10 +211,12 @@ public final class SD15InpaintingEngine: @unchecked Sendable {
                 return nil
             }
 
+            if Task.isCancelled { return nil }
             onProgress?(0.12, "載入 SD 1.5 CoreML 模型...")
             guard let bundle = self.loadSD15(from: Self.modelFolder) else {
                 return nil
             }
+            if Task.isCancelled { return nil }
 
             guard let outCG = self.runSD15Loop(
                 bundle: bundle,
@@ -244,7 +247,12 @@ public final class SD15InpaintingEngine: @unchecked Sendable {
             self.patchCache.setObject(placedPatch, forKey: key)
             onProgress?(1.0, "完成")
             return placedPatch
-        }.value
+        }
+        return await withTaskCancellationHandler {
+            await work.value
+        } onCancel: {
+            work.cancel()
+        }
     }
 
     // MARK: - Model Loading & Input Prep
@@ -477,6 +485,7 @@ public final class SD15InpaintingEngine: @unchecked Sendable {
             ddimStep(latents: &latents, noisePred: noisePred, t: t, tPrev: tPrev, guidanceScale: guidanceScale)
         }
 
+        if Task.isCancelled { return nil }
         return decodeVAE(vaeDecoder: bundle.vaeDecoder, latents: latents, lh: lh, lw: lw, targetSize: targetSize, scaleFactor: scaleFactor, srgb: srgb)
     }
 

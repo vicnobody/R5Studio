@@ -270,6 +270,7 @@ public final class LibraryViewModel {
     public var healingBrushOpacity: Double = 1.0
     public var selectedHealingStrokeID: UUID? = nil
     public var customHealingSourcePoint: HealingPoint? = nil
+    public var showHealingMaskOverlay: Bool = true
     public var showHealingBrushCenterPreview: Bool = false
     private var healingBrushPreviewTask: Task<Void, Never>?
 
@@ -283,12 +284,43 @@ public final class LibraryViewModel {
         }
     }
 
+    public struct SD15PendingJob: Identifiable, Sendable {
+        public let id: UUID
+        public let photoID: UUID
+        public let stroke: HealingStroke
+        public let isReroll: Bool
+    }
+
     public var sd15ModelRevision: Int = 0
     public var isSD15InpaintAvailable: Bool {
         let _ = sd15ModelRevision
         return SD15InpaintingEngine.isModelInstalled
     }
     public var healingSD15Steps: Int = 12
+
+    // Non-blocking SD 1.5 Generative Healing Queue (MLXStudio-style)
+    public var sd15ActiveJob: SD15PendingJob? = nil
+    public var sd15JobQueue: [SD15PendingJob] = []
+    public var sd15Progress: Double = 0.0
+    public var sd15StatusDetail: String = ""
+    public var sd15StartedAt: Date? = nil
+    private var sd15WorkerTask: Task<Void, Never>? = nil
+
+    public var isProcessingSD15Healing: Bool {
+        sd15ActiveJob != nil || !sd15JobQueue.isEmpty
+    }
+
+    public var pendingSD15StrokesForPrimaryPhoto: [HealingStroke] {
+        guard let targetID = primaryPhotoID else { return [] }
+        var result: [HealingStroke] = []
+        if let active = sd15ActiveJob, active.photoID == targetID {
+            result.append(active.stroke)
+        }
+        for job in sd15JobQueue where job.photoID == targetID {
+            result.append(job.stroke)
+        }
+        return result
+    }
 
     public func downloadSD15InpaintModel() {
         guard mlModalTask == nil else { return }
@@ -328,7 +360,7 @@ public final class LibraryViewModel {
                 showToast("請先下載 SD 1.5 模型", icon: "exclamationmark.triangle")
                 return
             }
-            runSD15StrokeAndCommit(stroke, isReroll: false)
+            enqueueSD15Stroke(stroke, isReroll: false)
             return
         }
         updatePrimaryEdits(label: "修復筆刷") { edits in
@@ -346,77 +378,145 @@ public final class LibraryViewModel {
         } else {
             targetStroke = asset.edits.healingStrokes.last(where: { $0.mode == .sd15Generative })
         }
-        guard var updated = targetStroke else {
+        guard let target = targetStroke else {
             showToast("請先用 SD 1.5 生成筆刷塗抹目標區域", icon: "wand.and.stars")
+            return
+        }
+        rerollSD15Stroke(id: target.id)
+    }
+
+    public func rerollSD15Stroke(id: UUID) {
+        guard isSD15InpaintAvailable, let asset = primaryPhoto,
+              var updated = asset.edits.healingStrokes.first(where: { $0.id == id && $0.mode == .sd15Generative }) else {
             return
         }
         updated.seed = UInt32.random(in: 1...UInt32.max)
         updated.steps = healingSD15Steps
-        runSD15StrokeAndCommit(updated, isReroll: true)
+        enqueueSD15Stroke(updated, isReroll: true)
     }
 
-    private func runSD15StrokeAndCommit(_ stroke: HealingStroke, isReroll: Bool) {
-        guard mlModalTask == nil, let asset = primaryPhoto, let catalog else { return }
-        let targetID = asset.id
-        let isHDR = hdrPreviewEnabled
-        let edge = currentHighResLongEdge() ?? 1600
-        var baseEdits = EditParameters()
-        baseEdits.selectedLook = nil
-        baseEdits.healingStrokes = asset.edits.healingStrokes.filter { $0.id != stroke.id }
+    public func toggleHealingStrokeVisibility(id: UUID) {
+        updatePrimaryEdits(label: "切換修復筆劃顯示") { edits in
+            guard let idx = edits.healingStrokes.firstIndex(where: { $0.id == id }) else { return }
+            edits.healingStrokes[idx].isVisible.toggle()
+        }
+    }
 
-        mlModalTaskTitle = isReroll ? "SD 1.5 重新生成中" : "SD 1.5 生成修復中"
-        mlModalDetail = "準備 1:1 ROI 與 CoreML 模型..."
-        mlModalProgress = 0.04
+    private func enqueueSD15Stroke(_ stroke: HealingStroke, isReroll: Bool) {
+        guard isSD15InpaintAvailable, let asset = primaryPhoto, catalog != nil else { return }
+        if isReroll {
+            sd15JobQueue.removeAll { $0.stroke.id == stroke.id }
+        }
+        let job = SD15PendingJob(
+            id: UUID(),
+            photoID: asset.id,
+            stroke: stroke,
+            isReroll: isReroll
+        )
+        sd15JobQueue.append(job)
+        let queuedAhead = (sd15ActiveJob != nil ? 1 : 0) + max(0, sd15JobQueue.count - 1)
+        if queuedAhead > 0 {
+            statusMessage = "已加入 SD 1.5 生成佇列（前方尚有 \(queuedAhead) 項）"
+        }
+        startSD15QueueWorkerIfNeeded()
+    }
 
-        mlModalTask = Task {
-            let url: URL
-            if let cached = self.photoURLCache[targetID] {
-                url = cached
-            } else {
-                url = await catalog.fileURL(for: asset)
-                self.photoURLCache[targetID] = url
+    private func startSD15QueueWorkerIfNeeded() {
+        guard sd15WorkerTask == nil, !sd15JobQueue.isEmpty else { return }
+        sd15WorkerTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.sd15WorkerTask = nil
+                self.sd15ActiveJob = nil
+                self.sd15Progress = 0.0
+                self.sd15StatusDetail = ""
+                self.sd15StartedAt = nil
             }
 
-            let baseCI = await Task.detached(priority: .userInitiated) {
-                ImagePipeline.shared.renderProxyCIImage(
-                    from: url,
-                    edits: baseEdits,
-                    maxLongEdge: edge,
-                    hdrEnabled: isHDR
-                )
-            }.value
-            guard !Task.isCancelled, self.primaryPhotoID == targetID, let baseCI else {
-                self.clearMLModal()
-                return
-            }
+            while !Task.isCancelled && !self.sd15JobQueue.isEmpty {
+                let job = self.sd15JobQueue.removeFirst()
+                self.sd15ActiveJob = job
+                self.sd15Progress = 0.04
+                self.sd15StartedAt = Date()
+                self.sd15StatusDetail = job.isReroll ? "準備重新生成 ROI..." : "準備 1:1 ROI 與 CoreML 模型..."
 
-            let patch = await SD15InpaintingEngine.shared.inpaint(stroke: stroke, on: baseCI) { [weak self] frac, detail in
-                Task { @MainActor [weak self] in
-                    guard let self, self.mlModalTaskTitle != nil else { return }
-                    self.mlModalProgress = frac
-                    self.mlModalDetail = detail
+                guard self.primaryPhotoID == job.photoID,
+                      let asset = self.primaryPhoto,
+                      let catalog = self.catalog else {
+                    continue
                 }
-            }
-            guard !Task.isCancelled, self.primaryPhotoID == targetID else {
-                self.clearMLModal()
-                return
-            }
 
-            self.clearMLModal()
-            if patch != nil {
-                self.updatePrimaryEdits(label: isReroll ? "SD 1.5 換一張" : "SD 1.5 生成修復") { edits in
-                    if let idx = edits.healingStrokes.firstIndex(where: { $0.id == stroke.id }) {
-                        edits.healingStrokes[idx] = stroke
-                    } else {
-                        edits.healingStrokes.append(stroke)
+                let isHDR = self.hdrPreviewEnabled
+                let edge = self.currentHighResLongEdge() ?? 1600
+                var baseEdits = EditParameters()
+                baseEdits.selectedLook = nil
+                baseEdits.healingStrokes = asset.edits.healingStrokes.filter { $0.id != job.stroke.id }
+
+                let url: URL
+                if let cached = self.photoURLCache[job.photoID] {
+                    url = cached
+                } else {
+                    url = await catalog.fileURL(for: asset)
+                    self.photoURLCache[job.photoID] = url
+                }
+
+                let baseCI = await Task.detached(priority: .userInitiated) {
+                    ImagePipeline.shared.renderProxyCIImage(
+                        from: url,
+                        edits: baseEdits,
+                        maxLongEdge: edge,
+                        hdrEnabled: isHDR
+                    )
+                }.value
+
+                guard !Task.isCancelled, self.primaryPhotoID == job.photoID, let baseCI else {
+                    continue
+                }
+
+                let jobID = job.id
+                let patch = await SD15InpaintingEngine.shared.inpaint(stroke: job.stroke, on: baseCI) { [weak self] frac, detail in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.sd15ActiveJob?.id == jobID else { return }
+                        self.sd15Progress = frac
+                        self.sd15StatusDetail = detail
                     }
                 }
-                self.selectedHealingStrokeID = stroke.id
-                self.statusMessage = isReroll ? "SD 1.5 重新生成完成 (seed \(stroke.seed))" : "SD 1.5 生成修復完成"
-            } else {
-                self.statusMessage = "SD 1.5 生成失敗，請確認模型檔案完整"
-                self.showToast("SD 1.5 生成失敗", icon: "exclamationmark.triangle")
+
+                guard !Task.isCancelled, self.primaryPhotoID == job.photoID else {
+                    continue
+                }
+
+                if patch != nil {
+                    self.updatePrimaryEdits(label: job.isReroll ? "SD 1.5 換一張" : "SD 1.5 生成修復") { edits in
+                        if let idx = edits.healingStrokes.firstIndex(where: { $0.id == job.stroke.id }) {
+                            edits.healingStrokes[idx] = job.stroke
+                        } else {
+                            edits.healingStrokes.append(job.stroke)
+                        }
+                    }
+                    self.selectedHealingStrokeID = job.stroke.id
+                    self.statusMessage = job.isReroll
+                        ? "SD 1.5 重新生成完成 (seed \(job.stroke.seed))"
+                        : "SD 1.5 生成修復完成"
+                } else {
+                    self.statusMessage = "SD 1.5 生成失敗，請確認模型檔案完整"
+                    self.showToast("SD 1.5 生成失敗", icon: "exclamationmark.triangle")
+                }
             }
+        }
+    }
+
+    public func cancelSD15Queue() {
+        let hadWork = sd15WorkerTask != nil || sd15ActiveJob != nil || !sd15JobQueue.isEmpty
+        sd15WorkerTask?.cancel()
+        sd15WorkerTask = nil
+        sd15JobQueue.removeAll()
+        sd15ActiveJob = nil
+        sd15Progress = 0.0
+        sd15StatusDetail = ""
+        sd15StartedAt = nil
+        if hadWork {
+            statusMessage = "已取消 SD 1.5 生成佇列"
         }
     }
 
@@ -442,6 +542,7 @@ public final class LibraryViewModel {
     }
 
     public func clearAllHealingStrokes() {
+        cancelSD15Queue()
         guard !(primaryPhoto?.edits.healingStrokes.isEmpty ?? true) else { return }
         updatePrimaryEdits(label: "清除所有修復筆劃") { edits in
             edits.healingStrokes.removeAll()
@@ -500,6 +601,7 @@ public final class LibraryViewModel {
     }
 
     private func clearMLModal() {
+        mlModalTask = nil
         mlModalTaskTitle = nil
         mlModalDetail = nil
         mlModalProgress = nil
@@ -1638,6 +1740,7 @@ public final class LibraryViewModel {
         let changed = (primaryPhotoID != id)
         let prevPhoto = activePrimaryPhoto
         if changed {
+            cancelSD15Queue()
             flushPendingPrimaryEdits()
             recordLearnedPreferenceIfNeeded(for: activePrimaryPhoto ?? prevPhoto)
         }

@@ -318,7 +318,12 @@ struct VividStudioApp: App {
     }
 
     private func toggleAITool(_ mode: AIToolMode) {
-        viewModel.activeAITool = (viewModel.activeAITool == mode) ? .none : mode
+        let next: AIToolMode = (viewModel.activeAITool == mode) ? .none : mode
+        viewModel.activeAITool = next
+        if next == .healingBrush {
+            viewModel.showSidebar = true
+            viewModel.showHealingMaskOverlay = true
+        }
     }
 
     private func aiMenuTitle(_ mode: AIToolMode, _ title: String) -> String {
@@ -835,7 +840,7 @@ struct AppSettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
-            Section(L("快取空間上限 (Cache Limit)", "Cache Space Limit")) {
+            Section(L("圖庫快取與維護", "Library Cache & Maintenance")) {
                 Picker(L("快取空間上限", "Cache Limit"), selection: $cacheLimitGB) {
                     ForEach(cacheLimitOptions, id: \.self) { gb in
                         Text(cacheLimitLabel(for: gb)).tag(gb)
@@ -861,7 +866,7 @@ struct AppSettingsView: View {
                     Spacer()
                     Button(viewModel.isCleaningLibrary
                         ? L("清理中...", "Cleaning...")
-                        : L("立即清理快取", "Clean Cache Now")) {
+                        : L("清理孤立快取", "Clean Orphaned Cache")) {
                         viewModel.runLibraryCleanup(silent: false)
                     }
                     .disabled(viewModel.isCleaningLibrary || viewModel.catalog == nil)

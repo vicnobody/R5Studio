@@ -91,7 +91,7 @@ public final class HealingBrushEngine: @unchecked Sendable {
         var current = image
         let longEdge = max(extent.width, extent.height)
 
-        for stroke in strokes where !stroke.points.isEmpty {
+        for stroke in strokes where stroke.isVisible && !stroke.points.isEmpty {
             guard let mask = buildFeatheredMask(for: stroke, extent: extent) else { continue }
 
             let patch: CIImage

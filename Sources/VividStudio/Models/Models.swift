@@ -1,8 +1,8 @@
 import Foundation
 
 public enum AppInfo {
-    public static let version = "0.7.0"
-    public static let build = "2026.12.12.2"
+    public static let version = "0.7.3"
+    public static let build = "2026.12.13.1"
     public static var displayVersion: String { "v\(version) (\(build))" }
 }
 
@@ -710,6 +710,7 @@ public struct HealingStroke: Identifiable, Codable, Equatable, Sendable {
     public var opacity: Double
     public var seed: UInt32
     public var steps: Int
+    public var isVisible: Bool
 
     public init(
         id: UUID = UUID(),
@@ -720,7 +721,8 @@ public struct HealingStroke: Identifiable, Codable, Equatable, Sendable {
         feather: Double = 0.45,
         opacity: Double = 1.0,
         seed: UInt32 = 42,
-        steps: Int = 12
+        steps: Int = 12,
+        isVisible: Bool = true
     ) {
         self.id = id
         self.mode = mode
@@ -731,10 +733,11 @@ public struct HealingStroke: Identifiable, Codable, Equatable, Sendable {
         self.opacity = opacity
         self.seed = seed
         self.steps = steps
+        self.isVisible = isVisible
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, mode, points, sourceOffset, radius, feather, opacity, seed, steps
+        case id, mode, points, sourceOffset, radius, feather, opacity, seed, steps, isVisible
     }
 
     public init(from decoder: Decoder) throws {
@@ -748,6 +751,7 @@ public struct HealingStroke: Identifiable, Codable, Equatable, Sendable {
         self.opacity = try c.decodeIfPresent(Double.self, forKey: .opacity) ?? 1.0
         self.seed = try c.decodeIfPresent(UInt32.self, forKey: .seed) ?? 42
         self.steps = try c.decodeIfPresent(Int.self, forKey: .steps) ?? 12
+        self.isVisible = try c.decodeIfPresent(Bool.self, forKey: .isVisible) ?? true
     }
 }
 

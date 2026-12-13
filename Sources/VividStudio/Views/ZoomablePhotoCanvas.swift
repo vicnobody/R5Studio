@@ -74,6 +74,9 @@ struct ZoomablePhotoCanvas: View {
     var showHealingBrushCenterPreview: Bool = false
     var isSD15HealingAvailable: Bool = false
     var healingSD15Steps: Int = 12
+    var showHealingMaskOverlay: Bool = true
+    var pendingSD15Strokes: [HealingStroke] = []
+    var activeSD15StrokeID: UUID? = nil
 
     @State private var transformRelay = MetalTransformRelay()
     @State private var gestureScratch = CanvasGestureScratch()
@@ -184,15 +187,22 @@ struct ZoomablePhotoCanvas: View {
                         .animation(nil, value: overlayPan)
                     }
 
-                    if interactiveOverlaysEnabled && activeAITool == .healingBrush && !isCropping {
+                    let shouldShowHealingOverlay = interactiveOverlaysEnabled
+                        && !isCropping
+                        && (activeAITool == .healingBrush || !pendingSD15Strokes.isEmpty || (showHealingMaskOverlay && !healingStrokes.isEmpty))
+                    if shouldShowHealingOverlay {
                         HealingBrushOverlay(
                             imageFrame: imageFrame,
                             strokes: healingStrokes,
+                            pendingSD15Strokes: pendingSD15Strokes,
+                            activeSD15StrokeID: activeSD15StrokeID,
                             currentPoints: currentHealingPoints,
+                            activeMode: healingBrushMode,
                             brushSize: healingBrushSize,
                             feather: healingBrushFeather,
                             selectedStrokeID: selectedHealingStrokeID,
                             customSourcePoint: customHealingSourcePoint,
+                            showPins: activeAITool == .healingBrush || showHealingMaskOverlay,
                             onSelectStroke: { id in onSelectHealingStroke?(id) },
                             onDeleteStroke: { id in onDeleteHealingStroke?(id) },
                             onUpdateSourceOffset: { id, offset in onUpdateHealingStrokeSource?(id, offset) }
@@ -1892,23 +1902,36 @@ struct FeatherBrushPreviewCircle: View {
 struct HealingBrushOverlay: View {
     let imageFrame: CGRect
     let strokes: [HealingStroke]
+    var pendingSD15Strokes: [HealingStroke] = []
+    var activeSD15StrokeID: UUID? = nil
     let currentPoints: [HealingPoint]
+    var activeMode: HealingBrushMode = .heal
     let brushSize: CGFloat
     let feather: Double
     let selectedStrokeID: UUID?
     let customSourcePoint: HealingPoint?
+    var showPins: Bool = true
     var onSelectStroke: (UUID?) -> Void
     var onDeleteStroke: (UUID) -> Void
     var onUpdateSourceOffset: (UUID, HealingPoint) -> Void
 
     @State private var dragStartOffset: HealingPoint? = nil
 
+    private func tintColor(for mode: HealingBrushMode) -> Color {
+        switch mode {
+        case .heal: return .teal
+        case .clone: return .green
+        case .sd15Generative: return .orange
+        }
+    }
+
     var body: some View {
         let longEdge = max(1.0, max(imageFrame.width, imageFrame.height))
         ZStack {
             ForEach(strokes) { stroke in
-                if let anchor = stroke.points.first {
+                if stroke.isVisible, let anchor = stroke.points.first {
                     let isSelected = stroke.id == selectedStrokeID
+                    let tint = tintColor(for: stroke.mode)
                     let targetCenter = CGPoint(
                         x: imageFrame.minX + anchor.x * imageFrame.width,
                         y: imageFrame.minY + anchor.y * imageFrame.height
@@ -1920,80 +1943,186 @@ struct HealingBrushOverlay: View {
                     let diameter = max(12.0, CGFloat(stroke.radius) * longEdge * 2.0)
                     let innerDiameter = max(4.0, diameter * CGFloat(1.0 - max(0.0, min(1.0, stroke.feather))))
 
-                    let showSourceHandle = (stroke.mode == .clone || (stroke.mode == .heal && !HealingBrushEngine.isLaMaAvailable))
-                    if showSourceHandle {
+                    // Full brushed stroke path overlay
+                    if stroke.points.count == 1 {
+                        Circle()
+                            .fill(tint.opacity(isSelected ? 0.36 : 0.22))
+                            .overlay(
+                                Circle()
+                                    .stroke(tint.opacity(isSelected ? 0.9 : 0.45), lineWidth: isSelected ? 1.5 : 0.8)
+                            )
+                            .frame(width: diameter, height: diameter)
+                            .position(targetCenter)
+                            .allowsHitTesting(false)
+                    } else {
                         Path { p in
-                            p.move(to: targetCenter)
-                            p.addLine(to: sourceCenter)
+                            for (idx, pt) in stroke.points.enumerated() {
+                                let screenPt = CGPoint(
+                                    x: imageFrame.minX + pt.x * imageFrame.width,
+                                    y: imageFrame.minY + pt.y * imageFrame.height
+                                )
+                                if idx == 0 {
+                                    p.move(to: screenPt)
+                                } else {
+                                    p.addLine(to: screenPt)
+                                }
+                            }
                         }
                         .stroke(
-                            isSelected ? Color.white : Color.white.opacity(0.45),
-                            style: StrokeStyle(lineWidth: 1.0, dash: [4, 3])
+                            tint.opacity(isSelected ? 0.36 : 0.22),
+                            style: StrokeStyle(lineWidth: diameter, lineCap: .round, lineJoin: .round)
                         )
                         .allowsHitTesting(false)
                     }
 
-                    ZStack {
-                        Circle()
+                    if showPins {
+                        let showSourceHandle = (stroke.mode == .clone || (stroke.mode == .heal && !HealingBrushEngine.isLaMaAvailable))
+                        if showSourceHandle {
+                            Path { p in
+                                p.move(to: targetCenter)
+                                p.addLine(to: sourceCenter)
+                            }
                             .stroke(
-                                isSelected ? Color.white.opacity(0.85) : Color.white.opacity(0.5),
-                                style: StrokeStyle(lineWidth: 1.0, dash: [3, 2])
+                                isSelected ? Color.white : Color.white.opacity(0.45),
+                                style: StrokeStyle(lineWidth: 1.0, dash: [4, 3])
                             )
-                            .frame(width: diameter, height: diameter)
-                        Circle()
-                            .strokeBorder(isSelected ? Color.white : Color.white.opacity(0.65), lineWidth: isSelected ? 1.6 : 1.0)
-                            .background(Circle().fill(Color.white.opacity(0.08)))
-                            .frame(width: innerDiameter, height: innerDiameter)
-                    }
-                    .frame(width: diameter, height: diameter)
-                    .contentShape(Circle())
-                    .position(targetCenter)
-                    .onTapGesture {
-                        onSelectStroke(stroke.id)
-                    }
-
-                    if showSourceHandle {
-                        Circle()
-                            .strokeBorder(Color.green, lineWidth: isSelected ? 2.0 : 1.2)
-                            .background(Circle().fill(Color.green.opacity(0.15)))
-                            .frame(width: diameter, height: diameter)
-                            .position(sourceCenter)
-                            .gesture(
-                                DragGesture(minimumDistance: 1)
-                                    .onChanged { drag in
-                                        if dragStartOffset == nil {
-                                            dragStartOffset = stroke.sourceOffset
-                                            onSelectStroke(stroke.id)
-                                        }
-                                        let base = dragStartOffset ?? stroke.sourceOffset
-                                        let dxNorm = Double(drag.translation.width / max(1, imageFrame.width))
-                                        let dyNorm = Double(drag.translation.height / max(1, imageFrame.height))
-                                        onUpdateSourceOffset(
-                                            stroke.id,
-                                            HealingPoint(x: base.x + dxNorm, y: base.y + dyNorm)
-                                        )
-                                    }
-                                    .onEnded { _ in
-                                        dragStartOffset = nil
-                                    }
-                            )
-                    }
-
-                    if isSelected {
-                        Button {
-                            onDeleteStroke(stroke.id)
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 13))
-                                .foregroundStyle(.white, .red)
+                            .allowsHitTesting(false)
                         }
-                        .buttonStyle(.plain)
-                        .position(x: targetCenter.x + diameter * 0.55, y: targetCenter.y - diameter * 0.55)
+
+                        ZStack {
+                            Circle()
+                                .stroke(
+                                    isSelected ? Color.white.opacity(0.9) : tint.opacity(0.75),
+                                    style: StrokeStyle(lineWidth: 1.0, dash: [3, 2])
+                                )
+                                .frame(width: diameter, height: diameter)
+                            Circle()
+                                .strokeBorder(isSelected ? Color.white : tint.opacity(0.9), lineWidth: isSelected ? 1.8 : 1.1)
+                                .background(Circle().fill(tint.opacity(0.10)))
+                                .frame(width: innerDiameter, height: innerDiameter)
+                        }
+                        .frame(width: diameter, height: diameter)
+                        .contentShape(Circle())
+                        .position(targetCenter)
+                        .onTapGesture {
+                            onSelectStroke(stroke.id)
+                        }
+
+                        if showSourceHandle {
+                            Circle()
+                                .strokeBorder(Color.green, lineWidth: isSelected ? 2.0 : 1.2)
+                                .background(Circle().fill(Color.green.opacity(0.15)))
+                                .frame(width: diameter, height: diameter)
+                                .position(sourceCenter)
+                                .gesture(
+                                    DragGesture(minimumDistance: 1)
+                                        .onChanged { drag in
+                                            if dragStartOffset == nil {
+                                                dragStartOffset = stroke.sourceOffset
+                                                onSelectStroke(stroke.id)
+                                            }
+                                            let base = dragStartOffset ?? stroke.sourceOffset
+                                            let dxNorm = Double(drag.translation.width / max(1, imageFrame.width))
+                                            let dyNorm = Double(drag.translation.height / max(1, imageFrame.height))
+                                            onUpdateSourceOffset(
+                                                stroke.id,
+                                                HealingPoint(x: base.x + dxNorm, y: base.y + dyNorm)
+                                            )
+                                        }
+                                        .onEnded { _ in
+                                            dragStartOffset = nil
+                                        }
+                                )
+                        }
+
+                        if isSelected {
+                            Button {
+                                onDeleteStroke(stroke.id)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(.white, .red)
+                            }
+                            .buttonStyle(.plain)
+                            .position(x: targetCenter.x + diameter * 0.55, y: targetCenter.y - diameter * 0.55)
+                        }
                     }
                 }
             }
 
+            ForEach(pendingSD15Strokes) { pending in
+                if let anchor = pending.points.first {
+                    let isRunning = pending.id == activeSD15StrokeID
+                    let targetCenter = CGPoint(
+                        x: imageFrame.minX + anchor.x * imageFrame.width,
+                        y: imageFrame.minY + anchor.y * imageFrame.height
+                    )
+                    let diameter = max(12.0, CGFloat(pending.radius) * longEdge * 2.0)
+
+                    Group {
+                        if pending.points.count == 1 {
+                            Circle()
+                                .fill(Color.orange.opacity(isRunning ? 0.34 : 0.22))
+                                .overlay(
+                                    Circle()
+                                        .stroke(
+                                            Color.orange.opacity(isRunning ? 0.95 : 0.72),
+                                            style: StrokeStyle(lineWidth: isRunning ? 2.0 : 1.5, dash: [5, 4])
+                                        )
+                                )
+                                .frame(width: diameter, height: diameter)
+                                .position(targetCenter)
+                        } else {
+                            Path { p in
+                                for (idx, pt) in pending.points.enumerated() {
+                                    let screenPt = CGPoint(
+                                        x: imageFrame.minX + pt.x * imageFrame.width,
+                                        y: imageFrame.minY + pt.y * imageFrame.height
+                                    )
+                                    if idx == 0 {
+                                        p.move(to: screenPt)
+                                    } else {
+                                        p.addLine(to: screenPt)
+                                    }
+                                }
+                            }
+                            .stroke(
+                                Color.orange.opacity(isRunning ? 0.42 : 0.28),
+                                style: StrokeStyle(lineWidth: diameter, lineCap: .round, lineJoin: .round)
+                            )
+                            Path { p in
+                                for (idx, pt) in pending.points.enumerated() {
+                                    let screenPt = CGPoint(
+                                        x: imageFrame.minX + pt.x * imageFrame.width,
+                                        y: imageFrame.minY + pt.y * imageFrame.height
+                                    )
+                                    if idx == 0 {
+                                        p.move(to: screenPt)
+                                    } else {
+                                        p.addLine(to: screenPt)
+                                    }
+                                }
+                            }
+                            .stroke(
+                                Color.orange.opacity(isRunning ? 0.95 : 0.72),
+                                style: StrokeStyle(lineWidth: isRunning ? 2.0 : 1.5, dash: [5, 4])
+                            )
+                        }
+
+                        Text(isRunning ? "生成中..." : "佇列中")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.88), in: Capsule())
+                            .position(x: targetCenter.x, y: targetCenter.y - diameter * 0.5 - 12)
+                    }
+                    .allowsHitTesting(false)
+                }
+            }
+
             if !currentPoints.isEmpty {
+                let activeTint = tintColor(for: activeMode)
                 Path { p in
                     for (idx, pt) in currentPoints.enumerated() {
                         let screenPt = CGPoint(
@@ -2007,7 +2136,7 @@ struct HealingBrushOverlay: View {
                         }
                     }
                 }
-                .stroke(Color.white.opacity(0.85), style: StrokeStyle(lineWidth: max(6, brushSize), lineCap: .round, lineJoin: .round))
+                .stroke(activeTint.opacity(0.45), style: StrokeStyle(lineWidth: max(6, brushSize), lineCap: .round, lineJoin: .round))
                 .allowsHitTesting(false)
             }
 

@@ -799,7 +799,10 @@ public struct DualScreenPhotoOnlyView: View {
                     },
                     showHealingBrushCenterPreview: viewModel.showHealingBrushCenterPreview,
                     isSD15HealingAvailable: viewModel.isSD15InpaintAvailable,
-                    healingSD15Steps: viewModel.healingSD15Steps
+                    healingSD15Steps: viewModel.healingSD15Steps,
+                    showHealingMaskOverlay: viewModel.showHealingMaskOverlay,
+                    pendingSD15Strokes: viewModel.pendingSD15StrokesForPrimaryPhoto,
+                    activeSD15StrokeID: viewModel.sd15ActiveJob?.stroke.id
                 )
                 .ignoresSafeArea()
             } else if viewModel.photos.isEmpty {
@@ -813,6 +816,14 @@ public struct DualScreenPhotoOnlyView: View {
             } else {
                 ProgressView()
                     .controlSize(.large)
+            }
+
+            if viewModel.isProcessingSD15Healing {
+                VStack {
+                    Spacer()
+                    SD15QueueStatusToast(viewModel: viewModel)
+                        .padding(.bottom, 18)
+                }
             }
 
             // Minimal hover-only top bar (zero permanent chrome)
@@ -1370,34 +1381,6 @@ private struct DualScreenLibraryColumn: View {
                             }
                         }
                     }
-                }
-            }
-
-            CompactSectionCard(title: "圖庫快取與維護", compact: isTight) {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text(".r5studio 快取")
-                            .font(.system(size: labelFontSize))
-                        Spacer()
-                        Text(String(format: "%.1f MB", viewModel.libraryCacheMB))
-                            .font(.system(size: secondaryFontSize).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(minHeight: rowHeight - 4)
-
-                    if let summary = viewModel.lastCleanupSummary {
-                        Text(summary)
-                            .font(.system(size: secondaryFontSize))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    }
-                    Button(viewModel.isCleaningLibrary ? "清理中..." : "清理孤立快取") {
-                        viewModel.runLibraryCleanup(silent: false)
-                    }
-                    .controlSize(.regular)
-                    .buttonStyle(.bordered)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .disabled(viewModel.isCleaningLibrary || viewModel.catalog == nil)
                 }
             }
 

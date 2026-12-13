@@ -1590,7 +1590,7 @@ struct VerifyMain {
 
     static func verifySelectiveSyncAndFastHashMapImport(tempRoot: URL) async throws {
         // 18a. Version check
-        check(AppInfo.version == "0.7.0", "AppInfo.version must be 0.7.0 (got \(AppInfo.version))")
+        check(AppInfo.version == "0.7.3", "AppInfo.version must be 0.7.3 (got \(AppInfo.version))")
 
         // 18b. EditSyncOptions.defaultLightAndColor & EditParameters.applying(_:options:)
         let defaultOpts = EditSyncOptions.defaultLightAndColor
@@ -2875,8 +2875,14 @@ struct VerifyMain {
         // 32f. SD 1.5 Generative Brush Codable compat & model availability check
         let legacyStrokeJSON = "{\"points\":[{\"x\":0.5,\"y\":0.5}]}".data(using: .utf8)!
         let decodedLegacyStroke = try? JSONDecoder().decode(HealingStroke.self, from: legacyStrokeJSON)
-        check(decodedLegacyStroke?.seed == 42 && decodedLegacyStroke?.steps == 12,
-              "Legacy HealingStroke JSON must default seed=42 and steps=12")
+        check(decodedLegacyStroke?.seed == 42 && decodedLegacyStroke?.steps == 12 && decodedLegacyStroke?.isVisible == true,
+              "Legacy HealingStroke JSON must default seed=42, steps=12, isVisible=true")
+        var hiddenStroke = cloneStroke
+        hiddenStroke.isVisible = false
+        let hiddenOut = HealingBrushEngine.shared.apply(strokes: [hiddenStroke], to: blemished)
+        var hiddenPx = [Float](repeating: 0, count: 4)
+        ctx.render(hiddenOut, toBitmap: &hiddenPx, rowBytes: 16, bounds: CGRect(x: 32, y: 64, width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+        check(hiddenPx[0] < 0.05, "Hidden healing stroke (isVisible=false) must not modify pixels (got \(hiddenPx[0]))")
         check(SD15InpaintingEngine.requiredModelDirs.count == 4,
               "SD15InpaintingEngine must require 4 CoreML components (Unet, VAEEncoder, VAEDecoder, TextEncoder)")
         let _ = SD15InpaintingEngine.isModelInstalled
