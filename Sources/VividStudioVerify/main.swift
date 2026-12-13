@@ -251,7 +251,23 @@ struct VerifyMain {
         assert(firstScan.count == 1 && !firstScan[0].alreadyExists && firstScan[0].isSelected)
 
         let mockCatalog = try CatalogStore(libraryRoot: libDir)
-        _ = try await PhotoImporter.importCandidates(firstScan, into: mockCatalog)
+        final class StreamCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _count = 0
+            func increment() { lock.lock(); _count += 1; lock.unlock() }
+            var count: Int { lock.lock(); defer { lock.unlock() }; return _count }
+        }
+        let streamedBox = StreamCounter()
+        let imported = try await PhotoImporter.importCandidates(
+            firstScan,
+            into: mockCatalog,
+            autoApplyAppleStyle: true,
+            onPhotoImported: { _ in
+                streamedBox.increment()
+            }
+        )
+        check(imported.count == 1 && streamedBox.count == 1 && imported[0].edits.selectedLook == .appleNative,
+              "Streaming import must fire onPhotoImported once and apply Apple style")
 
         let secondScan = PhotoImporter.scanImportCandidates(from: cardDir, libraryRoot: libDir)
         assert(secondScan.count == 1 && secondScan[0].alreadyExists && !secondScan[0].isSelected)
@@ -409,6 +425,15 @@ struct VerifyMain {
 
         print("28. Testing Disk <-> Catalog Reconciliation (Partial Import Sync)...")
         try await verifyDiskCatalogReconciliation(tempRoot: tempRoot, sampleImageURL: pngURL)
+
+        print("29. Testing CR3 Highlight Defringe (Purple Fringe & Magenta Clipping Suppression)...")
+        verifyHighlightDefringe()
+
+        print("30. Testing Smart Enhance (Presets, Codable Compat, Stage B DAG & MPSImageGuidedFilter)...")
+        verifySmartEnhance()
+
+        print("31. Testing ML Enhance (Codable Compat, Photometric Auto-Rec & 3-Stage ISP DAG)...")
+        verifyMLEnhance()
 
         print("ALL VERIFICATION CHECKS PASSED!")
     }
@@ -853,11 +878,11 @@ struct VerifyMain {
         let defaultCatalog = try CatalogStore(libraryRoot: importLibDir)
         let importedDefault = try await PhotoImporter.importCandidates(scan, into: defaultCatalog)
         check(importedDefault.count == 1, "Expected 1 imported photo")
-        check(importedDefault[0].edits.selectedLook == nil,
-              "Default import must NOT apply Vic style (got selectedLook=\(String(describing: importedDefault[0].edits.selectedLook)))")
+        check(importedDefault[0].edits.selectedLook == .appleNative,
+              "Default import must apply Apple native style (got selectedLook=\(String(describing: importedDefault[0].edits.selectedLook)))")
         check(importedDefault[0].edits == EditParameters(),
               "Default import edits must equal clean EditParameters()")
-        print("   Import default OK (selectedLook == nil, clean EditParameters)")
+        print("   Import default OK (selectedLook == .appleNative, clean EditParameters)")
     }
 
     static func verifyToneCurveSplineAndDeduplication(tempRoot: URL) async throws {
@@ -2558,5 +2583,192 @@ struct VerifyMain {
         check(naturalLuma > baseLuma,
               "現實 must brighten mid-dark scene (base=\(baseLuma), natural=\(naturalLuma))")
         print("   Idempotent Auto Light & 強化/現實 style tuning OK (exp1=\(auto1.exposure), exp2=\(auto2.exposure), enhLuma=\(String(format: "%.3f", enhancedLuma)), natLuma=\(String(format: "%.3f", naturalLuma)))")
+    }
+
+    static func verifyHighlightDefringe() {
+        let ctx = ImagePipeline.shared.context
+        let rect = CGRect(x: 0, y: 0, width: 16, height: 16)
+        // High-luminance purple fringe (R=1.1, G=0.55, B=1.15)
+        let purpleCI = CIImage(color: CIColor(red: 1.1, green: 0.55, blue: 1.15, alpha: 1.0)).cropped(to: rect)
+        let defringedPurple = ImagePipeline.applyHighlightDefringe(purpleCI)
+        var pBuf = [Float](repeating: 0, count: 4)
+        ctx.render(
+            defringedPurple,
+            toBitmap: &pBuf,
+            rowBytes: 16,
+            bounds: CGRect(x: 4, y: 4, width: 1, height: 1),
+            format: .RGBAf,
+            colorSpace: nil
+        )
+        let purpleExcessAfter = min(pBuf[0], pBuf[2]) - pBuf[1]
+        check(purpleExcessAfter < 0.02,
+              "Highlight defringe must suppress purple fringe (before=0.55, after=\(purpleExcessAfter), rgb=\(pBuf[0]),\(pBuf[1]),\(pBuf[2]))")
+
+        // Normal green foliage (R=0.18, G=0.52, B=0.16) must remain unaffected
+        let greenCI = CIImage(color: CIColor(red: 0.18, green: 0.52, blue: 0.16, alpha: 1.0)).cropped(to: rect)
+        let defringedGreen = ImagePipeline.applyHighlightDefringe(greenCI)
+        var gOrig = [Float](repeating: 0, count: 4)
+        var gBuf = [Float](repeating: 0, count: 4)
+        ctx.render(greenCI, toBitmap: &gOrig, rowBytes: 16, bounds: CGRect(x: 4, y: 4, width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+        ctx.render(defringedGreen, toBitmap: &gBuf, rowBytes: 16, bounds: CGRect(x: 4, y: 4, width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+        check(abs(gBuf[0] - gOrig[0]) < 0.002 && abs(gBuf[1] - gOrig[1]) < 0.002 && abs(gBuf[2] - gOrig[2]) < 0.002,
+              "Highlight defringe must preserve green foliage (orig=\(gOrig), after=\(gBuf))")
+        print(String(format: "   Highlight Defringe OK (purple excess: 0.55 -> %.4f, green delta: %.5f)", purpleExcessAfter, abs(gBuf[1] - gOrig[1])))
+    }
+
+    static func verifySmartEnhance() {
+        // 30a. Preset table & intensity scaling
+        let bal = SmartEnhanceStylePreset.balanced.buildSettings(intensity: 1.0)
+        check(abs(bal.subjectPop - 0.50) < 1e-6 && abs(bal.landscapeClarity - 0.20) < 1e-6 &&
+              abs(bal.trueToLifeSkin - 0.25) < 1e-6 && abs(bal.warmGlow - 0.15) < 1e-6 &&
+              abs(bal.vibrance - 0.10) < 1e-6 && abs(bal.contrast - 1.0) < 1e-6,
+              "Balanced preset mismatch")
+        let cin = SmartEnhanceStylePreset.cinematic.buildSettings(intensity: 1.0)
+        check(abs(cin.subjectPop - 0.65) < 1e-6 && abs(cin.vibrance - (-0.18)) < 1e-6 &&
+              abs(cin.contrast - 1.12) < 1e-6 && abs(cin.warmth - (-0.12)) < 1e-6,
+              "Cinematic preset mismatch")
+        let bw = SmartEnhanceStylePreset.bwDrama.buildSettings(intensity: 1.0)
+        check(bw.isMonochrome && abs(bw.vibrance - (-1.0)) < 1e-6 && abs(bw.contrast - 1.22) < 1e-6,
+              "B&W Drama preset mismatch")
+
+        // 30b. Backward-compatible EditParameters decoding without smartEnhance key
+        let legacyJSON = #"{"exposure": 0.25}"#.data(using: .utf8)!
+        let decoded = try! JSONDecoder().decode(EditParameters.self, from: legacyJSON)
+        check(!decoded.smartEnhance.enabled && abs(decoded.exposure - 0.25) < 1e-6,
+              "Legacy EditParameters must decode with smartEnhance.enabled == false")
+
+        // 30c. Stage B DAG: Subject Pop + Warm Glow + B&W Monochrome + MPSImageGuidedFilter
+        let ctx = ImagePipeline.shared.context
+        let rect = CGRect(x: 0, y: 0, width: 64, height: 64)
+        let midGray = CIImage(color: CIColor(red: 0.5, green: 0.5, blue: 0.5, alpha: 1.0)).cropped(to: rect)
+        let leftWhite = CIImage(color: .white).cropped(to: CGRect(x: 0, y: 0, width: 32, height: 64))
+        let rightBlack = CIImage(color: .black).cropped(to: CGRect(x: 32, y: 0, width: 32, height: 64))
+        let splitMask = leftWhite.composited(over: rightBlack).cropped(to: rect)
+        let analysis = SmartEnhanceAnalysis(autoLevelDegrees: 0, depthMap: splitMask, subjectMask: splitMask, skinMask: splitMask, faceCount: 1)
+
+        var popSettings = SmartEnhanceSettings(enabled: true, autoLevelEnabled: false, subjectPop: 1.0, landscapeClarity: 0, trueToLifeSkin: 0, warmGlow: 0, vibrance: 0)
+        let popOut = SmartEnhanceEngine.shared.apply(to: midGray, settings: popSettings, analysis: analysis)
+        var subjPx = [Float](repeating: 0, count: 4)
+        var bgPx = [Float](repeating: 0, count: 4)
+        ctx.render(popOut, toBitmap: &subjPx, rowBytes: 16, bounds: CGRect(x: 8, y: 32, width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+        ctx.render(popOut, toBitmap: &bgPx, rowBytes: 16, bounds: CGRect(x: 48, y: 32, width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+        check(subjPx[0] > bgPx[0] + 0.04,
+              "Subject Pop must brighten subject (\(subjPx[0])) vs background (\(bgPx[0]))")
+
+        // Warm Glow midtone curve preserves endpoints & warms midtone (R > G > B)
+        popSettings = SmartEnhanceSettings(enabled: true, autoLevelEnabled: false, subjectPop: 0, landscapeClarity: 0, trueToLifeSkin: 0, warmGlow: 1.0, vibrance: 0)
+        let warmOut = SmartEnhanceEngine.shared.apply(to: midGray, settings: popSettings, analysis: analysis)
+        var warmPx = [Float](repeating: 0, count: 4)
+        ctx.render(warmOut, toBitmap: &warmPx, rowBytes: 16, bounds: CGRect(x: 8, y: 32, width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+        check(warmPx[0] > warmPx[1] && warmPx[1] > warmPx[2],
+              "Warm Glow must warm midtone skin (R=\(warmPx[0]), G=\(warmPx[1]), B=\(warmPx[2]))")
+
+        // B&W Drama monochrome
+        let colored = CIImage(color: CIColor(red: 0.7, green: 0.3, blue: 0.2, alpha: 1.0)).cropped(to: rect)
+        let bwOut = SmartEnhanceEngine.shared.apply(to: colored, settings: bw, analysis: nil)
+        var bwPx = [Float](repeating: 0, count: 4)
+        ctx.render(bwOut, toBitmap: &bwPx, rowBytes: 16, bounds: CGRect(x: 8, y: 32, width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+        check(abs(bwPx[0] - bwPx[1]) < 0.002 && abs(bwPx[1] - bwPx[2]) < 0.002,
+              "bwDrama must output pure monochrome (rgb=\(bwPx[0]),\(bwPx[1]),\(bwPx[2]))")
+
+        // MPSImageGuidedFilter skin refinement on Metal GPU
+        let refined = SmartEnhanceEngine.refineSkinMaskWithGuidedFilter(coarseMask: splitMask, guidanceImage: midGray, context: ctx)
+        var refPx = [Float](repeating: 0, count: 4)
+        ctx.render(refined, toBitmap: &refPx, rowBytes: 16, bounds: CGRect(x: 8, y: 32, width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+        check(refPx[0].isFinite && refPx[0] > 0.5,
+              "MPSImageGuidedFilter must produce finite soft mask (got \(refPx[0]))")
+
+        print("   Smart Enhance OK (6 presets, Anti-Sticker Subject Pop, Warm Glow, B&W & MPSImageGuidedFilter)")
+    }
+
+    static func verifyMLEnhance() {
+        // 31a. Backward-compatible EditParameters decoding without mlEnhance key
+        let legacyJSON = #"{"exposure": 0.15}"#.data(using: .utf8)!
+        let decoded = try! JSONDecoder().decode(EditParameters.self, from: legacyJSON)
+        check(!decoded.mlEnhance.enabled && abs(decoded.exposure - 0.15) < 1e-6,
+              "Legacy EditParameters must decode with mlEnhance.enabled == false")
+
+        // 31b. Photometric Auto-Recommendation (clean flat image -> denoise == 0, backlit white sky -> skyBoost == 0.08)
+        let ctx = ImagePipeline.shared.context
+        let rect = CGRect(x: 0, y: 0, width: 64, height: 64)
+        let whiteCI = CIImage(color: CIColor(red: 0.96, green: 0.96, blue: 0.96, alpha: 1.0)).cropped(to: rect)
+        let fullMask = CIImage(color: .white).cropped(to: rect)
+        let rec = MLEnhanceEngine.computeAutoRecommendation(
+            sourceCI: whiteCI,
+            skinMask: nil,
+            subjectMask: nil,
+            backgroundMask: nil,
+            skyMask: fullMask,
+            foliageMask: nil,
+            context: ctx
+        )
+        check(abs(rec.denoiseStrength) < 1e-6,
+              "Clean flat image must recommend denoiseStrength == 0.0 (got \(rec.denoiseStrength))")
+        check(abs(rec.skyBoost - 0.08) < 1e-6,
+              "Backlit white sky must protect highlights with skyBoost == 0.08 (got \(rec.skyBoost))")
+
+        // 31c. Stage B 3-stage ISP rendering: P4 highlight protection + P3 sky LUT + Stage 3 sharpen + debug overlay
+        let bgBright = CIImage(color: CIColor(red: 0.95, green: 0.95, blue: 0.95, alpha: 1.0)).cropped(to: rect)
+        let analysis = MLEnhanceAnalysis(
+            p1SkinMask: nil,
+            p2SubjectMask: nil,
+            p4DepthMap: fullMask,
+            p3SkyFinal: fullMask,
+            p4BackgroundMask: fullMask
+        )
+        let settings = MLEnhanceSettings(
+            enabled: true,
+            skyBoost: 0.6,
+            backgroundDim: 0.8,
+            lutStrength: 1.0,
+            denoiseStrength: 0.0,
+            sharpenStrength: 0.3
+        )
+        let out = MLEnhanceEngine.shared.apply(to: bgBright, settings: settings, analysis: analysis, debugOverlay: .none)
+        var px = [Float](repeating: 0, count: 4)
+        ctx.render(out, toBitmap: &px, rowBytes: 16, bounds: CGRect(x: 16, y: 16, width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+        check(px[0].isFinite && px[2].isFinite && px[0] > 0.75,
+              "Stage B must preserve bright highlights and output finite pixels (rgb=\(px[0]),\(px[1]),\(px[2]))")
+
+        let overlayOut = MLEnhanceEngine.shared.apply(to: bgBright, settings: settings, analysis: analysis, debugOverlay: .p3SkyFinal)
+        var oPx = [Float](repeating: 0, count: 4)
+        ctx.render(overlayOut, toBitmap: &oPx, rowBytes: 16, bounds: CGRect(x: 16, y: 16, width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+        check(oPx[2] > oPx[0],
+              "Debug sky overlay must tint sky blue (rgb=\(oPx[0]),\(oPx[1]),\(oPx[2]))")
+
+        // 31d. Debug mask thumbnail rendering & water/arch overlay mapping
+        let fullAnalysis = MLEnhanceAnalysis(
+            p4DepthMap: fullMask,
+            p3SkyFinal: fullMask,
+            p3WaterFinal: fullMask,
+            p3ArchFinal: fullMask,
+            p4BackgroundMask: fullMask
+        )
+        let skyThumb = MLEnhanceEngine.shared.renderDebugThumbnail(for: .p3SkyFinal, analysis: fullAnalysis)
+        check(skyThumb != nil, "renderDebugThumbnail(.p3SkyFinal) must return a non-nil NSImage")
+        check(fullAnalysis.maskImage(for: .p3WaterFinal) != nil && fullAnalysis.maskImage(for: .p3ArchFinal) != nil,
+              "maskImage(for:) must map water & arch masks")
+        let waterOverlay = MLEnhanceEngine.shared.apply(to: bgBright, settings: settings, analysis: fullAnalysis, debugOverlay: .p3WaterFinal)
+        let archOverlay = MLEnhanceEngine.shared.apply(to: bgBright, settings: settings, analysis: fullAnalysis, debugOverlay: .p3ArchFinal)
+        check(waterOverlay.extent.width > 0 && archOverlay.extent.width > 0,
+              "Water and arch debug overlays must render valid extents")
+
+        // 31e. Persistent ML disk cache round-trip & delete cleanup
+        let cacheTestURL = FileManager.default.temporaryDirectory.appendingPathComponent("ml_disk_cache_verify_\(UUID().uuidString).cr3")
+        MLEnhanceEngine.shared.persistAnalysisToDisk(fullAnalysis, for: cacheTestURL)
+        MLEnhanceEngine.shared.invalidate(for: cacheTestURL)
+        let reloaded = MLEnhanceEngine.shared.cachedAnalysis(for: cacheTestURL)
+        check(reloaded != nil && reloaded?.p3SkyFinal != nil && reloaded?.p4BackgroundMask != nil,
+              "ML disk cache must reload persisted analysis & masks after memory eviction")
+        MLEnhanceEngine.shared.deleteDiskCache(for: cacheTestURL)
+        check(MLEnhanceEngine.shared.cachedAnalysis(for: cacheTestURL) == nil,
+              "deleteDiskCache must remove both memory and disk cache")
+
+        // 31f. Inscribed rotation crop geometry math
+        let fracs = RotationCropGeometry.inscribedFractions(aspectRatio: 1.5, rotationDegrees: 15.0)
+        check(fracs.widthFraction > 0.4 && fracs.widthFraction < 1.0 && fracs.heightFraction > 0.4 && fracs.heightFraction < 1.0,
+              "Inscribed rotation crop fractions must be strictly inside (0.4, 1.0), got \(fracs)")
+
+        print("   ML Enhance OK (Codable compat, Auto-Rec skyBoost=\(rec.skyBoost), 3-stage ISP, debug overlay, disk cache & rotation crop)")
     }
 }

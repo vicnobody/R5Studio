@@ -20,49 +20,54 @@ private final class CoreMLDepthModelBox: @unchecked Sendable {
 
     func model(at modelsDirectory: URL) -> MLModel? {
         let fm = FileManager.default
-        let compiledURL = modelsDirectory.appendingPathComponent("DepthAnythingV2Small.mlmodelc", isDirectory: true)
-        let packageURL = modelsDirectory.appendingPathComponent("DepthAnythingV2Small.mlpackage", isDirectory: true)
+        let primaryCompiled = modelsDirectory.appendingPathComponent("DepthAnythingV2Small.mlmodelc", isDirectory: true)
+        let primaryPackage = modelsDirectory.appendingPathComponent("DepthAnythingV2Small.mlpackage", isDirectory: true)
+        let resolvedCompiled = ModelRegistry.resolveModelURL(fileName: "DepthAnythingV2Small.mlmodelc") ?? primaryCompiled
+        let resolvedPackage = ModelRegistry.resolveModelURL(fileName: "DepthAnythingV2Small.mlpackage") ?? primaryPackage
 
-        let targetPath: String?
-        if fm.fileExists(atPath: compiledURL.path) {
-            targetPath = compiledURL.path
-        } else if fm.fileExists(atPath: packageURL.path) {
-            targetPath = packageURL.path
+        let targetURL: URL?
+        if fm.fileExists(atPath: resolvedCompiled.path) {
+            targetURL = resolvedCompiled
+        } else if fm.fileExists(atPath: resolvedPackage.path) {
+            targetURL = resolvedPackage
         } else {
-            targetPath = nil
+            targetURL = nil
         }
 
         lock.lock()
         defer { lock.unlock() }
 
-        guard let targetPath else {
+        guard let targetURL else {
             loadedModel = nil
             loadedPath = nil
             return nil
         }
+        let targetPath = targetURL.path
 
         if let model = loadedModel, loadedPath == targetPath {
             return model
         }
 
         let config = MLModelConfiguration()
-        config.computeUnits = .all
+        config.computeUnits = .cpuAndGPU
 
         if targetPath.hasSuffix(".mlmodelc"),
-           let model = try? MLModel(contentsOf: compiledURL, configuration: config) {
+           let model = try? MLModel(contentsOf: targetURL, configuration: config) {
             loadedModel = model
             loadedPath = targetPath
             return model
         }
 
         if targetPath.hasSuffix(".mlpackage"),
-           let tempCompiled = try? MLModel.compileModel(at: packageURL) {
+           let tempCompiled = try? MLModel.compileModel(at: targetURL) {
+            let compiledURL = primaryCompiled
+            try? fm.createDirectory(at: compiledURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? fm.removeItem(at: compiledURL)
             try? fm.copyItem(at: tempCompiled, to: compiledURL)
             let loadURL = fm.fileExists(atPath: compiledURL.path) ? compiledURL : tempCompiled
             if let model = try? MLModel(contentsOf: loadURL, configuration: config) {
                 loadedModel = model
-                loadedPath = compiledURL.path
+                loadedPath = loadURL.path
                 return model
             }
         }
@@ -267,7 +272,9 @@ public enum DepthBlurEngine {
         var pixelBuffer: CVPixelBuffer?
         let attrs: [CFString: Any] = [
             kCVPixelBufferCGImageCompatibilityKey: true,
-            kCVPixelBufferCGBitmapContextCompatibilityKey: true
+            kCVPixelBufferCGBitmapContextCompatibilityKey: true,
+            kCVPixelBufferMetalCompatibilityKey: true,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any]
         ]
         CVPixelBufferCreate(
             kCFAllocatorDefault,

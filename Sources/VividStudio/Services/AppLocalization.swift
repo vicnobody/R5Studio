@@ -59,6 +59,7 @@ public extension MasterLook {
             return rawValue
         case .english:
             switch self {
+            case .appleNative: return "Apple"
             case .vicStyle: return "Vic Style"
             case .vicNeuralLUT: return "Vic AI 3D LUT"
             case .natural: return "Natural"

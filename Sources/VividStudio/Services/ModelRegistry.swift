@@ -53,6 +53,21 @@ public enum ModelRegistry {
             .appendingPathComponent("Library/Application Support/VividStudio/Models", isDirectory: true)
     }
 
+    public static var legacyModelsDirectory: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/R5Studio/Models", isDirectory: true)
+    }
+
+    /// Resolves an installed model artifact, checking `VividStudio/Models` first and falling back to `R5Studio/Models`.
+    public static func resolveModelURL(fileName: String) -> URL? {
+        let fm = FileManager.default
+        let primary = modelsDirectory.appendingPathComponent(fileName)
+        if fm.fileExists(atPath: primary.path) { return primary }
+        let legacy = legacyModelsDirectory.appendingPathComponent(fileName)
+        if fm.fileExists(atPath: legacy.path) { return legacy }
+        return nil
+    }
+
     public static func model(for id: String) -> AIModelSpec? {
         allModels.first { $0.id == id }
     }

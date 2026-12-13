@@ -754,6 +754,11 @@ public enum AdaptiveStyleEngine {
 
         // Apply look-specific refinement deltas on top of AI baseline (NEW highlight/shadow signs!)
         switch look {
+        case .appleNative:
+            // Deterministic Apple baseline shared 1:1 with import default (preserves detail & geometry)
+            result = EditParameters.appleStylePreset(preservingFrom: currentEdits)
+            return (result, "Apple 風格：曝光 +0.25 EV、對比 +0.10、亮部 +0.15、暗部 -0.18、鮮豔 +0.12（與匯入預設一致）")
+
         case .vicStyle:
             // Vic editorial signature: clean cool-neutral whites, recovered highlights, open shadows, crisp depth
             result.exposure += isRAW ? 0.12 : 0.02

@@ -56,6 +56,8 @@ private final class MetalPhotoQuadPipeline: @unchecked Sendable {
     let pipelineState: MTLRenderPipelineState?
     let mipmappedSamplerState: MTLSamplerState?
     let linearSamplerState: MTLSamplerState?
+    let displayCommandQueue: MTLCommandQueue?
+    let bakeCommandQueue: MTLCommandQueue?
 
     private static let shaderSource = """
     #include <metal_stdlib>
@@ -109,8 +111,12 @@ private final class MetalPhotoQuadPipeline: @unchecked Sendable {
             self.pipelineState = nil
             self.mipmappedSamplerState = nil
             self.linearSamplerState = nil
+            self.displayCommandQueue = nil
+            self.bakeCommandQueue = nil
             return
         }
+        self.displayCommandQueue = device.makeCommandQueue()
+        self.bakeCommandQueue = device.makeCommandQueue()
 
         do {
             let library = try device.makeLibrary(source: Self.shaderSource, options: nil)
@@ -118,6 +124,13 @@ private final class MetalPhotoQuadPipeline: @unchecked Sendable {
             descriptor.vertexFunction = library.makeFunction(name: "photoQuadVertex")
             descriptor.fragmentFunction = library.makeFunction(name: "photoQuadFragment")
             descriptor.colorAttachments[0].pixelFormat = .rgba16Float
+            descriptor.colorAttachments[0].isBlendingEnabled = true
+            descriptor.colorAttachments[0].rgbBlendOperation = .add
+            descriptor.colorAttachments[0].alphaBlendOperation = .add
+            descriptor.colorAttachments[0].sourceRGBBlendFactor = .one
+            descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+            descriptor.colorAttachments[0].sourceAlphaBlendFactor = .one
+            descriptor.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
             self.pipelineState = try device.makeRenderPipelineState(descriptor: descriptor)
         } catch {
             self.pipelineState = nil
@@ -222,6 +235,7 @@ struct MetalPhotoView: NSViewRepresentable {
 
     static func dismantleNSView(_ nsView: MTKView, coordinator: Coordinator) {
         coordinator.unbindRelay()
+        coordinator.releaseGPUResources()
     }
 
     final class Coordinator: NSObject, MTKViewDelegate, @unchecked Sendable {
@@ -265,10 +279,9 @@ struct MetalPhotoView: NSViewRepresentable {
         private static let maxPoolCount: Int = 4
 
         override init() {
-            let dev = ImagePipeline.shared.metalDevice
-            self.device = dev
-            self.displayCommandQueue = dev?.makeCommandQueue()
-            self.bakeCommandQueue = dev?.makeCommandQueue()
+            self.device = ImagePipeline.shared.metalDevice
+            self.displayCommandQueue = MetalPhotoQuadPipeline.shared.displayCommandQueue
+            self.bakeCommandQueue = MetalPhotoQuadPipeline.shared.bakeCommandQueue
             super.init()
         }
 
@@ -295,6 +308,17 @@ struct MetalPhotoView: NSViewRepresentable {
             }
             registeredRelay = nil
             attachedView = nil
+        }
+
+        func releaseGPUResources() {
+            stateLock.lock()
+            bakeGeneration &+= 1
+            pendingBake = nil
+            cachedTexture = nil
+            previousTexture = nil
+            texturePool.removeAll()
+            cachedSourceSize = .zero
+            stateLock.unlock()
         }
 
         @MainActor

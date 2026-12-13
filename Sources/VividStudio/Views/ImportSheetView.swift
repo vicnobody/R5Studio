@@ -1,53 +1,238 @@
 import AppKit
-import ImageIO
 import SwiftUI
 
 private final class ImportThumbnailCache: @unchecked Sendable {
     static let shared = ImportThumbnailCache()
-    private let cache: NSCache<NSURL, NSImage> = {
-        let c = NSCache<NSURL, NSImage>()
-        c.countLimit = 2500
-        return c
-    }()
-    private let prefetchQueue = DispatchQueue(label: "com.r5studio.import.thumb-prefetch", qos: .userInitiated, attributes: .concurrent)
 
-    func prefetchAll(urls: [URL], maxPixelSize: Int = 320) {
-        let missing = urls.filter { cache.object(forKey: $0 as NSURL) == nil }
-        guard !missing.isEmpty else { return }
-        prefetchQueue.async {
-            let workers = min(6, max(2, ProcessInfo.processInfo.activeProcessorCount))
-            DispatchQueue.concurrentPerform(iterations: workers) { workerIdx in
-                var i = workerIdx
-                while i < missing.count {
-                    _ = self.thumbnail(for: missing[i], maxPixelSize: maxPixelSize)
-                    i += workers
-                }
-            }
-        }
+    static let defaultMaxPixelSize: Int = 240
+
+    private final class WaiterBox: @unchecked Sendable {
+        var continuation: CheckedContinuation<NSImage?, Never>?
+        var isFinished: Bool = false
     }
 
-    func thumbnail(for url: URL, maxPixelSize: Int = 320) -> NSImage? {
+    private let cache: NSCache<NSURL, NSImage> = {
+        let c = NSCache<NSURL, NSImage>()
+        c.countLimit = 1200
+        c.totalCostLimit = 96 * 1024 * 1024 // ~96 MB
+        return c
+    }()
+
+    private let lock = NSLock()
+    private let ioQueue = DispatchQueue(
+        label: "com.r5studio.import.thumb-io",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
+    // Bounded 4–6 concurrent I/O workers; reserve 2 slots for high-priority visible cells.
+    private let maxConcurrentIO: Int = min(6, max(4, ProcessInfo.processInfo.activeProcessorCount / 2))
+    private var maxPrefetchIO: Int { max(2, maxConcurrentIO - 2) }
+
+    private var activeCount: Int = 0
+    private var highPriorityQueue: [(url: URL, maxPixelSize: Int)] = []
+    private var queuedHighSet: Set<URL> = []
+    private var lowPriorityQueue: [(url: URL, maxPixelSize: Int, generation: UInt64)] = []
+    private var queuedLowSet: Set<URL> = []
+    private var inFlightSet: Set<URL> = []
+    private var inFlightWaiters: [URL: [(id: UUID, box: WaiterBox)]] = [:]
+    private var prefetchGeneration: UInt64 = 0
+
+    func cachedThumbnail(for url: URL) -> NSImage? {
+        cache.object(forKey: url as NSURL)
+    }
+
+    func cancelPrefetch() {
+        lock.lock()
+        prefetchGeneration &+= 1
+        lowPriorityQueue.removeAll(keepingCapacity: false)
+        queuedLowSet.removeAll(keepingCapacity: false)
+        lock.unlock()
+    }
+
+    func prefetchAll(urls: [URL], maxPixelSize: Int = ImportThumbnailCache.defaultMaxPixelSize) {
+        let cap = min(urls.count, cache.countLimit)
+        guard cap > 0 else {
+            cancelPrefetch()
+            return
+        }
+
+        // Filter out already-cached URLs before acquiring the scheduler lock.
+        var missing: [URL] = []
+        missing.reserveCapacity(min(cap, 256))
+        for url in urls.prefix(cap) {
+            if cache.object(forKey: url as NSURL) == nil {
+                missing.append(url)
+            }
+        }
+
+        lock.lock()
+        prefetchGeneration &+= 1
+        let gen = prefetchGeneration
+        lowPriorityQueue.removeAll(keepingCapacity: true)
+        queuedLowSet.removeAll(keepingCapacity: true)
+
+        for url in missing {
+            if !inFlightSet.contains(url) && !queuedHighSet.contains(url) && queuedLowSet.insert(url).inserted {
+                lowPriorityQueue.append((url: url, maxPixelSize: maxPixelSize, generation: gen))
+            }
+        }
+        drainLocked()
+        lock.unlock()
+    }
+
+    func thumbnail(for url: URL, maxPixelSize: Int = ImportThumbnailCache.defaultMaxPixelSize) async -> NSImage? {
         let key = url as NSURL
         if let cached = cache.object(forKey: key) {
             return cached
         }
-        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
-            return nil
+
+        let waiterID = UUID()
+        let box = WaiterBox()
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<NSImage?, Never>) in
+                lock.lock()
+                if box.isFinished {
+                    lock.unlock()
+                    continuation.resume(returning: nil)
+                    return
+                }
+                if let cached = cache.object(forKey: key) {
+                    box.isFinished = true
+                    lock.unlock()
+                    continuation.resume(returning: cached)
+                    return
+                }
+
+                box.continuation = continuation
+                inFlightWaiters[url, default: []].append((id: waiterID, box: box))
+
+                if !inFlightSet.contains(url) && !queuedHighSet.contains(url) {
+                    // Promote out of low-priority prefetch queue if present.
+                    if queuedLowSet.remove(url) != nil {
+                        lowPriorityQueue.removeAll { $0.url == url }
+                    }
+                    queuedHighSet.insert(url)
+                    highPriorityQueue.append((url: url, maxPixelSize: maxPixelSize))
+                }
+                drainLocked()
+                lock.unlock()
+            }
+        } onCancel: {
+            lock.lock()
+            if box.isFinished {
+                lock.unlock()
+                return
+            }
+            box.isFinished = true
+            let cont = box.continuation
+            box.continuation = nil
+
+            if var list = inFlightWaiters[url] {
+                list.removeAll { $0.id == waiterID }
+                if list.isEmpty {
+                    inFlightWaiters.removeValue(forKey: url)
+                    // If not yet started on disk, drop from high-priority queue so scrolled-past cells skip I/O.
+                    if queuedHighSet.remove(url) != nil {
+                        highPriorityQueue.removeAll { $0.url == url }
+                    }
+                } else {
+                    inFlightWaiters[url] = list
+                }
+            }
+            lock.unlock()
+            cont?.resume(returning: nil)
         }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: false,
-            kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCache: false
-        ]
-        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-            return nil
+    }
+
+    private func drainLocked() {
+        while activeCount < maxConcurrentIO {
+            let nextWork: (url: URL, maxPixelSize: Int, generation: UInt64?)?
+            if !highPriorityQueue.isEmpty {
+                let item = highPriorityQueue.removeFirst()
+                queuedHighSet.remove(item.url)
+                nextWork = (item.url, item.maxPixelSize, nil)
+            } else if activeCount < maxPrefetchIO, !lowPriorityQueue.isEmpty {
+                let item = lowPriorityQueue.removeFirst()
+                queuedLowSet.remove(item.url)
+                if item.generation != prefetchGeneration {
+                    continue
+                }
+                nextWork = (item.url, item.maxPixelSize, item.generation)
+            } else {
+                nextWork = nil
+            }
+
+            guard let work = nextWork else { break }
+            if inFlightSet.contains(work.url) {
+                continue
+            }
+
+            inFlightSet.insert(work.url)
+            activeCount += 1
+
+            let url = work.url
+            let maxPixelSize = work.maxPixelSize
+            let generation = work.generation
+            ioQueue.async { [weak self] in
+                guard let self else { return }
+
+                let image: NSImage?
+                if let cached = self.cache.object(forKey: url as NSURL) {
+                    image = cached
+                } else if let generation, !self.shouldRunPrefetch(generation: generation, for: url) {
+                    image = nil
+                } else {
+                    let loaded = PhotoImporter.loadFastPreviewThumbnail(from: url, maxPixelSize: maxPixelSize)
+                    if let loaded {
+                        self.cache.setObject(loaded, forKey: url as NSURL, cost: Self.byteCost(for: loaded))
+                    }
+                    image = loaded
+                }
+
+                self.finishWork(for: url, image: image)
+            }
         }
-        let image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-        cache.setObject(image, forKey: key)
-        return image
+    }
+
+    private func shouldRunPrefetch(generation: UInt64, for url: URL) -> Bool {
+        lock.lock()
+        let shouldRun = (prefetchGeneration == generation) || !(inFlightWaiters[url]?.isEmpty ?? true)
+        lock.unlock()
+        return shouldRun
+    }
+
+    private func finishWork(for url: URL, image: NSImage?) {
+        lock.lock()
+        activeCount = max(0, activeCount - 1)
+        inFlightSet.remove(url)
+
+        var continuations: [CheckedContinuation<NSImage?, Never>] = []
+        if let waiters = inFlightWaiters.removeValue(forKey: url) {
+            continuations.reserveCapacity(waiters.count)
+            for entry in waiters where !entry.box.isFinished {
+                entry.box.isFinished = true
+                if let cont = entry.box.continuation {
+                    entry.box.continuation = nil
+                    continuations.append(cont)
+                }
+            }
+        }
+
+        drainLocked()
+        lock.unlock()
+
+        for cont in continuations {
+            cont.resume(returning: image)
+        }
+    }
+
+    private static func byteCost(for image: NSImage) -> Int {
+        if let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            return max(1, cg.bytesPerRow * cg.height)
+        }
+        return max(1, Int(image.size.width * image.size.height) * 4)
     }
 }
 
@@ -57,11 +242,13 @@ struct ImportSheetView: View {
 
     @State private var skipExisting: Bool = true
     @State private var hideExisting: Bool = false
-    @State private var autoApplyVicStyle: Bool = false
+    @State private var autoApplyAppleStyle: Bool = true
+    @State private var autoApplyGeometry: Bool = true
     @State private var extensionFilter: ImportExtensionFilter = .cr3Only
+    @State private var lastClickedVisiblePos: Int? = nil
 
     private let columns = [
-        GridItem(.adaptive(minimum: 148, maximum: 170), spacing: 12)
+        GridItem(.adaptive(minimum: 112, maximum: 122), spacing: 8)
     ]
 
     private var visibleIndices: [Int] {
@@ -138,6 +325,7 @@ struct ImportSheetView: View {
                 .disabled(viewModel.isScanningImport)
 
                 Button("重新偵測") {
+                    ImportThumbnailCache.shared.cancelPrefetch()
                     viewModel.rescanImport(extensionFilter: extensionFilter)
                 }
                 .controlSize(.small)
@@ -162,7 +350,10 @@ struct ImportSheetView: View {
                 Toggle("隱藏已存在", isOn: $hideExisting)
                     .controlSize(.small)
 
-                Toggle("匯入時自動套用 Vic 風格（依場景自動調整）", isOn: $autoApplyVicStyle)
+                Toggle("匯入時自動套用 Apple 風格", isOn: $autoApplyAppleStyle)
+                    .controlSize(.small)
+
+                Toggle("自動空間校正", isOn: $autoApplyGeometry)
                     .controlSize(.small)
 
                 Spacer()
@@ -214,15 +405,34 @@ struct ImportSheetView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
-                    LazyVGrid(columns: columns, spacing: 12) {
-                        ForEach(visibleIndices, id: \.self) { idx in
+                    let vis = visibleIndices
+                    LazyVGrid(columns: columns, spacing: 8) {
+                        ForEach(Array(vis.enumerated()), id: \.element) { pos, idx in
                             ImportCandidateCell(
                                 candidate: $viewModel.importCandidates[idx],
-                                skipExisting: skipExisting
+                                skipExisting: skipExisting,
+                                onSelectTap: { isShift in
+                                    let current = viewModel.importCandidates[idx]
+                                    if current.alreadyExists && skipExisting { return }
+                                    if isShift, let anchor = lastClickedVisiblePos {
+                                        let lo = min(anchor, pos)
+                                        let hi = max(anchor, pos)
+                                        let targetState = !current.isSelected
+                                        for p in lo...hi where vis.indices.contains(p) {
+                                            let targetIdx = vis[p]
+                                            if !(viewModel.importCandidates[targetIdx].alreadyExists && skipExisting) {
+                                                viewModel.importCandidates[targetIdx].isSelected = targetState
+                                            }
+                                        }
+                                    } else {
+                                        viewModel.importCandidates[idx].isSelected.toggle()
+                                    }
+                                    lastClickedVisiblePos = pos
+                                }
                             )
                         }
                     }
-                    .padding(16)
+                    .padding(14)
                 }
             }
 
@@ -247,7 +457,11 @@ struct ImportSheetView: View {
                 .keyboardShortcut(.cancelAction)
 
                 Button("匯入 (\(selectedCount))") {
-                    viewModel.executeSelectedImport(skipExisting: skipExisting, autoApplyVicStyle: autoApplyVicStyle)
+                    viewModel.executeSelectedImport(
+                        skipExisting: skipExisting,
+                        autoApplyAppleStyle: autoApplyAppleStyle,
+                        autoApplyGeometry: autoApplyGeometry
+                    )
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(selectedCount == 0 || viewModel.isScanningImport)
@@ -255,40 +469,65 @@ struct ImportSheetView: View {
             }
             .padding(16)
         }
-        .frame(width: 780, height: 560)
+        .frame(minWidth: 960, idealWidth: 1240, maxWidth: .infinity, minHeight: 640, idealHeight: 820, maxHeight: .infinity)
+        .background(ResizableSheetWindowAccessor())
         .onAppear {
             if viewModel.importExtensionFilter != extensionFilter {
+                ImportThumbnailCache.shared.cancelPrefetch()
                 viewModel.rescanImport(extensionFilter: extensionFilter)
             } else if !viewModel.importCandidates.isEmpty {
-                ImportThumbnailCache.shared.prefetchAll(urls: viewModel.importCandidates.map(\.sourceURL))
+                prefetchVisibleCandidates()
             }
+        }
+        .onDisappear {
+            ImportThumbnailCache.shared.cancelPrefetch()
         }
         .onChange(of: extensionFilter) { _, newValue in
+            ImportThumbnailCache.shared.cancelPrefetch()
             viewModel.rescanImport(extensionFilter: newValue)
         }
-        .onChange(of: viewModel.importCandidates.count) { _, _ in
-            if !viewModel.importCandidates.isEmpty {
-                ImportThumbnailCache.shared.prefetchAll(urls: viewModel.importCandidates.map(\.sourceURL))
+        .onChange(of: viewModel.isScanningImport) { _, isScanning in
+            if isScanning {
+                ImportThumbnailCache.shared.cancelPrefetch()
+            } else if !viewModel.importCandidates.isEmpty {
+                prefetchVisibleCandidates()
             }
         }
+        .onChange(of: hideExisting) { _, _ in
+            if !viewModel.isScanningImport && !viewModel.importCandidates.isEmpty {
+                prefetchVisibleCandidates()
+            }
+        }
+        .onChange(of: viewModel.importCandidates.count) { _, _ in
+            if !viewModel.isScanningImport && !viewModel.importCandidates.isEmpty {
+                prefetchVisibleCandidates()
+            }
+        }
+    }
+
+    private func prefetchVisibleCandidates() {
+        let urls = visibleIndices.map { viewModel.importCandidates[$0].sourceURL }
+        ImportThumbnailCache.shared.prefetchAll(urls: urls, maxPixelSize: ImportThumbnailCache.defaultMaxPixelSize)
     }
 }
 
 struct ImportCandidateCell: View {
     @Binding var candidate: ImportCandidate
     let skipExisting: Bool
+    var onSelectTap: ((Bool) -> Void)? = nil
 
     @State private var thumbnail: NSImage?
     @State private var didLoadThumbnail: Bool = false
 
     var body: some View {
         let isDimmed = candidate.alreadyExists && skipExisting
+        let displayThumbnail = thumbnail ?? ImportThumbnailCache.shared.cachedThumbnail(for: candidate.sourceURL)
 
         VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .topLeading) {
                 Group {
-                    if let thumbnail {
-                        Image(nsImage: thumbnail)
+                    if let displayThumbnail {
+                        Image(nsImage: displayThumbnail)
                             .resizable()
                             .scaledToFill()
                     } else if didLoadThumbnail {
@@ -300,13 +539,14 @@ struct ImportCandidateCell: View {
                             }
                     } else {
                         Rectangle()
-                            .fill(Color.gray.opacity(0.2))
+                            .fill(Color.gray.opacity(0.16))
                             .overlay {
-                                ProgressView().controlSize(.small)
+                                Image(systemName: "photo")
+                                    .foregroundStyle(.tertiary)
                             }
                     }
                 }
-                .frame(width: 148, height: 100)
+                .frame(width: 112, height: 76)
                 .clipped()
                 .opacity(isDimmed ? 0.45 : 1.0)
 
@@ -354,17 +594,59 @@ struct ImportCandidateCell: View {
         }
         .contentShape(Rectangle())
         .onTapGesture {
-            if !(candidate.alreadyExists && skipExisting) {
+            let isShift = NSEvent.modifierFlags.contains(.shift)
+            if let onSelectTap {
+                onSelectTap(isShift)
+            } else if !(candidate.alreadyExists && skipExisting) {
                 candidate.isSelected.toggle()
             }
         }
         .task(id: candidate.sourceURL) {
             let url = candidate.sourceURL
-            let img = await Task.detached(priority: .userInitiated) {
-                ImportThumbnailCache.shared.thumbnail(for: url, maxPixelSize: 320)
-            }.value
+            if let cached = ImportThumbnailCache.shared.cachedThumbnail(for: url) {
+                if self.thumbnail !== cached {
+                    self.thumbnail = cached
+                }
+                if !self.didLoadThumbnail {
+                    self.didLoadThumbnail = true
+                }
+                return
+            }
+            if self.thumbnail != nil {
+                self.thumbnail = nil
+            }
+            if self.didLoadThumbnail {
+                self.didLoadThumbnail = false
+            }
+            let img = await ImportThumbnailCache.shared.thumbnail(
+                for: url,
+                maxPixelSize: ImportThumbnailCache.defaultMaxPixelSize
+            )
+            guard !Task.isCancelled else { return }
             self.thumbnail = img
             self.didLoadThumbnail = true
+        }
+    }
+}
+
+/// Enables native macOS window resizing on SwiftUI `.sheet` presentations.
+struct ResizableSheetWindowAccessor: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async {
+            if let window = view.window {
+                window.styleMask.insert(.resizable)
+                window.minSize = NSSize(width: 880, height: 600)
+            }
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            if let window = nsView.window {
+                window.styleMask.insert(.resizable)
+            }
         }
     }
 }

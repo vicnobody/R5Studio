@@ -95,6 +95,21 @@ public final class ImagePipeline: @unchecked Sendable {
     private let colorMatchStatsLock = NSLock()
     private var colorMatchSourceStatsCache: [String: ColorMatchStats] = [:]
 
+    private struct RGBCurveCacheKey: Equatable {
+        let dimension: Int
+        let master: [CurvePoint]
+        let red: [CurvePoint]
+        let green: [CurvePoint]
+        let blue: [CurvePoint]
+    }
+    private let curveCubeCacheLock = NSLock()
+    private var curveCubeCache: [(key: RGBCurveCacheKey, data: Data)] = []
+    private static let maxCurveCubeCacheEntries = 16
+
+    private let superResModelLock = NSLock()
+    private var cachedSuperResModel: MLModel?
+    private var cachedSuperResModelPath: String?
+
     private let proxyCacheLock = NSLock()
     private var _proxyCacheDirectory: URL?
     private var inFlightProxyWrites: Set<String> = []
@@ -162,6 +177,9 @@ public final class ImagePipeline: @unchecked Sendable {
         colorMatchStatsLock.lock()
         colorMatchSourceStatsCache.removeAll()
         colorMatchStatsLock.unlock()
+        curveCubeCacheLock.lock()
+        curveCubeCache.removeAll()
+        curveCubeCacheLock.unlock()
     }
 
     public func prefetchBase(
@@ -224,7 +242,10 @@ public final class ImagePipeline: @unchecked Sendable {
         hdrEnabled: Bool = true,
         lensModel: String? = nil,
         focalLength: Double? = nil,
-        maskDirectory: URL? = nil
+        maskDirectory: URL? = nil,
+        smartEnhanceOverlay: SmartEnhanceOverlayMode = .none,
+        mlEnhanceOverlay: MLEnhanceDebugOverlay = .none,
+        preserveUncroppedRotation: Bool = false
     ) -> CIImage? {
         renderCIImage(
             from: url,
@@ -233,11 +254,14 @@ public final class ImagePipeline: @unchecked Sendable {
             hdrEnabled: hdrEnabled,
             lensModel: lensModel,
             focalLength: focalLength,
-            maskDirectory: maskDirectory
+            maskDirectory: maskDirectory,
+            smartEnhanceOverlay: smartEnhanceOverlay,
+            mlEnhanceOverlay: mlEnhanceOverlay,
+            preserveUncroppedRotation: preserveUncroppedRotation
         )
     }
 
-    private static func isRawURL(_ url: URL) -> Bool {
+    public static func isRawURL(_ url: URL) -> Bool {
         let ext = url.pathExtension.lowercased()
         return ["cr3", "cr2", "dng", "nef", "arw", "raf"].contains(ext)
     }
@@ -248,9 +272,11 @@ public final class ImagePipeline: @unchecked Sendable {
         from url: URL,
         maxLongEdge: Int?,
         hdrEnabled: Bool,
-        lensCorrectionEnabled: Bool
+        lensCorrectionEnabled: Bool,
+        rawBoostAmount: Float = 1.0
     ) -> CIImage? {
-        let cacheKey = "\(url.path)|\(maxLongEdge ?? 0)|\(hdrEnabled)|\(lensCorrectionEnabled)" as NSString
+        let boostKey = Int((rawBoostAmount * 100).rounded())
+        let cacheKey = "\(url.path)|\(maxLongEdge ?? 0)|\(hdrEnabled)|\(lensCorrectionEnabled)|b\(boostKey)" as NSString
         if let cached = baseCache.object(forKey: cacheKey) {
             return cached
         }
@@ -260,7 +286,7 @@ public final class ImagePipeline: @unchecked Sendable {
         if let requestedEdge = maxLongEdge {
             let candidateEdges = [2560, 4096, 0].filter { $0 == 0 || $0 > requestedEdge }
             for largerEdge in candidateEdges {
-                let largerKey = "\(url.path)|\(largerEdge)|\(hdrEnabled)|\(lensCorrectionEnabled)" as NSString
+                let largerKey = "\(url.path)|\(largerEdge)|\(hdrEnabled)|\(lensCorrectionEnabled)|b\(boostKey)" as NSString
                 if let largerCached = baseCache.object(forKey: largerKey) {
                     let downsampled = scaleImage(largerCached, maxLongEdge: requestedEdge)
                         .insertingIntermediate(cache: true)
@@ -277,7 +303,8 @@ public final class ImagePipeline: @unchecked Sendable {
                 url: url,
                 maxLongEdge: edge,
                 hdrEnabled: hdrEnabled,
-                lensCorrectionEnabled: lensCorrectionEnabled
+                lensCorrectionEnabled: lensCorrectionEnabled,
+                rawBoostKey: boostKey
             )
         }()
 
@@ -295,8 +322,15 @@ public final class ImagePipeline: @unchecked Sendable {
         if isRaw, let rawFilter = CIRAWFilter(imageURL: url) {
             // Enable native optical lens & chromatic aberration correction when supported (matches Apple Preview / LR)
             if rawFilter.isLensCorrectionSupported {
-                rawFilter.isLensCorrectionEnabled = true
+                rawFilter.isLensCorrectionEnabled = lensCorrectionEnabled
             }
+            if rawFilter.isColorNoiseReductionSupported {
+                rawFilter.colorNoiseReductionAmount = max(rawFilter.colorNoiseReductionAmount, 0.65)
+            }
+            if rawFilter.isMoireReductionSupported {
+                rawFilter.moireReductionAmount = max(rawFilter.moireReductionAmount, 0.35)
+            }
+            rawFilter.boostAmount = max(0.0, min(1.0, rawBoostAmount))
             rawFilter.extendedDynamicRangeAmount = hdrEnabled ? 1.5 : 0.0
             rawFilter.exposure = 0.0
 
@@ -307,7 +341,7 @@ public final class ImagePipeline: @unchecked Sendable {
                     rawFilter.scaleFactor = Float(CGFloat(maxEdge) / nativeLong)
                 }
             }
-            decoded = rawFilter.outputImage
+            decoded = rawFilter.outputImage.map { Self.applyHighlightDefringe($0) }
         } else {
             let loadOptions: [CIImageOption: Any] = [
                 .applyOrientationProperty: true,
@@ -351,28 +385,33 @@ public final class ImagePipeline: @unchecked Sendable {
         url: URL,
         maxLongEdge: Int,
         hdrEnabled: Bool,
-        lensCorrectionEnabled: Bool
+        lensCorrectionEnabled: Bool,
+        rawBoostKey: Int = 100
     ) -> String {
         let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
         let modTimestamp = vals?.contentModificationDate?.timeIntervalSince1970 ?? 0
         let fileSize = vals?.fileSize ?? 0
-        let rawKey = "\(url.path)|\(modTimestamp)|\(fileSize)|\(maxLongEdge)|\(hdrEnabled)|\(lensCorrectionEnabled)"
+        let rawKey = "\(url.path)|\(modTimestamp)|\(fileSize)|\(maxLongEdge)|\(hdrEnabled)|\(lensCorrectionEnabled)|b\(rawBoostKey)|v2_defringe"
         let digest = SHA256.hash(data: Data(rawKey.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
     private func loadDiskProxy(key: String, in directory: URL, hdrEnabled: Bool) -> CIImage? {
         let fileURL = directory.appendingPathComponent("\(key).r5proxy")
-        guard FileManager.default.fileExists(atPath: fileURL.path),
-              let fileData = try? Data(contentsOf: fileURL),
-              fileData.count > Self.r5ProxyHeaderSize else {
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
+            return nil
+        }
+        defer { try? handle.close() }
+
+        guard let headerData = try? handle.read(upToCount: Self.r5ProxyHeaderSize),
+              headerData.count == Self.r5ProxyHeaderSize else {
             return nil
         }
 
-        let magic = readUInt32LE(from: fileData, offset: 0)
-        let width = Int(readUInt32LE(from: fileData, offset: 4))
-        let height = Int(readUInt32LE(from: fileData, offset: 8))
-        let hdrFlag = readUInt32LE(from: fileData, offset: 12)
+        let magic = readUInt32LE(from: headerData, offset: 0)
+        let width = Int(readUInt32LE(from: headerData, offset: 4))
+        let height = Int(readUInt32LE(from: headerData, offset: 8))
+        let hdrFlag = readUInt32LE(from: headerData, offset: 12)
 
         guard magic == Self.r5ProxyMagic,
               width > 0,
@@ -384,11 +423,14 @@ public final class ImagePipeline: @unchecked Sendable {
         let bytesPerRow = width * 8
         let expectedPixelBytes = bytesPerRow * height
         guard expectedPixelBytes > 0,
-              fileData.count == Self.r5ProxyHeaderSize + expectedPixelBytes else {
+              expectedPixelBytes <= Self.maxSingleProxyBytes,
+              let fileSize = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+              fileSize == Self.r5ProxyHeaderSize + expectedPixelBytes,
+              let pixelData = try? handle.read(upToCount: expectedPixelBytes),
+              pixelData.count == expectedPixelBytes else {
             return nil
         }
 
-        let pixelData = fileData.subdata(in: Self.r5ProxyHeaderSize..<(Self.r5ProxyHeaderSize + expectedPixelBytes))
         let image = CIImage(
             bitmapData: pixelData,
             bytesPerRow: bytesPerRow,
@@ -509,16 +551,22 @@ public final class ImagePipeline: @unchecked Sendable {
         hdrEnabled: Bool = true,
         lensModel: String? = nil,
         focalLength: Double? = nil,
-        maskDirectory: URL? = nil
+        maskDirectory: URL? = nil,
+        smartEnhanceOverlay: SmartEnhanceOverlayMode = .none,
+        mlEnhanceOverlay: MLEnhanceDebugOverlay = .none,
+        preserveUncroppedRotation: Bool = false
     ) -> CIImage? {
+        let rawBoost: Float = (edits.selectedLook == nil && !edits.smartEnhance.enabled && !edits.mlEnhance.enabled) ? 0.0 : 1.0
         guard var current = loadBaseCIImage(
             from: url,
             maxLongEdge: maxLongEdge,
             hdrEnabled: hdrEnabled,
-            lensCorrectionEnabled: edits.lensCorrectionEnabled
+            lensCorrectionEnabled: edits.lensCorrectionEnabled,
+            rawBoostAmount: rawBoost
         ) else {
             return nil
         }
+        let unstyledBase = current
 
         let aiCachePrefix = "\(url.path)|\(maxLongEdge ?? 0)"
 
@@ -648,6 +696,11 @@ public final class ImagePipeline: @unchecked Sendable {
             if let out = hue.outputImage { current = out }
         }
 
+        // 8b2. 8-Band HSL Color Mixer (LR-style per-color Hue / Saturation / Luminance)
+        if !edits.colorMixer.isEmpty {
+            current = Self.applyColorMixer(to: current, mixer: edits.colorMixer)
+        }
+
         // 8c. AI Depth Lens Blur / Bokeh (before sharpening & geometry)
         if edits.lensBlur.enabled && edits.lensBlur.blurAmount > 0.005,
            let depthMap = DepthBlurEngine.estimateDepthMap(for: current, context: context, cacheKey: url.path) {
@@ -696,7 +749,7 @@ public final class ImagePipeline: @unchecked Sendable {
         }
 
         // 10. Lens Vignette & Automatic Profile Compensation (for non-RAW images when enabled)
-        let autoProfile: MatchedLensProfile? = (!Self.isRawURL(url) && edits.lensCorrectionEnabled)
+        let autoProfile: MatchedLensProfile? = edits.lensCorrectionEnabled
             ? LensProfileEngine.matchProfile(lensModel: lensModel, focalLength: focalLength)
             : nil
         let totalVignette = max(-1.0, min(1.0, edits.lensVignette + (autoProfile?.vignetteCorrection ?? 0.0)))
@@ -708,11 +761,48 @@ public final class ImagePipeline: @unchecked Sendable {
             if let out = vig.outputImage { current = out }
         }
 
+        // 10.5 Style Intensity Blending (0% = unstyled base, 100% = full styled look) — pure GPU 60fps
+        if edits.selectedLook != nil && edits.styleIntensity < 0.999 {
+            let t = Float(max(0.0, min(1.0, edits.styleIntensity)))
+            if t <= 0.001 {
+                current = unstyledBase
+            } else {
+                let dissolve = CIFilter.dissolveTransition()
+                dissolve.inputImage = unstyledBase
+                dissolve.targetImage = current
+                dissolve.time = t
+                if let blended = dissolve.outputImage?.cropped(to: current.extent) {
+                    current = blended
+                }
+            }
+        }
+
+        // 10.6 Smart Enhance (Stage B 60fps GPU semantic color/tone DAG)
+        if edits.smartEnhance.enabled {
+            let analysis = SmartEnhanceEngine.shared.cachedAnalysis(for: url)
+            current = SmartEnhanceEngine.shared.apply(
+                to: current,
+                settings: edits.smartEnhance,
+                analysis: analysis,
+                overlayMode: smartEnhanceOverlay
+            )
+        } else if edits.mlEnhance.enabled {
+            // 10.7 ML Enhance (mutually exclusive parallel branch: Stage 1 Denoise -> Stage 2 Semantic LUTs -> Stage 3 Sharpen)
+            let analysis = MLEnhanceEngine.shared.cachedAnalysis(for: url)
+            current = MLEnhanceEngine.shared.apply(
+                to: current,
+                settings: edits.mlEnhance,
+                analysis: analysis,
+                debugOverlay: mlEnhanceOverlay
+            )
+        }
+
         // 11. Geometry: Radial Lens Distortion, Quarter Turns, Free Rotation, Perspective, Crop
         current = applyGeometry(
             to: current,
             edits: edits,
-            autoDistortion: autoProfile?.distortionCorrection ?? 0.0
+            autoDistortion: autoProfile?.distortionCorrection ?? 0.0,
+            preserveUncroppedRotation: preserveUncroppedRotation
         )
 
         return current
@@ -958,6 +1048,26 @@ public final class ImagePipeline: @unchecked Sendable {
         return (fix.outputImage ?? sum).cropped(to: extent)
     }
 
+    private static let hdrRecombineKernel: CIColorKernel? = {
+        let source = """
+        kernel vec4 recombineHDRExcess(__sample preTone, __sample gradedLinear, float excessScale, float maxExcess, float desaturateExcess) {
+            vec3 hdrExcess = max(preTone.rgb - vec3(1.0), vec3(0.0));
+            if (desaturateExcess > 0.5) {
+                float luma = dot(hdrExcess, vec3(0.2126, 0.7152, 0.0722));
+                hdrExcess = vec3(luma);
+            }
+            vec3 deficit = clamp(vec3(1.0) - gradedLinear.rgb, vec3(0.0), vec3(1.0));
+            vec3 blend = clamp(hdrExcess * 8.0, vec3(0.0), vec3(1.0));
+            vec3 lifted = gradedLinear.rgb + deficit * blend;
+            vec3 scaledExcess = hdrExcess * excessScale;
+            vec3 existingExcess = max(lifted - vec3(1.0), vec3(0.0));
+            vec3 missingExcess = clamp(scaledExcess - existingExcess, vec3(0.0), vec3(maxExcess));
+            return vec4(lifted + missingExcess, 1.0);
+        }
+        """
+        return CIColorKernel(source: source)
+    }()
+
     private func recombineLinearHDRExcess(
         preTone: CIImage,
         into gradedLinear: CIImage,
@@ -976,6 +1086,22 @@ public final class ImagePipeline: @unchecked Sendable {
         let excessScale = CGFloat(highlightScale * headroomGain)
         let maxExcess = CGFloat(max(0.25, pow(2.0, clampedHeadroom) - 1.0))
 
+        // Fast single-pass fused GPU kernel (replaces 14 separate Core Image filter nodes per HDR frame)
+        if let kernel = Self.hdrRecombineKernel,
+           let out = kernel.apply(
+               extent: extent,
+               arguments: [
+                   preTone,
+                   gradedLinear,
+                   Float(excessScale),
+                   Float(maxExcess),
+                   Float(edits.saturation <= -0.99 ? 1.0 : 0.0)
+               ]
+           ) {
+            return out.cropped(to: extent)
+        }
+
+        // Fallback: multi-filter Core Image path
         // Note: CIColorMatrix unpremultiplies input and re-premultiplies output by out.a,
         // so every intermediate keeps alpha == 1.0 to avoid zeroing or scaling RGB.
         var hdrExcess = extractLinearHDRExcess(from: preTone)
@@ -1114,6 +1240,25 @@ public final class ImagePipeline: @unchecked Sendable {
         blue: [CurvePoint],
         dimension: Int
     ) -> Data? {
+        let cacheKey = RGBCurveCacheKey(
+            dimension: dimension,
+            master: master,
+            red: red,
+            green: green,
+            blue: blue
+        )
+        curveCubeCacheLock.lock()
+        if let hitIdx = curveCubeCache.firstIndex(where: { $0.key == cacheKey }) {
+            let entry = curveCubeCache[hitIdx]
+            if hitIdx != curveCubeCache.count - 1 {
+                curveCubeCache.remove(at: hitIdx)
+                curveCubeCache.append(entry)
+            }
+            curveCubeCacheLock.unlock()
+            return entry.data
+        }
+        curveCubeCacheLock.unlock()
+
         var data = [Float](repeating: 0, count: dimension * dimension * dimension * 4)
         let denom = Double(dimension - 1)
 
@@ -1140,7 +1285,18 @@ public final class ImagePipeline: @unchecked Sendable {
                 }
             }
         }
-        return data.withUnsafeBytes { Data($0) }
+        let cubeData = data.withUnsafeBytes { Data($0) }
+
+        curveCubeCacheLock.lock()
+        if !curveCubeCache.contains(where: { $0.key == cacheKey }) {
+            if curveCubeCache.count >= Self.maxCurveCubeCacheEntries {
+                curveCubeCache.removeFirst()
+            }
+            curveCubeCache.append((cacheKey, cubeData))
+        }
+        curveCubeCacheLock.unlock()
+
+        return cubeData
     }
 
     private func sampleCurve(_ pts: [CurvePoint], at x: Double) -> Double {
@@ -1319,7 +1475,7 @@ public final class ImagePipeline: @unchecked Sendable {
     ) -> CIImage {
         guard let config: (preset: AIStylePreset, alpha: Double, preserveColor: Bool) = {
             switch look {
-            case .vicStyle, .vicNeuralLUT, .natural, .blackAndWhite:
+            case .appleNative, .vicStyle, .vicNeuralLUT, .natural, .blackAndWhite:
                 return nil
             case .leicaClassic:
                 return (.kodakPortra, 0.25, true)
@@ -1373,7 +1529,8 @@ public final class ImagePipeline: @unchecked Sendable {
     private func applyGeometry(
         to image: CIImage,
         edits: EditParameters,
-        autoDistortion: Double = 0.0
+        autoDistortion: Double = 0.0,
+        preserveUncroppedRotation: Bool = false
     ) -> CIImage {
         var current = image
 
@@ -1434,12 +1591,24 @@ public final class ImagePipeline: @unchecked Sendable {
             let a = abs(radians)
             // Exact minimum uniform scale so original `ext` lies 100% inside the rotated frame
             // with original aspect ratio preserved and zero black triangular corners (+0.2% margin).
-            let s = (cos(a) + sin(a) * max(w / h, h / w)) * 1.002
-            let t = CGAffineTransform(translationX: center.x, y: center.y)
-                .rotated(by: radians)
-                .scaledBy(x: s, y: s)
-                .translatedBy(x: -center.x, y: -center.y)
-            current = current.transformed(by: t).cropped(to: ext)
+            if preserveUncroppedRotation {
+                // Lightroom-style crop/rotate preview: show the full uncropped rotated original image
+                let t = CGAffineTransform(translationX: center.x, y: center.y)
+                    .rotated(by: radians)
+                    .translatedBy(x: -center.x, y: -center.y)
+                let rotated = current.cropped(to: ext).transformed(by: t)
+                current = rotated.transformed(by: CGAffineTransform(
+                    translationX: -rotated.extent.origin.x,
+                    y: -rotated.extent.origin.y
+                ))
+            } else {
+                let s = (cos(a) + sin(a) * max(w / h, h / w)) * 1.002
+                let t = CGAffineTransform(translationX: center.x, y: center.y)
+                    .rotated(by: radians)
+                    .scaledBy(x: s, y: s)
+                    .translatedBy(x: -center.x, y: -center.y)
+                current = current.transformed(by: t).cropped(to: ext)
+            }
         }
 
         if let crop = edits.cropRect {
@@ -1493,19 +1662,53 @@ public final class ImagePipeline: @unchecked Sendable {
         return NSImage(cgImage: cgImage, size: NSSize(width: extent.width, height: extent.height))
     }
 
+    /// Precomputed 4096-entry linear [0...1] -> SDR histogram bin (0..<48) lookup table.
+    /// Eliminates ~130,000 `powf(v, 1/2.4)` calls on CPU per histogram render.
+    private static let sdrHistogramBinLUT: [UInt8] = {
+        let count = 4096
+        let maxBin = Float(48 - 1)
+        var lut = [UInt8](repeating: 0, count: count)
+        for i in 0..<count {
+            let value = Float(i) / Float(count - 1)
+            let srgb: Float = value <= 0.0031308
+                ? value * 12.92
+                : 1.055 * powf(value, 1.0 / 2.4) - 0.055
+            lut[i] = UInt8(min(47, max(0, Int(srgb * maxBin + 0.5))))
+        }
+        return lut
+    }()
+
     public func computeHistogram(
         from url: URL,
         edits: EditParameters,
+        hdrEnabled: Bool = true,
         maskDirectory: URL? = nil
     ) -> HistogramData {
-        guard let linearCI = renderCIImage(
+        guard var linearCI = renderCIImage(
             from: url,
             edits: edits,
             maxLongEdge: 256,
-            hdrEnabled: true,
+            hdrEnabled: hdrEnabled,
             maskDirectory: maskDirectory
         ) else {
             return .empty
+        }
+        if !hdrEnabled {
+            // Tone-map / clamp to SDR 1.0 so SDR histogram accurately reflects SDR output
+            if let tm = CIFilter(name: "CIToneMapHeadroom", parameters: [
+                kCIInputImageKey: linearCI,
+                "inputSourceHeadroom": max(1.0, edits.hdrHeadroom),
+                "inputTargetHeadroom": 1.0
+            ])?.outputImage {
+                linearCI = tm
+            }
+            if let clamped = CIFilter(name: "CIColorClamp", parameters: [
+                kCIInputImageKey: linearCI,
+                "inputMinComponents": CIVector(x: 0, y: 0, z: 0, w: 0),
+                "inputMaxComponents": CIVector(x: 1, y: 1, z: 1, w: 1)
+            ])?.outputImage {
+                linearCI = clamped
+            }
         }
         let extent = linearCI.extent.integral
         let w = Int(extent.width)
@@ -1535,14 +1738,13 @@ public final class ImagePipeline: @unchecked Sendable {
         var hdrPixelCount = 0
         var peakLinear: Float = 1.0
 
+        let lut = Self.sdrHistogramBinLUT
+
         @inline(__always)
         func binIndex(forLinear value: Float) -> Int {
             if value <= 0.0 { return 0 }
             if value <= 1.0 {
-                let srgb: Float = value <= 0.0031308
-                    ? value * 12.92
-                    : 1.055 * powf(value, 1.0 / 2.4) - 0.055
-                return min(sdrCutoffBin - 1, max(0, Int(srgb * Float(sdrCutoffBin - 1) + 0.5)))
+                return Int(lut[Int(value * 4095.0 + 0.5)])
             } else {
                 let stops = log2f(value)
                 let norm = min(1.0, max(0.0, stops / hdrRangeStops))
@@ -1550,19 +1752,22 @@ public final class ImagePipeline: @unchecked Sendable {
             }
         }
 
-        for i in 0..<pixelCount {
-            let base = i * 4
-            let r = max(0.0, buffer[base])
-            let g = max(0.0, buffer[base + 1])
-            let b = max(0.0, buffer[base + 2])
+        buffer.withUnsafeBufferPointer { buf in
+            guard let ptr = buf.baseAddress else { return }
+            for i in 0..<pixelCount {
+                let base = i * 4
+                let r = max(0.0, ptr[base])
+                let g = max(0.0, ptr[base + 1])
+                let b = max(0.0, ptr[base + 2])
 
-            let maxC = max(r, max(g, b))
-            if maxC > peakLinear { peakLinear = maxC }
-            if maxC > 1.02 { hdrPixelCount += 1 }
+                let maxC = max(r, max(g, b))
+                if maxC > peakLinear { peakLinear = maxC }
+                if maxC > 1.02 { hdrPixelCount += 1 }
 
-            rBins[binIndex(forLinear: r)] += 1
-            gBins[binIndex(forLinear: g)] += 1
-            bBins[binIndex(forLinear: b)] += 1
+                rBins[binIndex(forLinear: r)] += 1
+                gBins[binIndex(forLinear: g)] += 1
+                bBins[binIndex(forLinear: b)] += 1
+            }
         }
 
         var maxVal: Float = 0.00001
@@ -1624,6 +1829,12 @@ public final class ImagePipeline: @unchecked Sendable {
         //   highlights > 0 = darker/recovered, highlights < 0 = brighter
         //   shadows < 0    = brighter/lifted,  shadows > 0    = darker/deeper
         switch look {
+        case .appleNative:
+            let savedIntensity = e.styleIntensity
+            e = EditParameters()
+            e.selectedLook = .appleNative
+            e.styleIntensity = savedIntensity
+
         case .vicStyle:
             // Vic Signature (fallback preset when URL isn't supplied; prefer applyAdaptiveMasterLook)
             e.exposure = 0.35
@@ -2179,17 +2390,41 @@ public final class ImagePipeline: @unchecked Sendable {
         let compiledURL = modelsDir.appendingPathComponent("RealESRGANx4.mlmodelc", isDirectory: true)
         let packageURL = modelsDir.appendingPathComponent("RealESRGANx4.mlpackage", isDirectory: true)
 
-        let modelURL: URL?
+        let sourcePath: String?
         if FileManager.default.fileExists(atPath: compiledURL.path) {
-            modelURL = compiledURL
+            sourcePath = compiledURL.path
         } else if FileManager.default.fileExists(atPath: packageURL.path) {
-            modelURL = try? MLModel.compileModel(at: packageURL)
+            sourcePath = packageURL.path
         } else {
-            modelURL = nil
+            sourcePath = nil
         }
 
-        guard let modelURL,
-              let model = try? MLModel(contentsOf: modelURL, configuration: AppleSiliconAIEngine.preferredComputeConfig),
+        guard let sourcePath else { return nil }
+
+        superResModelLock.lock()
+        let model: MLModel?
+        if let existing = cachedSuperResModel, cachedSuperResModelPath == sourcePath {
+            model = existing
+            superResModelLock.unlock()
+        } else {
+            superResModelLock.unlock()
+            let resolvedURL: URL?
+            if sourcePath == compiledURL.path {
+                resolvedURL = compiledURL
+            } else {
+                resolvedURL = try? MLModel.compileModel(at: packageURL)
+            }
+            let loaded = resolvedURL.flatMap { try? MLModel(contentsOf: $0, configuration: AppleSiliconAIEngine.preferredComputeConfig) }
+            if let loaded {
+                superResModelLock.lock()
+                cachedSuperResModel = loaded
+                cachedSuperResModelPath = sourcePath
+                superResModelLock.unlock()
+            }
+            model = loaded
+        }
+
+        guard let model,
               let inputDesc = model.modelDescription.inputDescriptionsByName.first,
               inputDesc.value.type == .image,
               let constraint = inputDesc.value.imageConstraint else {
@@ -2277,5 +2512,122 @@ public final class ImagePipeline: @unchecked Sendable {
             if !FileManager.default.fileExists(atPath: candidate.path) { return candidate }
             counter += 1
         }
+    }
+
+    private static let defringeKernel: CIColorKernel? = {
+        let source = """
+        kernel vec4 highlightDefringe(__sample s) {
+            float r = s.r;
+            float g = s.g;
+            float b = s.b;
+            float luma = dot(s.rgb, vec3(0.2126, 0.7152, 0.0722));
+            float maxC = max(r, max(g, b));
+            // Purple / magenta fringing has both R and B significantly above G
+            float minRB = min(r, b);
+            float purpleExcess = minRB - g;
+            float purpleRatio = purpleExcess / max(maxC, 0.05);
+
+            // 1. Mid-to-high luminance backlit purple fringing (tree branches against bright sky)
+            float lumaMask = smoothstep(0.18, 0.65, maxC);
+            float purpleMask = smoothstep(0.02, 0.14, purpleRatio);
+
+            // 2. Highlight magenta clipping (green channel clips earlier than R/B in linear HDR RAW)
+            float clipMask = smoothstep(0.70, 1.05, maxC) * smoothstep(0.005, 0.06, purpleRatio);
+
+            float strength = clamp(max(lumaMask * purpleMask, clipMask) * 1.15, 0.0, 1.0);
+
+            // Reconstruct neutral highlight brightness without purple cast
+            float targetNeutral = mix(luma, maxC, smoothstep(0.75, 1.20, maxC) * 0.65);
+            vec3 outRGB = mix(s.rgb, vec3(targetNeutral), strength);
+            return vec4(outRGB, s.a);
+        }
+        """
+        return CIColorKernel(source: source)
+    }()
+
+    public static func applyHighlightDefringe(_ image: CIImage) -> CIImage {
+        guard let kernel = defringeKernel,
+              let out = kernel.apply(extent: image.extent, arguments: [image]) else {
+            return image
+        }
+        return out
+    }
+
+    private static let colorMixerKernel: CIColorKernel? = {
+        let source = """
+        float bandWeight(float hueDeg, float centerDeg, float halfWidth) {
+            float d = abs(hueDeg - centerDeg);
+            d = min(d, 360.0 - d);
+            return clamp(1.0 - d / halfWidth, 0.0, 1.0);
+        }
+        vec3 rgb2hsv_vs(vec3 c) {
+            float maxC = max(c.r, max(c.g, c.b));
+            float minC = min(c.r, min(c.g, c.b));
+            float delta = maxC - minC;
+            float h = 0.0;
+            if (delta > 0.00001) {
+                if (maxC == c.r) {
+                    h = mod((c.g - c.b) / delta, 6.0);
+                } else if (maxC == c.g) {
+                    h = (c.b - c.r) / delta + 2.0;
+                } else {
+                    h = (c.r - c.g) / delta + 4.0;
+                }
+                h *= 60.0;
+                if (h < 0.0) h += 360.0;
+            }
+            float s = maxC > 0.00001 ? delta / maxC : 0.0;
+            return vec3(h, s, maxC);
+        }
+        vec3 hsv2rgb_vs(vec3 hsv) {
+            float h = mod(hsv.x, 360.0);
+            if (h < 0.0) h += 360.0;
+            float s = clamp(hsv.y, 0.0, 1.5);
+            float v = hsv.z;
+            float c = v * s;
+            float x = c * (1.0 - abs(mod(h / 60.0, 2.0) - 1.0));
+            float m = v - c;
+            vec3 rgb;
+            if (h < 60.0) rgb = vec3(c, x, 0.0);
+            else if (h < 120.0) rgb = vec3(x, c, 0.0);
+            else if (h < 180.0) rgb = vec3(0.0, c, x);
+            else if (h < 240.0) rgb = vec3(0.0, x, c);
+            else if (h < 300.0) rgb = vec3(x, 0.0, c);
+            else rgb = vec3(c, 0.0, x);
+            return max(rgb + vec3(m), vec3(0.0));
+        }
+        kernel vec4 colorMixerBand(__sample s, float centerDeg, float halfWidth, float hueShiftDeg, float satDelta, float lumDelta) {
+            vec3 hsv = rgb2hsv_vs(max(s.rgb, vec3(0.0)));
+            float w = bandWeight(hsv.x, centerDeg, halfWidth) * smoothstep(0.03, 0.18, hsv.y);
+            if (w <= 0.0001) return s;
+            hsv.x = hsv.x + hueShiftDeg * w;
+            hsv.y = clamp(hsv.y * (1.0 + satDelta * w), 0.0, 1.4);
+            hsv.z = hsv.z * pow(2.0, lumDelta * 0.65 * w);
+            return vec4(hsv2rgb_vs(hsv), s.a);
+        }
+        """
+        return CIColorKernel(source: source)
+    }()
+
+    public static func applyColorMixer(
+        to image: CIImage,
+        mixer: [HSLColorBand: HSLChannelAdjustment]
+    ) -> CIImage {
+        guard let kernel = colorMixerKernel else { return image }
+        var current = image
+        for band in HSLColorBand.allCases {
+            guard let adj = mixer[band], !adj.isZero else { continue }
+            let halfWidth: Float = (band == .red || band == .orange || band == .yellow) ? 35.0 : 52.0
+            let hueDeg = Float(adj.hue * 36.0)
+            let satDelta = Float(adj.saturation)
+            let lumDelta = Float(adj.luminance)
+            if let out = kernel.apply(
+                extent: current.extent,
+                arguments: [current, band.centerHueDegrees, halfWidth, hueDeg, satDelta, lumDelta]
+            ) {
+                current = out
+            }
+        }
+        return current
     }
 }

@@ -187,6 +187,7 @@ struct ToneCurveView: View {
     @Binding var redPoints: [CurvePoint]
     @Binding var greenPoints: [CurvePoint]
     @Binding var bluePoints: [CurvePoint]
+    var histogram: HistogramData = .empty
 
     @State private var selectedChannel: CurveChannel = .rgb
     @State private var activeIndex: Int?
@@ -225,14 +226,31 @@ struct ToneCurveView: View {
         let points = activePointsBinding.wrappedValue
 
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Picker("", selection: $selectedChannel) {
-                    ForEach(CurveChannel.allCases) { ch in
-                        Text(ch.rawValue).tag(ch)
+            HStack(spacing: 10) {
+                ForEach(CurveChannel.allCases) { ch in
+                    let isSelected = selectedChannel == ch
+                    Button {
+                        selectedChannel = ch
+                        activeIndex = nil
+                    } label: {
+                        ZStack {
+                            Circle()
+                                .fill(isSelected && ch == .rgb ? Color.white.opacity(0.85) : Color.clear)
+                                .frame(width: 16, height: 16)
+                            Circle()
+                                .stroke(ch.strokeColor.opacity(isSelected ? 1.0 : 0.75), lineWidth: isSelected ? 2.2 : 1.6)
+                                .frame(width: 16, height: 16)
+                            if isSelected {
+                                Circle()
+                                    .fill(ch == .rgb ? Color.black.opacity(0.65) : ch.strokeColor)
+                                    .frame(width: 5, height: 5)
+                            }
+                        }
+                        .contentShape(Circle())
                     }
+                    .buttonStyle(.plain)
+                    .help(ch.rawValue)
                 }
-                .pickerStyle(.segmented)
-                .frame(width: 170)
 
                 Spacer()
 
@@ -250,9 +268,27 @@ struct ToneCurveView: View {
 
             GeometryReader { geo in
                 let size = geo.size
+                let binCount = max(2, histogram.red.count)
+                let sdrX: CGFloat = histogram.isEmpty
+                    ? size.width * 0.5
+                    : size.width * CGFloat(min(binCount - 1, max(1, histogram.sdrCutoffBin))) / CGFloat(binCount - 1)
                 ZStack(alignment: .topLeading) {
+                    // LR-style dark/light quadrant backdrop
                     RoundedRectangle(cornerRadius: 6)
-                        .fill(Color.black.opacity(0.55))
+                        .fill(Color(white: 0.14))
+
+                    // Subtle lighter upper-left SDR quadrant like Lightroom
+                    Rectangle()
+                        .fill(Color.white.opacity(0.10))
+                        .frame(width: sdrX, height: size.height * 0.5)
+
+                    // Histogram backdrop inside curve box (matches LR)
+                    if !histogram.isEmpty {
+                        curveHistogramPath(size: size)
+                            .fill(curveHistogramColor.opacity(0.32))
+                        curveHistogramStroke(size: size)
+                            .stroke(curveHistogramColor.opacity(0.45), lineWidth: 0.8)
+                    }
 
                     // Subtle LR/PS 4×4 tonal grid
                     Path { path in
@@ -264,7 +300,26 @@ struct ToneCurveView: View {
                             path.addLine(to: CGPoint(x: size.width, y: size.height * f))
                         }
                     }
-                    .stroke(Color.white.opacity(0.09), lineWidth: 0.75)
+                    .stroke(Color.black.opacity(0.45), lineWidth: 0.9)
+
+                    // SDR / HDR vertical boundary & bottom labels (matching LR)
+                    Path { path in
+                        path.move(to: CGPoint(x: sdrX, y: 0))
+                        path.addLine(to: CGPoint(x: sdrX, y: size.height))
+                    }
+                    .stroke(Color.white.opacity(0.28), lineWidth: 1.0)
+
+                    Text("SDR")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.65))
+                        .position(x: sdrX * 0.5, y: size.height - 10)
+
+                    if size.width - sdrX > 28 {
+                        Text("HDR")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.65))
+                            .position(x: sdrX + (size.width - sdrX) * 0.5, y: size.height - 10)
+                    }
 
                     // Faint diagonal reference line (y == x)
                     Path { path in
@@ -314,7 +369,9 @@ struct ToneCurveView: View {
                             .allowsHitTesting(false)
                     }
 
-                    // Interactive control point handles
+                    // Interactive control point handles (hidden on pristine default diagonal, like LR)
+                    let showHandles = !(points == CurvePoint.defaultPoints && activeIndex == nil)
+                    if showHandles {
                     ForEach(points.indices, id: \.self) { idx in
                         let pt = points[idx]
                         let pos = CGPoint(x: pt.x * size.width, y: (1.0 - pt.y) * size.height)
@@ -376,12 +433,69 @@ struct ToneCurveView: View {
                                 }
                         )
                     }
+                    }
                 }
                 .contentShape(Rectangle())
                 .gesture(
-                    SpatialTapGesture(count: 2)
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            let safeW = max(1.0, size.width)
+                            let safeH = max(1.0, size.height)
+                            let nx = max(0.0, min(1.0, Double(value.location.x / safeW)))
+                            let ny = max(0.0, min(1.0, Double(1.0 - value.location.y / safeH)))
+
+                            var updated = activePointsBinding.wrappedValue
+
+                            if activeIndex == nil {
+                                // 1. Hit-test existing control points first
+                                if let hitIdx = updated.indices.min(by: { a, b in
+                                    let pa = CGPoint(x: updated[a].x * safeW, y: (1.0 - updated[a].y) * safeH)
+                                    let pb = CGPoint(x: updated[b].x * safeW, y: (1.0 - updated[b].y) * safeH)
+                                    return hypot(pa.x - value.startLocation.x, pa.y - value.startLocation.y)
+                                        < hypot(pb.x - value.startLocation.x, pb.y - value.startLocation.y)
+                                }) {
+                                    let p = CGPoint(x: updated[hitIdx].x * safeW, y: (1.0 - updated[hitIdx].y) * safeH)
+                                    if hypot(p.x - value.startLocation.x, p.y - value.startLocation.y) <= Self.hitRadius {
+                                        activeIndex = hitIdx
+                                    }
+                                }
+
+                                // 2. Otherwise add a new point directly on click (LR / PS style)
+                                if activeIndex == nil {
+                                    let clampedX = max(Self.addXRange.lowerBound, min(Self.addXRange.upperBound, nx))
+                                    if !updated.contains(where: { abs($0.x - clampedX) < Self.minPointGap }) {
+                                        updated.append(CurvePoint(x: clampedX, y: ny))
+                                        updated.sort { $0.x < $1.x }
+                                        activePointsBinding.wrappedValue = updated
+                                        activeIndex = updated.firstIndex(where: { abs($0.x - clampedX) < 1e-6 })
+                                    }
+                                }
+                            }
+
+                            guard let idx = activeIndex, updated.indices.contains(idx) else { return }
+                            if idx == 0 {
+                                updated[idx] = CurvePoint(x: 0.0, y: ny)
+                            } else if idx == updated.count - 1 {
+                                updated[idx] = CurvePoint(x: 1.0, y: ny)
+                            } else {
+                                let minX = updated[idx - 1].x + Self.minPointGap
+                                let maxX = updated[idx + 1].x - Self.minPointGap
+                                let clampedX = minX <= maxX ? max(minX, min(maxX, nx)) : updated[idx].x
+                                updated[idx] = CurvePoint(x: clampedX, y: ny)
+                            }
+                            activePointsBinding.wrappedValue = updated
+                        }
                         .onEnded { value in
-                            handleCanvasDoubleClick(at: value.location, in: size)
+                            if let idx = activeIndex {
+                                var updated = activePointsBinding.wrappedValue
+                                let outOfBounds = value.location.x < -18 || value.location.x > size.width + 18
+                                    || value.location.y < -18 || value.location.y > size.height + 18
+                                if outOfBounds && idx > 0 && idx < updated.count - 1 {
+                                    updated.remove(at: idx)
+                                    activePointsBinding.wrappedValue = updated
+                                }
+                            }
+                            activeIndex = nil
                         }
                 )
                 .overlay(
@@ -392,7 +506,7 @@ struct ToneCurveView: View {
             }
             .frame(height: 152)
 
-            Text("雙擊曲線新增點 · 雙擊控制點刪除")
+            Text("點一下曲線即新增並拖曳 · 拖出框外或雙擊點刪除")
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
         }
@@ -495,5 +609,65 @@ struct ToneCurveView: View {
         }
         activePointsBinding.wrappedValue = updated
         activeIndex = nil
+    }
+
+    private var curveHistogramColor: Color {
+        switch selectedChannel {
+        case .rgb: return Color(white: 0.72)
+        case .red: return .red
+        case .green: return .green
+        case .blue: return .blue
+        }
+    }
+
+    private var curveHistogramBins: [Float] {
+        switch selectedChannel {
+        case .rgb:
+            let count = min(histogram.red.count, min(histogram.green.count, histogram.blue.count))
+            guard count > 0 else { return [] }
+            return (0..<count).map { i in
+                0.2126 * histogram.red[i] + 0.7152 * histogram.green[i] + 0.0722 * histogram.blue[i]
+            }
+        case .red: return histogram.red
+        case .green: return histogram.green
+        case .blue: return histogram.blue
+        }
+    }
+
+    private func curveHistogramPath(size: CGSize) -> Path {
+        let bins = curveHistogramBins
+        return Path { path in
+            guard !bins.isEmpty else { return }
+            let w = size.width
+            let h = size.height
+            let step = w / CGFloat(max(1, bins.count - 1))
+            path.move(to: CGPoint(x: 0, y: h))
+            for (idx, val) in bins.enumerated() {
+                let x = CGFloat(idx) * step
+                let y = h - CGFloat(min(1.0, max(0.0, val))) * (h - 4)
+                path.addLine(to: CGPoint(x: x, y: y))
+            }
+            path.addLine(to: CGPoint(x: w, y: h))
+            path.closeSubpath()
+        }
+    }
+
+    private func curveHistogramStroke(size: CGSize) -> Path {
+        let bins = curveHistogramBins
+        return Path { path in
+            guard !bins.isEmpty else { return }
+            let w = size.width
+            let h = size.height
+            let step = w / CGFloat(max(1, bins.count - 1))
+            for (idx, val) in bins.enumerated() {
+                let x = CGFloat(idx) * step
+                let y = h - CGFloat(min(1.0, max(0.0, val))) * (h - 4)
+                if idx == 0 {
+                    path.move(to: CGPoint(x: x, y: y))
+                } else {
+                    path.addLine(to: CGPoint(x: x, y: y))
+                }
+            }
+        }
     }
 }

@@ -105,6 +105,56 @@ final class KeyboardShortcutMonitorNSView: NSView {
                         return nil
                     }
 
+                    // Quick develop parameter shortcuts (no modifiers, active in toolbar & photo edit):
+                    // R/T: Exposure -/+, F/G: Contrast -/+, V/B: Temp -/+, Y/U: Tint -/+, H/J: Vibrance -/+, N/M: Saturation -/+
+                    if flags.isEmpty {
+                        let lower = chars.lowercased()
+                        let handledEditKey: Bool = MainActor.assumeIsolated {
+                            guard viewModel.primaryPhoto != nil else { return false }
+                            switch lower {
+                            case "r":
+                                viewModel.updatePrimaryEdits(label: "曝光 -") { $0.exposure = max(-4.0, $0.exposure - 0.10) }
+                                return true
+                            case "t":
+                                viewModel.updatePrimaryEdits(label: "曝光 +") { $0.exposure = min(4.0, $0.exposure + 0.10) }
+                                return true
+                            case "f":
+                                viewModel.updatePrimaryEdits(label: "對比 -") { $0.contrast = max(-1.0, $0.contrast - 0.05) }
+                                return true
+                            case "g":
+                                viewModel.updatePrimaryEdits(label: "對比 +") { $0.contrast = min(1.0, $0.contrast + 0.05) }
+                                return true
+                            case "v":
+                                viewModel.updatePrimaryEdits(label: "色溫 -") { $0.temperatureShift = max(-2000, $0.temperatureShift - 100) }
+                                return true
+                            case "b":
+                                viewModel.updatePrimaryEdits(label: "色溫 +") { $0.temperatureShift = min(2000, $0.temperatureShift + 100) }
+                                return true
+                            case "y":
+                                viewModel.updatePrimaryEdits(label: "色調 -") { $0.tintShift = max(-150, $0.tintShift - 5) }
+                                return true
+                            case "u":
+                                viewModel.updatePrimaryEdits(label: "色調 +") { $0.tintShift = min(150, $0.tintShift + 5) }
+                                return true
+                            case "h":
+                                viewModel.updatePrimaryEdits(label: "鮮豔 -") { $0.vibrance = max(-1.0, $0.vibrance - 0.05) }
+                                return true
+                            case "j":
+                                viewModel.updatePrimaryEdits(label: "鮮豔 +") { $0.vibrance = min(1.0, $0.vibrance + 0.05) }
+                                return true
+                            case "n":
+                                viewModel.updatePrimaryEdits(label: "飽和 -") { $0.saturation = max(-1.0, $0.saturation - 0.05) }
+                                return true
+                            case "m":
+                                viewModel.updatePrimaryEdits(label: "飽和 +") { $0.saturation = min(1.0, $0.saturation + 0.05) }
+                                return true
+                            default:
+                                return false
+                            }
+                        }
+                        if handledEditKey { return nil }
+                    }
+
                     // Cmd+Delete / Cmd+Backspace -> Empty Trash prompt when viewing trash
                     if flags.subtracting([.numericPad, .function]) == .command && (keyCode == 51 || keyCode == 117) {
                         let handled = MainActor.assumeIsolated { () -> Bool in
@@ -659,6 +709,14 @@ public struct DualScreenPhotoOnlyView: View {
                     panOffset: $viewModel.panOffset,
                     showSpatialGuides: $viewModel.showSpatialGuides,
                     isCropping: $viewModel.isCropping,
+                    isRotatingGeometry: viewModel.isRotatingGeometry,
+                    originalAspectRatio: {
+                        guard let p = viewModel.primaryPhoto, p.width > 0, p.height > 0 else { return 1.5 }
+                        let turns = ((p.edits.quarterTurns % 2) + 2) % 2
+                        return turns == 1
+                            ? CGFloat(p.height) / CGFloat(p.width)
+                            : CGFloat(p.width) / CGFloat(p.height)
+                    }(),
                     cropRect: Binding(
                         get: { viewModel.primaryPhoto?.edits.cropRect },
                         set: { newRect in

@@ -242,6 +242,8 @@ public enum PhotoImporter {
         into catalog: CatalogStore,
         skipExisting: Bool = true,
         autoApplyVicStyle: Bool = false,
+        autoApplyAppleStyle: Bool = false,
+        onPhotoImported: (@Sendable (PhotoAsset) -> Void)? = nil,
         onProgress: (@Sendable (ImportProgress) -> Void)? = nil
     ) async throws -> [PhotoAsset] {
         var selected = candidates.filter { $0.isSelected }
@@ -367,13 +369,18 @@ public enum PhotoImporter {
                         ? extractMetadata(from: item.finalDestURL)
                         : item.candidate.metadata
 
-                    let initialEdits: EditParameters = autoApplyVicStyle
-                        ? ImagePipeline.shared.computeVicAutoStyle(
+                    let initialEdits: EditParameters
+                    if autoApplyVicStyle {
+                        initialEdits = ImagePipeline.shared.computeVicAutoStyle(
                             from: item.finalDestURL,
                             metadata: resolvedMetadata,
                             baseEdits: EditParameters()
                         )
-                        : EditParameters()
+                    } else if autoApplyAppleStyle {
+                        initialEdits = EditParameters.appleStylePreset(preservingFrom: EditParameters())
+                    } else {
+                        initialEdits = EditParameters()
+                    }
 
                     let generatedDHash = generateThumbnailAndDHash(
                         from: item.finalDestURL,
@@ -425,6 +432,7 @@ public enum PhotoImporter {
                     fileSize: result.fileSize,
                     thumbDHash: result.thumbDHash
                 )
+                onPhotoImported?(result.asset)
                 completedResults.append(result)
 
                 let doneCount = completedResults.count
@@ -468,20 +476,392 @@ public enum PhotoImporter {
         return importedAssets
     }
 
-    public static func loadFastPreviewThumbnail(from url: URL, maxPixelSize: Int = 280) -> NSImage? {
-        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else { return nil }
-        let options: [CFString: Any] = [
+    public static func loadFastPreviewThumbnail(from url: URL, maxPixelSize: Int = 240) -> NSImage? {
+        guard let cgImage = loadFastThumbnailCGImage(from: url, maxPixelSize: maxPixelSize) else {
+            return nil
+        }
+        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+    }
+
+    /// Loads a compact thumbnail CGImage as fast as possible without full-decoding 45MP RAW sensor data:
+    /// 1. For Canon `.CR3` files, reads the embedded `THMB` (<=240px) or `PRVW` (>240px) JPEG box directly
+    ///    from the ISOBMFF header (typically first 64KB–512KB, never touching `mdat`) and applies `CMT1` EXIF orientation.
+    /// 2. Falls back to ImageIO embedded EXIF thumbnail (`IfAbsent: true`, `Always: false`, `ShouldCache: false`,
+    ///    `ShouldCacheImmediately: false`), and only falls back to `Always: true` if no embedded thumbnail exists.
+    public static func loadFastThumbnailCGImage(from url: URL, maxPixelSize: Int = 240) -> CGImage? {
+        if url.pathExtension.lowercased() == "cr3",
+           let cr3Thumb = extractFastCR3ThumbnailCGImage(
+               from: url,
+               maxPixelSize: maxPixelSize,
+               preferTinyThumb: maxPixelSize <= 240
+           ) {
+            return cr3Thumb
+        }
+
+        let sourceOptions: [CFString: Any] = [
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceShouldCacheImmediately: false
+        ]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
+            return nil
+        }
+        return loadFastThumbnailCGImage(from: source, maxPixelSize: maxPixelSize)
+    }
+
+    private static func loadFastThumbnailCGImage(from source: CGImageSource, maxPixelSize: Int) -> CGImage? {
+        // Prefer embedded EXIF/JPEG preview thumbnail; create from image only if absent.
+        let preferredOptions: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: false,
             kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCache: false
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceShouldCacheImmediately: false
         ]
-        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+        if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, preferredOptions as CFDictionary) {
+            return cgImage
+        }
+
+        // Last-resort fallback only when no embedded thumbnail could be produced.
+        let fallbackOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceShouldCacheImmediately: false
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, fallbackOptions as CFDictionary)
+    }
+
+    // MARK: - Fast Canon CR3 Embedded JPEG Extractor (THMB / PRVW + CMT1 Orientation)
+
+    private static let cr3CanonMetaUUID: [UInt8] = [
+        0x85, 0xC0, 0xB6, 0x87, 0x82, 0x0F, 0x11, 0xE0,
+        0x81, 0x11, 0xF4, 0xCE, 0x46, 0x2B, 0x6A, 0x48
+    ]
+    private static let cr3PreviewUUID: [UInt8] = [
+        0xEA, 0xF4, 0x2B, 0x5E, 0x1C, 0x98, 0x4B, 0x88,
+        0xB9, 0xFB, 0xB7, 0xDC, 0x40, 0x6E, 0x4D, 0x16
+    ]
+
+    private static func extractFastCR3ThumbnailCGImage(
+        from url: URL,
+        maxPixelSize: Int,
+        preferTinyThumb: Bool
+    ) -> CGImage? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+
+        let fileSize: UInt64
+        do {
+            fileSize = try handle.seekToEnd()
+            try handle.seek(toOffset: 0)
+        } catch {
             return nil
         }
-        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        guard fileSize >= 24 else { return nil }
+
+        var offset: UInt64 = 0
+        var boxCount = 0
+        var isCR3 = false
+        var cmt1Orientation: Int = 1
+        var thmbJPEG: Data?
+        var prvwJPEG: Data?
+
+        while offset + 8 <= fileSize && boxCount < 32 {
+            boxCount += 1
+            guard let header = readBytes(handle: handle, at: offset, length: 8) else { break }
+            let rawSize = UInt64(readBE32(header, at: 0))
+            let type0 = header[4], type1 = header[5], type2 = header[6], type3 = header[7]
+
+            let boxSize: UInt64
+            let headerSize: UInt64
+            if rawSize == 1 {
+                guard offset + 16 <= fileSize,
+                      let ext = readBytes(handle: handle, at: offset + 8, length: 8) else { break }
+                boxSize = readBE64(ext, at: 0)
+                headerSize = 16
+            } else if rawSize == 0 {
+                boxSize = fileSize - offset
+                headerSize = 8
+            } else {
+                boxSize = rawSize
+                headerSize = 8
+            }
+
+            guard boxSize >= headerSize, offset + boxSize <= fileSize else { break }
+            let payloadOffset = offset + headerSize
+            let payloadSize = boxSize - headerSize
+
+            // 'ftyp'
+            if boxCount == 1 {
+                guard type0 == 0x66 && type1 == 0x74 && type2 == 0x79 && type3 == 0x70,
+                      payloadSize >= 4,
+                      let brand = readBytes(handle: handle, at: payloadOffset, length: 4),
+                      brand[0] == 0x63 && brand[1] == 0x72 && brand[2] == 0x78 && brand[3] == 0x20 else {
+                    return nil
+                }
+                isCR3 = true
+            } else if type0 == 0x6D && type1 == 0x6F && type2 == 0x6F && type3 == 0x76 {
+                // 'moov' — walk child boxes to find Canon metadata UUID (contains CMT1 + THMB)
+                var childOffset = payloadOffset
+                let moovEnd = offset + boxSize
+                var childCount = 0
+                while childOffset + 8 <= moovEnd && childCount < 32 {
+                    childCount += 1
+                    guard let ch = readBytes(handle: handle, at: childOffset, length: 8) else { break }
+                    let chSize = UInt64(readBE32(ch, at: 0))
+                    guard chSize >= 8, childOffset + chSize <= moovEnd else { break }
+                    if ch[4] == 0x75 && ch[5] == 0x75 && ch[6] == 0x69 && ch[7] == 0x64 && chSize >= 24 {
+                        if let uuidBytes = readBytes(handle: handle, at: childOffset + 8, length: 16),
+                           bytesEqual(uuidBytes, cr3CanonMetaUUID) {
+                            let metaSize = chSize - 24
+                            if metaSize <= 4 * 1024 * 1024,
+                               let metaData = readBytes(handle: handle, at: childOffset + 24, length: Int(metaSize)) {
+                                parseCR3CanonMetaBox(metaData, orientation: &cmt1Orientation, thmbJPEG: &thmbJPEG)
+                            }
+                            break
+                        }
+                    }
+                    childOffset += chSize
+                }
+                if preferTinyThumb, thmbJPEG != nil {
+                    break
+                }
+            } else if type0 == 0x75 && type1 == 0x75 && type2 == 0x69 && type3 == 0x64 && payloadSize >= 32 {
+                // Top-level 'uuid' — check for Canon PRVW preview box
+                if let uuidBytes = readBytes(handle: handle, at: payloadOffset, length: 16),
+                   bytesEqual(uuidBytes, cr3PreviewUUID) {
+                    let previewPayloadSize = payloadSize - 16
+                    if previewPayloadSize <= 6 * 1024 * 1024,
+                       let previewData = readBytes(handle: handle, at: payloadOffset + 16, length: Int(previewPayloadSize)) {
+                        prvwJPEG = extractJPEGFromPayload(previewData, maxScanPrefix: 128)
+                    }
+                    if prvwJPEG != nil && !preferTinyThumb {
+                        break
+                    }
+                }
+            } else if type0 == 0x6D && type1 == 0x64 && type2 == 0x61 && type3 == 0x74 {
+                // 'mdat' — raw sensor payload; never read it, stop if we already have any JPEG
+                if thmbJPEG != nil || prvwJPEG != nil {
+                    break
+                }
+            }
+
+            offset += boxSize
+        }
+
+        guard isCR3 else { return nil }
+        let selectedJPEG: Data? = preferTinyThumb ? (thmbJPEG ?? prvwJPEG) : (prvwJPEG ?? thmbJPEG)
+        guard let jpegData = selectedJPEG else { return nil }
+
+        let decodeSourceOpts: [CFString: Any] = [
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceShouldCacheImmediately: false
+        ]
+        guard let jpegSource = CGImageSourceCreateWithData(jpegData as CFData, decodeSourceOpts as CFDictionary) else {
+            return nil
+        }
+
+        // Check if the embedded JPEG itself already carries a non-default EXIF orientation.
+        var jpegHasOwnOrientation = false
+        if let props = CGImageSourceCopyPropertiesAtIndex(jpegSource, 0, nil) as? [CFString: Any],
+           let ownOrient = props[kCGImagePropertyOrientation] as? Int,
+           ownOrient >= 2 && ownOrient <= 8 {
+            jpegHasOwnOrientation = true
+        }
+
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceShouldCacheImmediately: false
+        ]
+        guard let decoded = CGImageSourceCreateThumbnailAtIndex(jpegSource, 0, thumbOpts as CFDictionary) else {
+            return nil
+        }
+
+        if !jpegHasOwnOrientation && cmt1Orientation >= 2 && cmt1Orientation <= 8 {
+            return applyExifOrientation(cmt1Orientation, to: decoded) ?? decoded
+        }
+        return decoded
+    }
+
+    private static func parseCR3CanonMetaBox(_ data: Data, orientation: inout Int, thmbJPEG: inout Data?) {
+        let count = data.count
+        var pos = 0
+        while pos + 8 <= count {
+            let boxSize = Int(readBE32(data, at: pos))
+            guard boxSize >= 8, pos + boxSize <= count else { break }
+            let t0 = data[pos + 4], t1 = data[pos + 5], t2 = data[pos + 6], t3 = data[pos + 7]
+            let payloadStart = pos + 8
+            let payloadEnd = pos + boxSize
+
+            if t0 == 0x43 && t1 == 0x4D && t2 == 0x54 && t3 == 0x31 {
+                // 'CMT1' — TIFF IFD0 header containing EXIF Orientation (0x0112)
+                if let parsed = parseTIFFOrientation(in: data, start: payloadStart, end: payloadEnd) {
+                    orientation = parsed
+                }
+            } else if t0 == 0x54 && t1 == 0x48 && t2 == 0x4D && t3 == 0x42 {
+                // 'THMB' — embedded 160x120 JPEG thumbnail
+                let slice = data.subdata(in: payloadStart..<payloadEnd)
+                thmbJPEG = extractJPEGFromPayload(slice, maxScanPrefix: 64)
+            }
+            pos += boxSize
+        }
+    }
+
+    private static func parseTIFFOrientation(in data: Data, start: Int, end: Int) -> Int? {
+        let len = end - start
+        guard len >= 14 else { return nil }
+        let b0 = data[start]
+        let b1 = data[start + 1]
+        let isLittleEndian: Bool
+        if b0 == 0x49 && b1 == 0x49 {
+            isLittleEndian = true
+        } else if b0 == 0x4D && b1 == 0x4D {
+            isLittleEndian = false
+        } else {
+            return nil
+        }
+
+        func u16(_ rel: Int) -> UInt16 {
+            let idx = start + rel
+            if isLittleEndian {
+                return UInt16(data[idx]) | (UInt16(data[idx + 1]) << 8)
+            }
+            return (UInt16(data[idx]) << 8) | UInt16(data[idx + 1])
+        }
+
+        func u32(_ rel: Int) -> UInt32 {
+            let idx = start + rel
+            if isLittleEndian {
+                return UInt32(data[idx])
+                    | (UInt32(data[idx + 1]) << 8)
+                    | (UInt32(data[idx + 2]) << 16)
+                    | (UInt32(data[idx + 3]) << 24)
+            }
+            return (UInt32(data[idx]) << 24)
+                | (UInt32(data[idx + 1]) << 16)
+                | (UInt32(data[idx + 2]) << 8)
+                | UInt32(data[idx + 3])
+        }
+
+        guard u16(2) == 42 else { return nil }
+        let ifdOffset = Int(u32(4))
+        guard ifdOffset >= 8, ifdOffset + 2 <= len else { return nil }
+        let entryCount = Int(u16(ifdOffset))
+        var cursor = ifdOffset + 2
+        for _ in 0..<min(entryCount, 128) {
+            guard cursor + 12 <= len else { break }
+            let tag = u16(cursor)
+            if tag == 0x0112 {
+                let value = Int(u16(cursor + 8))
+                return (1...8).contains(value) ? value : nil
+            }
+            cursor += 12
+        }
+        return nil
+    }
+
+    private static func extractJPEGFromPayload(_ data: Data, maxScanPrefix: Int) -> Data? {
+        let limit = min(data.count - 3, maxScanPrefix)
+        guard limit >= 0 else { return nil }
+        for i in 0...limit {
+            if data[i] == 0xFF && data[i + 1] == 0xD8 && data[i + 2] == 0xFF {
+                return data.subdata(in: i..<data.count)
+            }
+        }
+        return nil
+    }
+
+    private static func applyExifOrientation(_ orientation: Int, to image: CGImage) -> CGImage? {
+        let w = image.width
+        let h = image.height
+        guard w > 0, h > 0 else { return nil }
+        let swapAxes = orientation >= 5 && orientation <= 8
+        let outW = swapAxes ? h : w
+        let outH = swapAxes ? w : h
+        let colorSpace = image.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+        guard let ctx = CGContext(
+            data: nil,
+            width: outW,
+            height: outH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo.rawValue
+        ) else {
+            return nil
+        }
+
+        let fw = CGFloat(w)
+        let fh = CGFloat(h)
+        switch orientation {
+        case 2:
+            ctx.translateBy(x: fw, y: 0)
+            ctx.scaleBy(x: -1, y: 1)
+        case 3:
+            ctx.translateBy(x: fw, y: fh)
+            ctx.rotate(by: .pi)
+        case 4:
+            ctx.translateBy(x: 0, y: fh)
+            ctx.scaleBy(x: 1, y: -1)
+        case 5:
+            ctx.translateBy(x: fh, y: fw)
+            ctx.rotate(by: -.pi / 2)
+            ctx.scaleBy(x: 1, y: -1)
+        case 6:
+            ctx.translateBy(x: 0, y: fw)
+            ctx.rotate(by: -.pi / 2)
+        case 7:
+            ctx.rotate(by: .pi / 2)
+            ctx.scaleBy(x: 1, y: -1)
+        case 8:
+            ctx.translateBy(x: fh, y: 0)
+            ctx.rotate(by: .pi / 2)
+        default:
+            break
+        }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: fw, height: fh))
+        return ctx.makeImage()
+    }
+
+    private static func readBytes(handle: FileHandle, at offset: UInt64, length: Int) -> Data? {
+        guard length > 0 else { return nil }
+        do {
+            try handle.seek(toOffset: offset)
+            guard let data = try handle.read(upToCount: length), data.count == length else {
+                return nil
+            }
+            return data
+        } catch {
+            return nil
+        }
+    }
+
+    @inline(__always)
+    private static func readBE32(_ data: Data, at offset: Int) -> UInt32 {
+        (UInt32(data[offset]) << 24)
+            | (UInt32(data[offset + 1]) << 16)
+            | (UInt32(data[offset + 2]) << 8)
+            | UInt32(data[offset + 3])
+    }
+
+    @inline(__always)
+    private static func readBE64(_ data: Data, at offset: Int) -> UInt64 {
+        (UInt64(readBE32(data, at: offset)) << 32) | UInt64(readBE32(data, at: offset + 4))
+    }
+
+    @inline(__always)
+    private static func bytesEqual(_ data: Data, _ expected: [UInt8]) -> Bool {
+        guard data.count == expected.count else { return false }
+        for i in 0..<expected.count where data[i] != expected[i] {
+            return false
+        }
+        return true
     }
 
     // MARK: - Fast Perceptual Thumbnail dHash (64-bit, 9x8 Grayscale)
@@ -490,7 +870,14 @@ public enum PhotoImporter {
     /// (falling back to a tiny 64px decode only when no embedded thumbnail exists).
     /// Returns `nil` for unreadable files or completely flat single-color images.
     public static func computeThumbnailDHash(from url: URL) -> UInt64? {
-        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        if url.pathExtension.lowercased() == "cr3",
+           let cr3Thumb = extractFastCR3ThumbnailCGImage(from: url, maxPixelSize: 160, preferTinyThumb: true) {
+            return computeDHash(from: cr3Thumb)
+        }
+        let sourceOptions: [CFString: Any] = [
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceShouldCacheImmediately: false
+        ]
         guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
             return nil
         }
@@ -504,7 +891,8 @@ public enum PhotoImporter {
             kCGImageSourceCreateThumbnailFromImageIfAbsent: false,
             kCGImageSourceThumbnailMaxPixelSize: 160,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCache: false
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceShouldCacheImmediately: false
         ]
         if let embedded = CGImageSourceCreateThumbnailAtIndex(source, 0, embeddedOptions as CFDictionary) {
             return computeDHash(from: embedded)
@@ -516,7 +904,8 @@ public enum PhotoImporter {
             kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
             kCGImageSourceThumbnailMaxPixelSize: 64,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCache: false
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceShouldCacheImmediately: false
         ]
         guard let small = CGImageSourceCreateThumbnailAtIndex(source, 0, fallbackOptions as CFDictionary) else {
             return nil
@@ -692,18 +1081,7 @@ public enum PhotoImporter {
     }
 
     private static func generateThumbnailAndDHash(from sourceURL: URL, to destURL: URL, maxPixelSize: Int) -> UInt64? {
-        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
-        guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, sourceOptions as CFDictionary) else {
-            return nil
-        }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: false,
-            kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCache: false
-        ]
-        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+        guard let cgImage = loadFastThumbnailCGImage(from: sourceURL, maxPixelSize: maxPixelSize) else {
             return nil
         }
         let dhash = computeDHash(from: cgImage)

@@ -22,6 +22,9 @@ public final class SystemPerformanceMonitor {
 
     private var timerTask: Task<Void, Never>?
     private var lastNpuActiveDate: Date = .distantPast
+    private var activeAppNpuTasks: Int = 0
+    private var accumulatedNpuMsInWindow: Double = 0.0
+    private var accumulatedGpuMsInWindow: Double = 0.0
 
     private init() {
         if let dev = ImagePipeline.shared.metalDevice {
@@ -29,10 +32,31 @@ public final class SystemPerformanceMonitor {
         }
     }
 
-    public func markNpuInference(durationMs: Double) {
+    public func beginAppNpuWork() {
+        activeAppNpuTasks += 1
+        npuActive = true
+        npuStatus = "運算中 (本程式 ANE)"
+        npuPercent = 100.0
+    }
+
+    public func endAppNpuWork(durationMs: Double) {
+        activeAppNpuTasks = max(0, activeAppNpuTasks - 1)
+        accumulatedNpuMsInWindow += max(0.0, durationMs)
         lastNpuMs = durationMs
         lastNpuActiveDate = Date()
-        npuPercent = 100.0
+        if activeAppNpuTasks == 0 {
+            npuActive = false
+            npuStatus = String(format: "剛完成 (%.0f ms)", durationMs)
+        }
+    }
+
+    public func recordAppGpuRender(durationMs: Double) {
+        accumulatedGpuMsInWindow += max(0.0, durationMs)
+        lastRenderMs = durationMs
+    }
+
+    public func markNpuInference(durationMs: Double) {
+        endAppNpuWork(durationMs: durationMs)
     }
 
     public func startMonitoring() {
@@ -52,20 +76,26 @@ public final class SystemPerformanceMonitor {
 
     public func sample() {
         cpuPercent = Self.processCPUUsagePercent()
-        gpuPercent = Self.appleSiliconGPUUtilizationPercent()
+        // Per-app GPU duty cycle over the 800 ms sampling window (0% when idle)
+        gpuPercent = min(100.0, max(0.0, (accumulatedGpuMsInWindow / 800.0) * 100.0))
+        accumulatedGpuMsInWindow = 0.0
+
         memoryMB = Self.processMemoryFootprintMB()
         if let dev = ImagePipeline.shared.metalDevice {
             gpuAllocatedMB = Double(dev.currentAllocatedSize) / (1024.0 * 1024.0)
         }
 
-        if npuActive {
+        // Per-app NPU utilization: 100% while active, or duty cycle over the 800 ms window, 0% when idle
+        if activeAppNpuTasks > 0 || npuActive {
             npuPercent = 100.0
+        } else if accumulatedNpuMsInWindow > 0.1 {
+            npuPercent = min(100.0, max(0.0, (accumulatedNpuMsInWindow / 800.0) * 100.0))
+            accumulatedNpuMsInWindow = 0.0
         } else {
-            let elapsed = Date().timeIntervalSince(lastNpuActiveDate)
-            if elapsed < 2.5 {
-                npuPercent = max(0, (1.0 - elapsed / 2.5) * 100.0)
-            } else {
-                npuPercent = 0.0
+            accumulatedNpuMsInWindow = 0.0
+            npuPercent = 0.0
+            if Date().timeIntervalSince(lastNpuActiveDate) > 3.0 {
+                npuStatus = "閒置 (待機)"
             }
         }
     }

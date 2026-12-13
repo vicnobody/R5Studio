@@ -90,14 +90,12 @@ public struct CurvePoint: Codable, Equatable, Sendable {
 
     public static let defaultPoints: [CurvePoint] = [
         CurvePoint(x: 0.0, y: 0.0),
-        CurvePoint(x: 0.25, y: 0.25),
-        CurvePoint(x: 0.5, y: 0.5),
-        CurvePoint(x: 0.75, y: 0.75),
         CurvePoint(x: 1.0, y: 1.0)
     ]
 }
 
 public enum MasterLook: String, CaseIterable, Identifiable, Codable, Sendable {
+    case appleNative = "Apple"
     case vicStyle = "Vic 風格"
     case vicNeuralLUT = "Vic AI 3D LUT"
     case natural = "自然現實"
@@ -290,6 +288,401 @@ public enum InpaintTier: String, Codable, CaseIterable, Identifiable, Sendable {
     public var id: String { rawValue }
 }
 
+public enum HSLColorBand: String, Codable, CaseIterable, Sendable, Hashable {
+    case red, orange, yellow, green, aqua, blue, purple, magenta
+
+    public var displayName: String {
+        switch self {
+        case .red: return "紅"
+        case .orange: return "橙"
+        case .yellow: return "黃"
+        case .green: return "綠"
+        case .aqua: return "青"
+        case .blue: return "藍"
+        case .purple: return "紫"
+        case .magenta: return "洋紅"
+        }
+    }
+
+    public var centerHueDegrees: Float {
+        switch self {
+        case .red: return 0
+        case .orange: return 30
+        case .yellow: return 60
+        case .green: return 120
+        case .aqua: return 180
+        case .blue: return 240
+        case .purple: return 285
+        case .magenta: return 330
+        }
+    }
+}
+
+public struct HSLChannelAdjustment: Codable, Equatable, Sendable {
+    public var hue: Double = 0.0        // -1.0 ... +1.0
+    public var saturation: Double = 0.0 // -1.0 ... +1.0
+    public var luminance: Double = 0.0  // -1.0 ... +1.0
+    public init(hue: Double = 0, saturation: Double = 0, luminance: Double = 0) {
+        self.hue = hue
+        self.saturation = saturation
+        self.luminance = luminance
+    }
+    public var isZero: Bool {
+        abs(hue) < 0.001 && abs(saturation) < 0.001 && abs(luminance) < 0.001
+    }
+}
+
+public enum SmartEnhanceOverlayMode: String, CaseIterable, Codable, Sendable {
+    case none
+    case depth
+    case subjectMask
+    case skinMask
+
+    public var displayName: String {
+        switch self {
+        case .none: return "正常"
+        case .depth: return "深度圖"
+        case .subjectMask: return "主體"
+        case .skinMask: return "膚色"
+        }
+    }
+}
+
+public enum SmartEnhanceStylePreset: String, CaseIterable, Identifiable, Codable, Sendable {
+    case balanced, cinematic, analogFilm, vividHDR, softPortrait, bwDrama
+
+    public static let uiPresets: [SmartEnhanceStylePreset] = [.balanced, .softPortrait, .vividHDR]
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .balanced: return "均衡"
+        case .cinematic: return "電影青橙"
+        case .analogFilm: return "底片暖調"
+        case .vividHDR: return "風景"
+        case .softPortrait: return "柔美"
+        case .bwDrama: return "黑白高反差"
+        }
+    }
+
+    public func buildSettings(intensity: Double = 1.0) -> SmartEnhanceSettings {
+        let t = min(max(intensity, 0.0), 1.5)
+        switch self {
+        case .balanced:
+            return SmartEnhanceSettings(
+                enabled: true, preset: .balanced, styleIntensity: t,
+                subjectPop: 0.50 * t, landscapeClarity: 0.20 * t,
+                trueToLifeSkin: 0.25 * t, warmGlow: 0.15 * t,
+                vibrance: 0.10 * t, contrast: 1.0, warmth: 0.0
+            )
+        case .cinematic:
+            return SmartEnhanceSettings(
+                enabled: true, preset: .cinematic, styleIntensity: t,
+                subjectPop: 0.65 * t, landscapeClarity: 0.35 * t,
+                trueToLifeSkin: 0.20 * t, warmGlow: 0.30 * t,
+                vibrance: -0.18 * t, contrast: 1.0 + 0.12 * t, warmth: -0.12 * t
+            )
+        case .analogFilm:
+            return SmartEnhanceSettings(
+                enabled: true, preset: .analogFilm, styleIntensity: t,
+                subjectPop: 0.40 * t, landscapeClarity: 0.15 * t,
+                trueToLifeSkin: 0.30 * t, warmGlow: 0.45 * t,
+                vibrance: -0.15 * t, contrast: 1.0 + 0.05 * t, warmth: 0.18 * t
+            )
+        case .vividHDR:
+            return SmartEnhanceSettings(
+                enabled: true, preset: .vividHDR, styleIntensity: t,
+                subjectPop: 0.30 * t, landscapeClarity: 0.40 * t,
+                trueToLifeSkin: 0.15 * t, warmGlow: 0.10 * t,
+                vibrance: 0.28 * t, contrast: 1.0 + 0.03 * t, warmth: 0.0
+            )
+        case .softPortrait:
+            return SmartEnhanceSettings(
+                enabled: true, preset: .softPortrait, styleIntensity: t,
+                subjectPop: 0.70 * t, landscapeClarity: 0.10 * t,
+                trueToLifeSkin: 0.45 * t, warmGlow: 0.55 * t,
+                vibrance: 0.05 * t, contrast: 1.0 - 0.04 * t, warmth: 0.08 * t
+            )
+        case .bwDrama:
+            return SmartEnhanceSettings(
+                enabled: true, preset: .bwDrama, styleIntensity: t,
+                subjectPop: 0.65 * t, landscapeClarity: 0.50 * t,
+                trueToLifeSkin: 0.10 * t, warmGlow: 0.0,
+                vibrance: -1.0, contrast: 1.0 + 0.22 * t, warmth: 0.0, isMonochrome: true
+            )
+        }
+    }
+}
+
+public struct SmartEnhanceSettings: Equatable, Codable, Sendable {
+    public var enabled: Bool = false
+    public var preset: SmartEnhanceStylePreset = .balanced
+    public var styleIntensity: Double = 1.0
+    public var autoLevelEnabled: Bool = true
+    public var autoLevelDegrees: Double = 0.0
+    public var subjectPop: Double = 0.50
+    public var landscapeClarity: Double = 0.20
+    public var trueToLifeSkin: Double = 0.25
+    public var warmGlow: Double = 0.15
+    public var vibrance: Double = 0.10
+    public var exposure: Double = 0.0
+    public var contrast: Double = 1.0
+    public var highlights: Double = 1.0
+    public var shadows: Double = 0.0
+    public var warmth: Double = 0.0
+    public var isMonochrome: Bool = false
+
+    public init(
+        enabled: Bool = false,
+        preset: SmartEnhanceStylePreset = .balanced,
+        styleIntensity: Double = 1.0,
+        autoLevelEnabled: Bool = true,
+        autoLevelDegrees: Double = 0.0,
+        subjectPop: Double = 0.50,
+        landscapeClarity: Double = 0.20,
+        trueToLifeSkin: Double = 0.25,
+        warmGlow: Double = 0.15,
+        vibrance: Double = 0.10,
+        exposure: Double = 0.0,
+        contrast: Double = 1.0,
+        highlights: Double = 1.0,
+        shadows: Double = 0.0,
+        warmth: Double = 0.0,
+        isMonochrome: Bool = false
+    ) {
+        self.enabled = enabled
+        self.preset = preset
+        self.styleIntensity = styleIntensity
+        self.autoLevelEnabled = autoLevelEnabled
+        self.autoLevelDegrees = autoLevelDegrees
+        self.subjectPop = subjectPop
+        self.landscapeClarity = landscapeClarity
+        self.trueToLifeSkin = trueToLifeSkin
+        self.warmGlow = warmGlow
+        self.vibrance = vibrance
+        self.exposure = exposure
+        self.contrast = contrast
+        self.highlights = highlights
+        self.shadows = shadows
+        self.warmth = warmth
+        self.isMonochrome = isMonochrome
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = SmartEnhanceSettings()
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? d.enabled
+        self.preset = try c.decodeIfPresent(SmartEnhanceStylePreset.self, forKey: .preset) ?? d.preset
+        self.styleIntensity = try c.decodeIfPresent(Double.self, forKey: .styleIntensity) ?? d.styleIntensity
+        self.autoLevelEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoLevelEnabled) ?? d.autoLevelEnabled
+        self.autoLevelDegrees = try c.decodeIfPresent(Double.self, forKey: .autoLevelDegrees) ?? d.autoLevelDegrees
+        self.subjectPop = try c.decodeIfPresent(Double.self, forKey: .subjectPop) ?? d.subjectPop
+        self.landscapeClarity = try c.decodeIfPresent(Double.self, forKey: .landscapeClarity) ?? d.landscapeClarity
+        self.trueToLifeSkin = try c.decodeIfPresent(Double.self, forKey: .trueToLifeSkin) ?? d.trueToLifeSkin
+        self.warmGlow = try c.decodeIfPresent(Double.self, forKey: .warmGlow) ?? d.warmGlow
+        self.vibrance = try c.decodeIfPresent(Double.self, forKey: .vibrance) ?? d.vibrance
+        self.exposure = try c.decodeIfPresent(Double.self, forKey: .exposure) ?? d.exposure
+        self.contrast = try c.decodeIfPresent(Double.self, forKey: .contrast) ?? d.contrast
+        self.highlights = try c.decodeIfPresent(Double.self, forKey: .highlights) ?? d.highlights
+        self.shadows = try c.decodeIfPresent(Double.self, forKey: .shadows) ?? d.shadows
+        self.warmth = try c.decodeIfPresent(Double.self, forKey: .warmth) ?? d.warmth
+        self.isMonochrome = try c.decodeIfPresent(Bool.self, forKey: .isMonochrome) ?? d.isMonochrome
+    }
+}
+
+public enum MLEnhanceRerunMode: String, Sendable {
+    case full
+    case gradingOnly
+    case postOnly
+}
+
+public enum MLEnhanceDebugOverlay: String, CaseIterable, Identifiable, Codable, Sendable {
+    case none
+    case p1Skin
+    case p2Subject
+    case p3SkyRaw
+    case p3SkyGuided
+    case p3SkyFinal
+    case p3FoliageRaw
+    case p3FoliageFinal
+    case p3WaterFinal
+    case p3ArchFinal
+    case p4Background
+    case p4Depth
+    case segFormerMap
+    case stage0
+    case stage1
+    case stage2
+    case stage3
+
+    public var id: String { rawValue }
+
+    public static var maskCases: [MLEnhanceDebugOverlay] {
+        [
+            .segFormerMap, .p1Skin, .p2Subject,
+            .p3SkyRaw, .p3SkyGuided, .p3SkyFinal,
+            .p3FoliageRaw, .p3FoliageFinal,
+            .p3WaterFinal, .p3ArchFinal,
+            .p4Background, .p4Depth
+        ]
+    }
+
+    public static var stageCases: [MLEnhanceDebugOverlay] {
+        [.none, .stage0, .stage1, .stage2, .stage3]
+    }
+
+    public var displayName: String {
+        switch self {
+        case .none: return "正常"
+        case .p1Skin: return "P1 BiSeNet 皮膚"
+        case .p2Subject: return "P2 BiRefNet 主體"
+        case .p3SkyRaw: return "P3 天空 (原始)"
+        case .p3SkyGuided: return "P3 天空 (GuidedFilter)"
+        case .p3SkyFinal: return "P3 天空 (最終扣主體)"
+        case .p3FoliageRaw: return "P3 草地 (原始)"
+        case .p3FoliageFinal: return "P3 草地 (最終)"
+        case .p3WaterFinal: return "P3 水景"
+        case .p3ArchFinal: return "P3 建築"
+        case .p4Background: return "P4 背景"
+        case .p4Depth: return "P4 Depth 景深圖"
+        case .segFormerMap: return "SegFormer 語意全圖"
+        case .stage0: return "Stage 0 原圖"
+        case .stage1: return "Stage 1 降噪"
+        case .stage2: return "Stage 2 調色"
+        case .stage3: return "Stage 3 銳化"
+        }
+    }
+
+    public var shortTitle: String {
+        switch self {
+        case .none: return "正常"
+        case .p1Skin: return "P1 皮膚"
+        case .p2Subject: return "P2 主體"
+        case .p3SkyRaw: return "P3 天空(原)"
+        case .p3SkyGuided: return "P3 天空(柔邊)"
+        case .p3SkyFinal: return "P3 天空(最終)"
+        case .p3FoliageRaw: return "P3 草地(原)"
+        case .p3FoliageFinal: return "P3 草地(最終)"
+        case .p3WaterFinal: return "P3 水景"
+        case .p3ArchFinal: return "P3 建築"
+        case .p4Background: return "P4 背景"
+        case .p4Depth: return "P4 景深"
+        case .segFormerMap: return "語意全圖"
+        case .stage0: return "S0 原圖"
+        case .stage1: return "S1 降噪"
+        case .stage2: return "S2 調色"
+        case .stage3: return "S3 銳化"
+        }
+    }
+}
+
+public struct MLAutoRecommendation: Equatable, Codable, Sendable {
+    public var skinRefine: Double = 0.0
+    public var subjectRelativeEV: Double = 0.0
+    public var skyBoost: Double = 0.0
+    public var foliageBoost: Double = 0.0
+    public var backgroundDim: Double = 0.0
+    public var landscapeVibrance: Double = 0.0
+    public var denoiseStrength: Double = 0.0
+    public var diagnosisSummary: String = ""
+
+    public init(
+        skinRefine: Double = 0.0,
+        subjectRelativeEV: Double = 0.0,
+        skyBoost: Double = 0.0,
+        foliageBoost: Double = 0.0,
+        backgroundDim: Double = 0.0,
+        landscapeVibrance: Double = 0.0,
+        denoiseStrength: Double = 0.0,
+        diagnosisSummary: String = ""
+    ) {
+        self.skinRefine = skinRefine
+        self.subjectRelativeEV = subjectRelativeEV
+        self.skyBoost = skyBoost
+        self.foliageBoost = foliageBoost
+        self.backgroundDim = backgroundDim
+        self.landscapeVibrance = landscapeVibrance
+        self.denoiseStrength = denoiseStrength
+        self.diagnosisSummary = diagnosisSummary
+    }
+}
+
+public struct MLEnhanceSettings: Equatable, Codable, Sendable {
+    public var enabled: Bool = false
+    public var skinRefine: Double = 0.0
+    public var subjectRelativeEV: Double = 0.0
+    public var skyBoost: Double = 0.0
+    public var foliageBoost: Double = 0.0
+    public var backgroundDim: Double = 0.0
+    public var landscapeVibrance: Double = 0.0
+    public var lutStrength: Double = 1.0
+    public var denoiseStrength: Double = 0.0
+    public var sharpenStrength: Double = 0.25
+    public var subtractSubjectFromLandscape: Bool = true
+    public var overlayOnOriginal: Bool = true
+    public var lastRecommendation: MLAutoRecommendation? = nil
+
+    public init(
+        enabled: Bool = false,
+        skinRefine: Double = 0.0,
+        subjectRelativeEV: Double = 0.0,
+        skyBoost: Double = 0.0,
+        foliageBoost: Double = 0.0,
+        backgroundDim: Double = 0.0,
+        landscapeVibrance: Double = 0.0,
+        lutStrength: Double = 1.0,
+        denoiseStrength: Double = 0.0,
+        sharpenStrength: Double = 0.25,
+        subtractSubjectFromLandscape: Bool = true,
+        overlayOnOriginal: Bool = true,
+        lastRecommendation: MLAutoRecommendation? = nil
+    ) {
+        self.enabled = enabled
+        self.skinRefine = skinRefine
+        self.subjectRelativeEV = subjectRelativeEV
+        self.skyBoost = skyBoost
+        self.foliageBoost = foliageBoost
+        self.backgroundDim = backgroundDim
+        self.landscapeVibrance = landscapeVibrance
+        self.lutStrength = lutStrength
+        self.denoiseStrength = denoiseStrength
+        self.sharpenStrength = sharpenStrength
+        self.subtractSubjectFromLandscape = subtractSubjectFromLandscape
+        self.overlayOnOriginal = overlayOnOriginal
+        self.lastRecommendation = lastRecommendation
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = MLEnhanceSettings()
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? d.enabled
+        self.skinRefine = try c.decodeIfPresent(Double.self, forKey: .skinRefine) ?? d.skinRefine
+        self.subjectRelativeEV = try c.decodeIfPresent(Double.self, forKey: .subjectRelativeEV) ?? d.subjectRelativeEV
+        self.skyBoost = try c.decodeIfPresent(Double.self, forKey: .skyBoost) ?? d.skyBoost
+        self.foliageBoost = try c.decodeIfPresent(Double.self, forKey: .foliageBoost) ?? d.foliageBoost
+        self.backgroundDim = try c.decodeIfPresent(Double.self, forKey: .backgroundDim) ?? d.backgroundDim
+        self.landscapeVibrance = try c.decodeIfPresent(Double.self, forKey: .landscapeVibrance) ?? d.landscapeVibrance
+        self.lutStrength = try c.decodeIfPresent(Double.self, forKey: .lutStrength) ?? d.lutStrength
+        self.denoiseStrength = try c.decodeIfPresent(Double.self, forKey: .denoiseStrength) ?? d.denoiseStrength
+        self.sharpenStrength = try c.decodeIfPresent(Double.self, forKey: .sharpenStrength) ?? d.sharpenStrength
+        self.subtractSubjectFromLandscape = try c.decodeIfPresent(Bool.self, forKey: .subtractSubjectFromLandscape) ?? d.subtractSubjectFromLandscape
+        self.overlayOnOriginal = try c.decodeIfPresent(Bool.self, forKey: .overlayOnOriginal) ?? d.overlayOnOriginal
+        self.lastRecommendation = try c.decodeIfPresent(MLAutoRecommendation.self, forKey: .lastRecommendation)
+    }
+
+    public mutating func apply(_ rec: MLAutoRecommendation) {
+        self.skinRefine = rec.skinRefine
+        self.subjectRelativeEV = rec.subjectRelativeEV
+        self.skyBoost = rec.skyBoost
+        self.foliageBoost = rec.foliageBoost
+        self.backgroundDim = rec.backgroundDim
+        self.landscapeVibrance = rec.landscapeVibrance
+        self.denoiseStrength = rec.denoiseStrength
+        self.lastRecommendation = rec
+    }
+}
+
 public struct EditParameters: Codable, Equatable, Sendable {
     // Tone & Color
     public var exposure: Double = 0.0          // EV: -4.0 ... +4.0
@@ -312,9 +705,33 @@ public struct EditParameters: Codable, Equatable, Sendable {
     public var curveRed: [CurvePoint] = CurvePoint.defaultPoints
     public var curveGreen: [CurvePoint] = CurvePoint.defaultPoints
     public var curveBlue: [CurvePoint] = CurvePoint.defaultPoints
+    public var colorMixer: [HSLColorBand: HSLChannelAdjustment] = [:]
     public var clarity: Double = 0.0           // -1.0 ... +1.0
     public var sharpness: Double = 0.35        // 0.0 ... +1.0 (default subtle RAW sharpen)
-    public var selectedLook: MasterLook? = nil
+    public var selectedLook: MasterLook? = .appleNative
+    public var styleIntensity: Double = 1.0    // 0.0 ... 1.0 (style strength)
+
+    /// Deterministic, editable Apple baseline tone/color values shared by import and the Apple style button.
+    public static func appleStylePreset(preservingFrom base: EditParameters = EditParameters()) -> EditParameters {
+        var e = base
+        e.exposure = 0.25
+        e.contrast = 0.10
+        e.highlights = 0.15
+        e.shadows = -0.18
+        e.whites = 0.06
+        e.blacks = -0.05
+        e.temperatureShift = 0.0
+        e.tintShift = 0.0
+        e.vibrance = 0.12
+        e.saturation = 0.02
+        e.hueRotation = 0.0
+        e.curvePoints = CurvePoint.defaultPoints
+        e.curveRed = CurvePoint.defaultPoints
+        e.curveGreen = CurvePoint.defaultPoints
+        e.curveBlue = CurvePoint.defaultPoints
+        e.selectedLook = .appleNative
+        return e
+    }
 
     // HDR Rendering
     public var hdrHeadroom: Double = 2.5       // 1.0 ... 4.0 stops
@@ -352,6 +769,12 @@ public struct EditParameters: Codable, Equatable, Sendable {
     // AI Depth Lens Blur / Bokeh
     public var lensBlur: LensBlurConfig = LensBlurConfig()
 
+    // Smart Enhance (MLXStudio 2-stage AI semantic color/tone pipeline)
+    public var smartEnhance: SmartEnhanceSettings = SmartEnhanceSettings()
+
+    // ML Enhance (4-Layer Priority Multi-Model Engine)
+    public var mlEnhance: MLEnhanceSettings = MLEnhanceSettings()
+
     private enum CodingKeys: String, CodingKey {
         case exposure
         case contrast
@@ -371,9 +794,11 @@ public struct EditParameters: Codable, Equatable, Sendable {
         case curveRed
         case curveGreen
         case curveBlue
+        case colorMixer
         case clarity
         case sharpness
         case selectedLook
+        case styleIntensity
         case hdrHeadroom
         case lensCorrectionEnabled
         case lensDistortion
@@ -396,6 +821,8 @@ public struct EditParameters: Codable, Equatable, Sendable {
         case aiColorMatch
         case maskLayers
         case lensBlur
+        case smartEnhance
+        case mlEnhance
     }
 
     public init() {}
@@ -421,9 +848,11 @@ public struct EditParameters: Codable, Equatable, Sendable {
         self.curveRed = try c.decodeIfPresent([CurvePoint].self, forKey: .curveRed) ?? d.curveRed
         self.curveGreen = try c.decodeIfPresent([CurvePoint].self, forKey: .curveGreen) ?? d.curveGreen
         self.curveBlue = try c.decodeIfPresent([CurvePoint].self, forKey: .curveBlue) ?? d.curveBlue
+        self.colorMixer = try c.decodeIfPresent([HSLColorBand: HSLChannelAdjustment].self, forKey: .colorMixer) ?? [:]
         self.clarity = try c.decodeIfPresent(Double.self, forKey: .clarity) ?? d.clarity
         self.sharpness = try c.decodeIfPresent(Double.self, forKey: .sharpness) ?? d.sharpness
         self.selectedLook = try c.decodeIfPresent(MasterLook.self, forKey: .selectedLook)
+        self.styleIntensity = try c.decodeIfPresent(Double.self, forKey: .styleIntensity) ?? 1.0
         self.hdrHeadroom = try c.decodeIfPresent(Double.self, forKey: .hdrHeadroom) ?? d.hdrHeadroom
         self.lensCorrectionEnabled = try c.decodeIfPresent(Bool.self, forKey: .lensCorrectionEnabled) ?? d.lensCorrectionEnabled
         self.lensDistortion = try c.decodeIfPresent(Double.self, forKey: .lensDistortion) ?? d.lensDistortion
@@ -446,6 +875,8 @@ public struct EditParameters: Codable, Equatable, Sendable {
         self.aiColorMatch = try c.decodeIfPresent(ColorMatchSettings.self, forKey: .aiColorMatch)
         self.maskLayers = try c.decodeIfPresent([MaskLayerConfig].self, forKey: .maskLayers) ?? d.maskLayers
         self.lensBlur = try c.decodeIfPresent(LensBlurConfig.self, forKey: .lensBlur) ?? d.lensBlur
+        self.smartEnhance = try c.decodeIfPresent(SmartEnhanceSettings.self, forKey: .smartEnhance) ?? d.smartEnhance
+        self.mlEnhance = try c.decodeIfPresent(MLEnhanceSettings.self, forKey: .mlEnhance) ?? d.mlEnhance
     }
 
     public var isDefault: Bool {
@@ -453,7 +884,8 @@ public struct EditParameters: Codable, Equatable, Sendable {
     }
 
     public var hasToneColorOrStyleEdits: Bool {
-        selectedLook != nil
+        selectedLook != .appleNative
+            || abs(styleIntensity - 1.0) > 0.005
             || abs(exposure) > 0.001
             || abs(contrast) > 0.001
             || abs(highlights) > 0.001
@@ -478,6 +910,8 @@ public struct EditParameters: Codable, Equatable, Sendable {
             || aiColorMatch != nil
             || !maskLayers.isEmpty
             || lensBlur.enabled
+            || smartEnhance.enabled
+            || mlEnhance.enabled
     }
 
     public var hasGeometryOrCropEdits: Bool {

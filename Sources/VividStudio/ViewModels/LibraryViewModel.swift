@@ -1,6 +1,7 @@
 import AppKit
 import CoreImage
 import Foundation
+import ImageIO
 import Observation
 
 public struct EditHistoryEntry: Identifiable, Sendable {
@@ -24,16 +25,64 @@ public enum AIToolMode: String, CaseIterable, Identifiable, Sendable {
 public final class ThumbnailMemoryCache: @unchecked Sendable {
     public static let shared = ThumbnailMemoryCache()
     private let cache = NSCache<NSString, NSImage>()
-    private init() { cache.countLimit = 400 }
+    private init() {
+        cache.countLimit = 400
+        cache.totalCostLimit = 64 * 1024 * 1024
+    }
 
+    /// O(1) memory-only cache lookup with zero disk I/O (safe to call from SwiftUI body).
+    public func cachedImage(for url: URL) -> NSImage? {
+        cache.object(forKey: url.path as NSString)
+    }
+
+    /// Asynchronous off-main-thread thumbnail decode + downsample (`CGImageSource`) with eager decompression.
+    public func loadImage(for url: URL, maxPixelSize: Int = 320) async -> NSImage? {
+        let key = url.path as NSString
+        if let hit = cache.object(forKey: key) {
+            return hit
+        }
+        return await Task.detached(priority: .userInitiated) { [weak self] () -> NSImage? in
+            guard let self, !Task.isCancelled else { return nil }
+            if let hit = self.cache.object(forKey: key) {
+                return hit
+            }
+            guard let decoded = Self.decodeThumbnail(at: url, maxPixelSize: maxPixelSize) else {
+                return nil
+            }
+            self.cache.setObject(decoded.image, forKey: key, cost: decoded.byteCost)
+            return decoded.image
+        }.value
+    }
+
+    /// Synchronous fallback kept for backwards compatibility.
     public func image(for url: URL) -> NSImage? {
         let key = url.path as NSString
         if let hit = cache.object(forKey: key) { return hit }
+        if let decoded = Self.decodeThumbnail(at: url, maxPixelSize: 320) {
+            cache.setObject(decoded.image, forKey: key, cost: decoded.byteCost)
+            return decoded.image
+        }
         if let loaded = NSImage(contentsOf: url) {
-            cache.setObject(loaded, forKey: key)
+            cache.setObject(loaded, forKey: key, cost: 320 * 240 * 4)
             return loaded
         }
         return nil
+    }
+
+    private static func decodeThumbnail(at url: URL, maxPixelSize: Int) -> (image: NSImage, byteCost: Int)? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        let image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        let cost = max(1, cgImage.width * cgImage.height * 4)
+        return (image, cost)
     }
 }
 
@@ -53,21 +102,21 @@ public final class LibraryViewModel {
     // Filters
     public var minimumRating: Int = 0 {
         didSet {
-            if oldValue != minimumRating {
+            if oldValue != minimumRating, !suppressCollectionRebuild {
                 rebuildPhotoCollections()
             }
         }
     }
     public var selectedDateFolder: String? = nil {
         didSet {
-            if oldValue != selectedDateFolder {
+            if oldValue != selectedDateFolder, !suppressCollectionRebuild {
                 rebuildPhotoCollections()
             }
         }
     }
     public var viewingTrash: Bool = false {
         didSet {
-            if oldValue != viewingTrash {
+            if oldValue != viewingTrash, !suppressCollectionRebuild {
                 rebuildPhotoCollections()
             }
         }
@@ -79,9 +128,10 @@ public final class LibraryViewModel {
     public private(set) var datePhotoCounts: [String: Int] = [:]
     public private(set) var filteredPhotos: [PhotoAsset] = []
     public private(set) var trashedPhotos: [PhotoAsset] = []
+    public private(set) var trashedSizeMB: Double = 0.0
     public private(set) var activePhotoCount: Int = 0
     private var activePrimaryPhoto: PhotoAsset?
-    public var activeStyleButtonID: String = "none"
+    public var activeStyleButtonID: String = MasterLook.appleNative.rawValue
 
     // Preview & Rendering
     public var previewCIImage: CIImage?
@@ -99,6 +149,46 @@ public final class LibraryViewModel {
 
     // Panels, Spatial Guides, Crop & Zoom
     public var showSidebar: Bool = false
+    public var showHistogram: Bool = UserDefaults.standard.object(forKey: "VividStudio.ShowHistogram") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(showHistogram, forKey: "VividStudio.ShowHistogram")
+        }
+    }
+    public var showPanelLooks: Bool = UserDefaults.standard.object(forKey: "VividStudio.ShowPanel.Looks") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showPanelLooks, forKey: "VividStudio.ShowPanel.Looks") }
+    }
+    public var showPanelLight: Bool = UserDefaults.standard.object(forKey: "VividStudio.ShowPanel.Light") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showPanelLight, forKey: "VividStudio.ShowPanel.Light") }
+    }
+    public var showPanelColor: Bool = UserDefaults.standard.object(forKey: "VividStudio.ShowPanel.Color") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showPanelColor, forKey: "VividStudio.ShowPanel.Color") }
+    }
+    public var showPanelCurveLevels: Bool = UserDefaults.standard.object(forKey: "VividStudio.ShowPanel.CurveLevels") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showPanelCurveLevels, forKey: "VividStudio.ShowPanel.CurveLevels") }
+    }
+    public var showPanelDetail: Bool = UserDefaults.standard.object(forKey: "VividStudio.ShowPanel.Detail") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showPanelDetail, forKey: "VividStudio.ShowPanel.Detail") }
+    }
+    public var showPanelHDR: Bool = UserDefaults.standard.object(forKey: "VividStudio.ShowPanel.HDR") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showPanelHDR, forKey: "VividStudio.ShowPanel.HDR") }
+    }
+    public var showPanelLensBlur: Bool = UserDefaults.standard.object(forKey: "VividStudio.ShowPanel.LensBlur") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showPanelLensBlur, forKey: "VividStudio.ShowPanel.LensBlur") }
+    }
+    public var showPanelGeometry: Bool = UserDefaults.standard.object(forKey: "VividStudio.ShowPanel.Geometry") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showPanelGeometry, forKey: "VividStudio.ShowPanel.Geometry") }
+    }
+    public func showAllInspectorPanels() {
+        showHistogram = true
+        showPanelLooks = true
+        showPanelLight = true
+        showPanelColor = true
+        showPanelCurveLevels = true
+        showPanelDetail = true
+        showPanelHDR = true
+        showPanelLensBlur = true
+        showPanelGeometry = true
+    }
     public var sidebarPinned: Bool = false
     public var showInspector: Bool = true
     public var showFilmstrip: Bool = true
@@ -109,6 +199,16 @@ public final class LibraryViewModel {
     public var showSpatialGuides: Bool = false
     public var isComputingAutoGeometry: Bool = false
     public var isCropping: Bool = false
+    public var isRotatingGeometry: Bool = false
+    public func setRotatingGeometry(_ rotating: Bool) {
+        if isRotatingGeometry != rotating {
+            isRotatingGeometry = rotating
+            requestPreviewRender(interactive: rotating)
+        }
+    }
+    public var backgroundPreAnalyzeStatus: String? = nil
+    private var backgroundPreAnalyzeTask: Task<Void, Never>?
+    private var lastPreAnalyzePhotoIDs: [UUID] = []
     public var showBeforeAfter: Bool = false
     public var zoomScale: CGFloat = 1.0
     public var panOffset: CGSize = .zero
@@ -160,6 +260,10 @@ public final class LibraryViewModel {
     public var mlModalDetail: String? = nil
     public var mlModalProgress: Double? = nil
     private var mlModalTask: Task<Void, Never>?
+    private var smartEnhanceTask: Task<Void, Never>?
+    private var smartEnhanceToneBackupByPhotoID: [UUID: EditParameters] = [:]
+    private var mlEnhanceTask: Task<Void, Never>?
+    private var mlEnhanceBackupByPhotoID: [UUID: EditParameters] = [:]
 
     public var isGenerativeInpaintAvailable: Bool {
         AppleSiliconAIEngine.shared.isGenerativeInpaintAvailable
@@ -181,6 +285,14 @@ public final class LibraryViewModel {
         SAM2CoreMLService.shared.isAvailable
     }
 
+    public var isSmartEnhanceAvailable: Bool {
+        SmartEnhanceEngine.isModelAvailable
+    }
+
+    public var isMLEnhanceAvailable: Bool {
+        MLEnhanceEngine.isModelAvailable
+    }
+
     private func clearMLModal() {
         mlModalTaskTitle = nil
         mlModalDetail = nil
@@ -190,15 +302,41 @@ public final class LibraryViewModel {
     public func cancelMLModalTask() {
         mlModalTask?.cancel()
         mlModalTask = nil
+        smartEnhanceTask?.cancel()
+        smartEnhanceTask = nil
         clearMLModal()
         isGeneratingMask = false
+        isRunningSmartEnhance = false
         isSearchingSimilar = false
         isIndexingSimilar = false
         similarSearchProgress = nil
         isRunningAITask = false
         isExporting = false
+        syncActiveStyleButtonID(for: activePrimaryPhoto?.edits)
         statusMessage = "已取消模型運算"
         showToast("已取消模型運算", icon: "xmark.circle")
+    }
+
+    public func cancelSmartEnhance() {
+        guard isRunningSmartEnhance || smartEnhanceTask != nil else { return }
+        smartEnhanceTask?.cancel()
+        smartEnhanceTask = nil
+        mlModalTask?.cancel()
+        mlModalTask = nil
+        isRunningSmartEnhance = false
+        clearMLModal()
+        syncActiveStyleButtonID(for: activePrimaryPhoto?.edits)
+    }
+
+    public func cancelMLEnhance() {
+        guard isRunningMLEnhance || mlEnhanceTask != nil || mlEnhanceProgress != nil else { return }
+        mlEnhanceTask?.cancel()
+        mlEnhanceTask = nil
+        isRunningMLEnhance = false
+        mlEnhanceProgress = nil
+        syncActiveStyleButtonID(for: activePrimaryPhoto?.edits)
+        statusMessage = "已取消 ML 修圖"
+        showToast("已取消 ML 修圖", icon: "xmark.circle")
     }
 
     public var masksDirectory: URL? {
@@ -209,8 +347,20 @@ public final class LibraryViewModel {
         guard showMaskOverlay,
               let id = selectedMaskID,
               let layer = primaryPhoto?.edits.maskLayers.first(where: { $0.id == id }),
-              let maskDir = masksDirectory,
-              var mask = VisionMaskService.loadMaskCIImage(fileName: layer.maskFileName, in: maskDir) else {
+              let maskDir = masksDirectory else {
+            return nil
+        }
+        let key = MaskOverlayCacheKey(
+            maskID: id,
+            fileName: layer.maskFileName,
+            invert: layer.invert,
+            feather: layer.feather,
+            maskDirPath: maskDir.path
+        )
+        if cachedMaskOverlayKey == key, let cached = cachedMaskOverlayImage {
+            return cached
+        }
+        guard var mask = VisionMaskService.loadMaskCIImage(fileName: layer.maskFileName, in: maskDir) else {
             return nil
         }
         if layer.invert {
@@ -226,7 +376,10 @@ public final class LibraryViewModel {
                     .cropped(to: mask.extent)
             }
         }
-        return mask
+        let cachedGPU = mask.insertingIntermediate(cache: true)
+        cachedMaskOverlayKey = key
+        cachedMaskOverlayImage = cachedGPU
+        return cachedGPU
     }
 
     // Debug Performance Monitor (enabled by default)
@@ -279,6 +432,21 @@ public final class LibraryViewModel {
         let hdrPreview: Bool
     }
 
+    private struct MaskOverlayCacheKey: Equatable {
+        let maskID: UUID
+        let fileName: String
+        let invert: Bool
+        let feather: Double
+        let maskDirPath: String
+    }
+
+    private struct HistogramCacheKey: Equatable {
+        let photoID: UUID
+        let isBefore: Bool
+        let hdrEnabled: Bool
+        let edits: EditParameters
+    }
+
     private static let folderDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd"
@@ -286,6 +454,12 @@ public final class LibraryViewModel {
         return formatter
     }()
 
+    @ObservationIgnored private var suppressCollectionRebuild: Bool = false
+    @ObservationIgnored private var cachedMaskOverlayKey: MaskOverlayCacheKey?
+    @ObservationIgnored private var cachedMaskOverlayImage: CIImage?
+    @ObservationIgnored private var lastHistogramKey: HistogramCacheKey?
+    @ObservationIgnored private var lastTrashedPhotoIDs: [UUID] = []
+    @ObservationIgnored private var trashedSizeTask: Task<Void, Never>?
     @ObservationIgnored private var photoIndexByID: [UUID: Int] = [:]
     @ObservationIgnored private var photoURLCache: [UUID: URL] = [:]
     @ObservationIgnored private var fileSizeTextCache: [UUID: String] = [:]
@@ -330,17 +504,26 @@ public final class LibraryViewModel {
             self.photos = try await store.loadAllPhotos()
             self.photoURLCache.removeAll()
             self.fileSizeTextCache.removeAll()
-            self.viewingTrash = false
-            self.rebuildPhotoCollections()
-            if let savedID = UserDefaults.standard.string(forKey: Self.lastPrimaryPhotoDefaultsKey)
-                .flatMap(UUID.init(uuidString:)),
-               let savedPhoto = self.photos.first(where: { $0.id == savedID && !$0.isTrashed }) {
-                self.selectedDateFolder = Self.folderDateFormatter.string(from: savedPhoto.captureDate)
-                selectSinglePhoto(savedID)
-            } else if let latestDay = self.dateFolders.last {
-                self.selectedDateFolder = latestDay
-                if let first = self.filteredPhotos.first {
-                    selectSinglePhoto(first.id)
+            let savedID = UserDefaults.standard.string(forKey: Self.lastPrimaryPhotoDefaultsKey)
+                .flatMap(UUID.init(uuidString:))
+            let savedPhoto = savedID.flatMap { id in
+                self.photos.first(where: { $0.id == id && !$0.isTrashed })
+            }
+            if let savedPhoto {
+                batchCollectionUpdate {
+                    self.viewingTrash = false
+                    self.selectedDateFolder = Self.folderDateFormatter.string(from: savedPhoto.captureDate)
+                }
+                selectSinglePhoto(savedPhoto.id)
+            } else {
+                batchCollectionUpdate {
+                    self.viewingTrash = false
+                }
+                if let latestDay = self.dateFolders.last {
+                    self.selectedDateFolder = latestDay
+                    if let first = self.filteredPhotos.first {
+                        selectSinglePhoto(first.id)
+                    }
                 }
             }
             refreshMountedCards()
@@ -516,6 +699,16 @@ public final class LibraryViewModel {
 
     // MARK: - Computed Properties & Cached Collections
 
+    private func batchCollectionUpdate(_ updates: () -> Void) {
+        let previous = suppressCollectionRebuild
+        suppressCollectionRebuild = true
+        updates()
+        suppressCollectionRebuild = previous
+        if !suppressCollectionRebuild {
+            rebuildPhotoCollections()
+        }
+    }
+
     private func rebuildPhotoCollections() {
         var indexMap: [UUID: Int] = [:]
         indexMap.reserveCapacity(photos.count)
@@ -568,15 +761,180 @@ public final class LibraryViewModel {
         if selectionAnchorID == nil, let primaryPhotoID {
             selectionAnchorID = primaryPhotoID
         }
+        refreshTrashedSizeIfNeeded(trashed: trashed)
+        let newIDs = filtered.map(\.id)
+        if !isImporting && newIDs != lastPreAnalyzePhotoIDs {
+            lastPreAnalyzePhotoIDs = newIDs
+            scheduleBackgroundPreAnalysis()
+        }
     }
 
-    public var trashedSizeMB: Double {
-        let totalBytes = trashedPhotos.reduce(Int64(0)) { sum, photo in
-            let url = photoURLCache[photo.id] ?? libraryRoot.appendingPathComponent(photo.relativePath)
-            let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-            return sum + Int64(bytes)
+    public func cancelBackgroundPreAnalysis() {
+        backgroundPreAnalyzeTask?.cancel()
+        backgroundPreAnalyzeTask = nil
+        backgroundPreAnalyzeStatus = nil
+    }
+
+    public func scheduleBackgroundPreAnalysis() {
+        cancelBackgroundPreAnalysis()
+        guard !viewingTrash, let catalog, !filteredPhotos.isEmpty else { return }
+        guard SmartEnhanceEngine.isModelAvailable || MLEnhanceEngine.isModelAvailable else { return }
+
+        let allVisible = filteredPhotos
+        var ordered: [PhotoAsset] = []
+        if let primaryID = primaryPhotoID, let idx = allVisible.firstIndex(where: { $0.id == primaryID }) {
+            ordered.append(allVisible[idx])
+            var offset = 1
+            while ordered.count < min(60, allVisible.count) {
+                let right = idx + offset
+                let left = idx - offset
+                if right < allVisible.count { ordered.append(allVisible[right]) }
+                if ordered.count < min(60, allVisible.count), left >= 0 { ordered.append(allVisible[left]) }
+                if right >= allVisible.count && left < 0 { break }
+                offset += 1
+            }
+        } else {
+            ordered = Array(allVisible.prefix(60))
         }
-        return Double(totalBytes) / (1024.0 * 1024.0)
+        let isHDR = hdrPreviewEnabled
+
+        backgroundPreAnalyzeTask = Task(priority: .background) { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard !Task.isCancelled, let self else { return }
+
+            func waitWhileForegroundBusy() async -> Bool {
+                while !Task.isCancelled {
+                    let busy = await MainActor.run {
+                        self.isRunningSmartEnhance || self.isRunningMLEnhance || self.isRenderingPreview || self.isImporting
+                    }
+                    if !busy { return true }
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                }
+                return false
+            }
+
+            if SmartEnhanceEngine.isModelAvailable {
+                for photo in ordered {
+                    guard await waitWhileForegroundBusy(), !Task.isCancelled else { return }
+                    let url: URL
+                    if let cachedURL = await MainActor.run(body: { self.photoURLCache[photo.id] }) {
+                        url = cachedURL
+                    } else {
+                        url = await catalog.fileURL(for: photo)
+                        await MainActor.run { self.photoURLCache[photo.id] = url }
+                    }
+                    if SmartEnhanceEngine.shared.cachedAnalysis(for: url) != nil { continue }
+
+                    await MainActor.run {
+                        self.backgroundPreAnalyzeStatus = "背景智慧預分析：\(photo.fileName)"
+                    }
+                    let baseCI: CIImage? = await Task.detached(priority: .background) {
+                        ImagePipeline.shared.renderCIImage(
+                            from: url,
+                            edits: EditParameters(),
+                            maxLongEdge: 768,
+                            hdrEnabled: isHDR
+                        )
+                    }.value
+                    guard !Task.isCancelled else { return }
+                    if let baseCI {
+                        _ = await SmartEnhanceEngine.shared.analyze(
+                            url: url,
+                            sourceImage: baseCI,
+                            context: ImagePipeline.shared.context,
+                            force: false
+                        )
+                    }
+                    try? await Task.sleep(nanoseconds: 80_000_000)
+                }
+            }
+
+            if MLEnhanceEngine.isModelAvailable {
+                let starred = ordered.filter { $0.rating >= 1 }
+                for photo in starred {
+                    guard await waitWhileForegroundBusy(), !Task.isCancelled else { return }
+                    let url: URL
+                    if let cachedURL = await MainActor.run(body: { self.photoURLCache[photo.id] }) {
+                        url = cachedURL
+                    } else {
+                        url = await catalog.fileURL(for: photo)
+                        await MainActor.run { self.photoURLCache[photo.id] = url }
+                    }
+                    if MLEnhanceEngine.shared.cachedAnalysis(for: url) != nil { continue }
+
+                    await MainActor.run {
+                        self.backgroundPreAnalyzeStatus = "背景 ML 預分析（★）：\(photo.fileName)"
+                    }
+                    var stage0Edits = EditParameters()
+                    stage0Edits.exposure = photo.edits.exposure
+                    stage0Edits.contrast = photo.edits.contrast
+                    stage0Edits.highlights = photo.edits.highlights
+                    stage0Edits.shadows = photo.edits.shadows
+                    stage0Edits.whites = photo.edits.whites
+                    stage0Edits.blacks = photo.edits.blacks
+                    stage0Edits.temperatureShift = photo.edits.temperatureShift
+                    stage0Edits.tintShift = photo.edits.tintShift
+                    stage0Edits.vibrance = photo.edits.vibrance
+                    stage0Edits.saturation = photo.edits.saturation
+                    stage0Edits.selectedLook = .appleNative
+
+                    let stage0CI: CIImage? = await Task.detached(priority: .background) {
+                        ImagePipeline.shared.renderCIImage(
+                            from: url,
+                            edits: stage0Edits,
+                            maxLongEdge: 1280,
+                            hdrEnabled: isHDR
+                        )
+                    }.value
+                    guard !Task.isCancelled else { return }
+                    if let stage0CI {
+                        _ = await MLEnhanceEngine.shared.analyze(
+                            url: url,
+                            sourceImage: stage0CI,
+                            settings: photo.edits.mlEnhance,
+                            mode: .full
+                        )
+                        await MainActor.run {
+                            if self.primaryPhotoID == photo.id {
+                                self.mlEnhanceAnalysisRevision &+= 1
+                            }
+                        }
+                    }
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                }
+            }
+
+            await MainActor.run {
+                self.backgroundPreAnalyzeStatus = nil
+            }
+        }
+    }
+
+    private func refreshTrashedSizeIfNeeded(trashed: [PhotoAsset]) {
+        let trashedIDs = trashed.map(\.id)
+        guard trashedIDs != lastTrashedPhotoIDs else { return }
+        lastTrashedPhotoIDs = trashedIDs
+        trashedSizeTask?.cancel()
+        if trashed.isEmpty {
+            trashedSizeMB = 0.0
+            return
+        }
+        let urls: [URL] = trashed.map { photo in
+            photoURLCache[photo.id] ?? libraryRoot.appendingPathComponent(photo.relativePath)
+        }
+        trashedSizeTask = Task { [weak self] in
+            let totalBytes = await Task.detached(priority: .utility) { () -> Int64 in
+                var sum: Int64 = 0
+                for url in urls {
+                    if Task.isCancelled { return 0 }
+                    let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+                    sum += Int64(bytes)
+                }
+                return sum
+            }.value
+            guard !Task.isCancelled, let self, self.lastTrashedPhotoIDs == trashedIDs else { return }
+            self.trashedSizeMB = Double(totalBytes) / (1024.0 * 1024.0)
+        }
     }
 
     public var activeScopeLabel: String {
@@ -586,8 +944,10 @@ public final class LibraryViewModel {
 
     public func selectDateScope(_ dateFolder: String?) {
         let wasViewingTrash = viewingTrash
-        viewingTrash = false
-        selectedDateFolder = dateFolder
+        batchCollectionUpdate {
+            viewingTrash = false
+            selectedDateFolder = dateFolder
+        }
         if wasViewingTrash || primaryPhotoID == nil || !filteredPhotos.contains(where: { $0.id == primaryPhotoID }) {
             if let first = filteredPhotos.first {
                 selectSinglePhoto(first.id)
@@ -705,10 +1065,21 @@ public final class LibraryViewModel {
         guard let catalog, !trashedPhotos.isEmpty else { return }
         let idsToDelete = trashedPhotos.map(\.id)
         let idSet = Set(idsToDelete)
+        let trashedSnapshot = trashedPhotos
         let fallbackMB = trashedSizeMB
 
         Task {
             do {
+                for photo in trashedSnapshot {
+                    let url: URL
+                    if let cached = self.photoURLCache[photo.id] {
+                        url = cached
+                    } else {
+                        url = await catalog.fileURL(for: photo)
+                    }
+                    MLEnhanceEngine.shared.deleteDiskCache(for: url)
+                    SmartEnhanceEngine.shared.invalidate(for: url)
+                }
                 let reclaimedBytes = try await catalog.permanentlyDeletePhotos(ids: idsToDelete)
                 self.photos.removeAll { idSet.contains($0.id) }
                 for id in idSet {
@@ -848,7 +1219,7 @@ public final class LibraryViewModel {
         return !photo.edits.isDefault
     }
 
-    public func photoEditCategories(_ photo: PhotoAsset) -> (toneColorStyle: Bool, geometryCrop: Bool) {
+    public func photoEditCategories(_ photo: PhotoAsset) -> (toneColorStyle: Bool, geometryCrop: Bool, mlEnhanced: Bool) {
         let edits: EditParameters
         if let active = activePrimaryPhoto, active.id == photo.id {
             edits = active.edits
@@ -857,7 +1228,7 @@ public final class LibraryViewModel {
         } else {
             edits = photo.edits
         }
-        return (edits.hasToneColorOrStyleEdits, edits.hasGeometryOrCropEdits)
+        return (edits.hasToneColorOrStyleEdits, edits.hasGeometryOrCropEdits, edits.mlEnhance.enabled)
     }
 
     public func editSummaryItems(for edits: EditParameters) -> [String] {
@@ -958,7 +1329,11 @@ public final class LibraryViewModel {
             activeStyleButtonID = ""
             return
         }
-        if let look = edits.selectedLook {
+        if edits.mlEnhance.enabled {
+            activeStyleButtonID = "mlEdit"
+        } else if edits.smartEnhance.enabled {
+            activeStyleButtonID = "smartEdit"
+        } else if let look = edits.selectedLook {
             activeStyleButtonID = look.rawValue
         } else if edits.isDefault {
             activeStyleButtonID = "none"
@@ -1039,6 +1414,9 @@ public final class LibraryViewModel {
         showBeforeAfter = false
         selectedMaskID = nil
         showMaskOverlay = false
+        cachedMaskOverlayKey = nil
+        cachedMaskOverlayImage = nil
+        lastHistogramKey = nil
         stagedAIEdits = nil
         stagedAIActionLabels.removeAll()
         aiMaskStrokes.removeAll()
@@ -1066,6 +1444,9 @@ public final class LibraryViewModel {
     }
 
     public func selectSinglePhoto(_ id: UUID) {
+        cancelBackgroundPreAnalysis()
+        cancelSmartEnhance()
+        cancelMLEnhance()
         selectedPhotoIDs = [id]
         selectionAnchorID = id
         activatePrimaryPhoto(id)
@@ -1122,12 +1503,19 @@ public final class LibraryViewModel {
 
     private func loadHistoryGraphIfNeeded(for photoID: UUID) {
         guard historyGraphs[photoID] == nil, let catalog else { return }
-        let currentEdits = photos.first(where: { $0.id == photoID })?.edits ?? EditParameters()
+        let currentEdits: EditParameters = {
+            if let idx = photoIndexByID[photoID], idx < photos.count, photos[idx].id == photoID {
+                return photos[idx].edits
+            }
+            return photos.first(where: { $0.id == photoID })?.edits ?? EditParameters()
+        }()
         Task {
             if let loaded = try? await catalog.loadHistoryGraph(for: photoID) {
                 self.historyGraphs[photoID] = loaded
                 if let node = loaded.nodes.first(where: { $0.id == loaded.currentNodeID }),
-                   let idx = self.photos.firstIndex(where: { $0.id == photoID }) {
+                   let idx = self.photoIndexByID[photoID] ?? self.photos.firstIndex(where: { $0.id == photoID }),
+                   idx < self.photos.count,
+                   self.photos[idx].id == photoID {
                     self.photos[idx].edits = node.edits
                     if self.primaryPhotoID == photoID {
                         self.activePrimaryPhoto = self.photos[idx]
@@ -1278,10 +1666,12 @@ public final class LibraryViewModel {
         guard !targetIDs.isEmpty else { return }
 
         flushPendingPrimaryEdits()
-        for idx in photos.indices where targetIDs.contains(photos[idx].id) {
-            photos[idx].rating = clamped
-            if photos[idx].id == primaryPhotoID {
-                activePrimaryPhoto?.rating = clamped
+        for id in targetIDs {
+            if let idx = photoIndexByID[id], idx < photos.count, photos[idx].id == id {
+                photos[idx].rating = clamped
+                if id == primaryPhotoID {
+                    activePrimaryPhoto?.rating = clamped
+                }
             }
         }
         rebuildPhotoCollections()
@@ -1517,22 +1907,34 @@ public final class LibraryViewModel {
 
     public func resetPrimaryEdits() {
         styleActionGeneration &+= 1
-        activeStyleButtonID = "none"
+        activeStyleButtonID = MasterLook.appleNative.rawValue
         updatePrimaryEdits(label: "重設全部") { edits in
             edits = EditParameters()
         }
     }
 
     public func resetLookAndTone() {
+        cancelBackgroundPreAnalysis()
+        cancelSmartEnhance()
+        cancelMLEnhance()
         styleActionGeneration &+= 1
+        if let asset = primaryPhoto, asset.edits.mlEnhance.enabled {
+            mlEnhanceBackupByPhotoID[asset.id] = asset.edits
+        }
         activeStyleButtonID = "none"
-        updatePrimaryEdits(label: "重設風格與色調") { edits in
+        smartEnhanceOverlay = .none
+        mlEnhanceOverlay = .none
+        updatePrimaryEdits(label: "無風格（原圖）") { edits in
             edits = ImagePipeline.shared.resetToneAndColor(preservingGeometryFrom: edits)
+            edits.selectedLook = nil
+            edits.styleIntensity = 1.0
+            edits.smartEnhance.enabled = false
+            edits.mlEnhance.enabled = false
             edits.aiColorMatch = nil
             edits.aiColorMatchSourceId = nil
         }
-        statusMessage = L("已重設風格與色調", "Reset look and tone")
-        showToast(L("已重設風格與色調", "Reset Look & Tone"), icon: "arrow.counterclockwise")
+        statusMessage = "已切換為無風格（純淨 RAW 原圖，關閉 Apple 優化）"
+        showToast("已切換為無風格（原圖）", icon: "arrow.counterclockwise")
     }
 
     // MARK: - Per-Section Reset & Auto
@@ -1566,7 +1968,6 @@ public final class LibraryViewModel {
                 e.shadows = auto.shadows
                 e.whites = auto.whites
                 e.blacks = auto.blacks
-                e.selectedLook = nil
             }
             self.syncActiveStyleButtonID(for: self.activePrimaryPhoto?.edits)
         }
@@ -1591,7 +1992,6 @@ public final class LibraryViewModel {
             e.vibrance = 0.16
             e.saturation = 0.04
             e.hueRotation = 0.0
-            e.selectedLook = nil
         }
         syncActiveStyleButtonID(for: activePrimaryPhoto?.edits)
     }
@@ -1644,7 +2044,6 @@ public final class LibraryViewModel {
         styleActionGeneration &+= 1
         updatePrimaryEdits(label: "自動細節") { e in
             e.clarity = 0.14; e.sharpness = 0.45
-            e.selectedLook = nil
         }
         syncActiveStyleButtonID(for: activePrimaryPhoto?.edits)
     }
@@ -1801,6 +2200,510 @@ public final class LibraryViewModel {
         }
     }
 
+    public var customStylesRevision: Int = 0
+    public var showStyleEditorMode: Bool = false
+    public var isRunningSmartEnhance: Bool = false
+    public var smartEnhanceOverlay: SmartEnhanceOverlayMode = .none {
+        didSet {
+            if oldValue != smartEnhanceOverlay {
+                requestPreviewRender(interactive: true)
+            }
+        }
+    }
+
+    public var isRunningMLEnhance: Bool = false
+    public var mlEnhanceProgress: MLEnhanceProgressState? = nil
+    public var mlEnhanceOverlay: MLEnhanceDebugOverlay = .none {
+        didSet {
+            if oldValue != mlEnhanceOverlay {
+                requestPreviewRender(interactive: true)
+            }
+        }
+    }
+    public var mlEnhanceAnalysisRevision: Int = 0
+
+    public var currentMLEnhanceAnalysis: MLEnhanceAnalysis? {
+        let _ = mlEnhanceAnalysisRevision
+        guard let asset = primaryPhoto else { return nil }
+        let url = photoURLCache[asset.id] ?? libraryRoot.appendingPathComponent(asset.relativePath)
+        return MLEnhanceEngine.shared.cachedAnalysis(for: url)
+    }
+
+    public var experienceSampleCount: Int {
+        VicPreferenceLearner.shared.totalAbstractSamples
+    }
+
+    public func notifyCustomStylesChanged() {
+        customStylesRevision &+= 1
+    }
+
+    public func applyCustomAbstractStyle(_ style: CustomAbstractStyle) {
+        guard let asset = primaryPhoto, let catalog else { return }
+        styleActionGeneration &+= 1
+        let gen = styleActionGeneration
+        let targetID = asset.id
+        let isHDR = hdrPreviewEnabled
+        activeStyleButtonID = "custom_\(style.slotIndex)"
+        statusMessage = "正在套用自訂風格「\(style.name)」..."
+
+        Task {
+            let url = await catalog.fileURL(for: asset)
+            let result = await Task.detached(priority: .userInitiated) { () -> (edits: EditParameters, summary: String, bucket: String) in
+                let sourceKind: ImageSourceKind = ImagePipeline.isRawURL(url) ? .linearRAW : .developedSDR
+                let baseImage = ImagePipeline.shared.renderCIImage(
+                    from: url,
+                    edits: EditParameters(),
+                    maxLongEdge: 512,
+                    hdrEnabled: isHDR
+                )
+                let stats: ImageAnalysisStats = baseImage.map {
+                    AdaptiveStyleEngine.analyze(linearImage: $0, url: url, metadata: nil, context: ImagePipeline.shared.context)
+                } ?? .fallback(sourceKind: sourceKind)
+                let solved = VicPreferenceLearner.shared.synthesizeEdits(
+                    for: stats,
+                    target: style.target,
+                    styleName: style.name,
+                    hdrEnabled: isHDR
+                )
+                return (solved.edits, solved.summary, VicPreferenceLearner.sceneBucket(for: stats))
+            }.value
+            guard self.primaryPhotoID == targetID, self.styleActionGeneration == gen else { return }
+            self.updatePrimaryEdits(label: "風格：\(style.name)") { edits in
+                edits.exposure = result.edits.exposure
+                edits.contrast = result.edits.contrast
+                edits.highlights = result.edits.highlights
+                edits.shadows = result.edits.shadows
+                edits.whites = result.edits.whites
+                edits.blacks = result.edits.blacks
+                edits.temperatureShift = result.edits.temperatureShift
+                edits.tintShift = result.edits.tintShift
+                edits.vibrance = result.edits.vibrance
+                edits.saturation = result.edits.saturation
+                edits.selectedLook = nil
+            }
+            self.styleBaselineByPhotoID[targetID] = (result.edits, result.bucket)
+            self.activeStyleButtonID = "custom_\(style.slotIndex)"
+            self.statusMessage = result.summary
+            self.showToast("已套用自訂風格「\(style.name)」", icon: "wand.and.stars")
+        }
+    }
+
+    /// Apply the user's learned abstract "經驗" style by dynamically solving per-photo parameters
+    /// so the current image reaches the learned visual signature.
+    public func applyExperienceStyle() {
+        guard let asset = primaryPhoto, let catalog else { return }
+        styleActionGeneration &+= 1
+        let gen = styleActionGeneration
+        let targetID = asset.id
+        let isHDR = hdrPreviewEnabled
+        activeStyleButtonID = "experience"
+        statusMessage = "正在分析影像並套用「經驗」風格..."
+
+        Task {
+            let url = await catalog.fileURL(for: asset)
+            let result = await Task.detached(priority: .userInitiated) { () -> (edits: EditParameters, summary: String, bucket: String) in
+                let sourceKind: ImageSourceKind = ImagePipeline.isRawURL(url) ? .linearRAW : .developedSDR
+                let baseImage = ImagePipeline.shared.renderCIImage(
+                    from: url,
+                    edits: EditParameters(),
+                    maxLongEdge: 512,
+                    hdrEnabled: isHDR
+                )
+                let stats: ImageAnalysisStats
+                if let img = baseImage {
+                    stats = AdaptiveStyleEngine.analyze(linearImage: img, url: url, metadata: nil, context: ImagePipeline.shared.context)
+                } else {
+                    stats = .fallback(sourceKind: sourceKind)
+                }
+                let solved = VicPreferenceLearner.shared.synthesizeExperienceEdits(for: stats, hdrEnabled: isHDR)
+                let bucket = VicPreferenceLearner.sceneBucket(for: stats)
+                return (solved.edits, solved.summary, bucket)
+            }.value
+            guard self.primaryPhotoID == targetID, self.styleActionGeneration == gen else { return }
+            self.updatePrimaryEdits(label: "經驗風格") { edits in
+                // Only apply tone/color style fields; preserve spatial geometry, crop, lens correction, detail, and masks!
+                edits.exposure = result.edits.exposure
+                edits.contrast = result.edits.contrast
+                edits.highlights = result.edits.highlights
+                edits.shadows = result.edits.shadows
+                edits.whites = result.edits.whites
+                edits.blacks = result.edits.blacks
+                edits.temperatureShift = result.edits.temperatureShift
+                edits.tintShift = result.edits.tintShift
+                edits.vibrance = result.edits.vibrance
+                edits.saturation = result.edits.saturation
+                edits.selectedLook = nil
+            }
+            self.styleBaselineByPhotoID[targetID] = (result.edits, result.bucket)
+            self.activeStyleButtonID = "experience"
+            self.statusMessage = result.summary
+            self.showToast("已套用「經驗」風格", icon: "brain.head.profile")
+        }
+    }
+
+    public func activateOrRerunSmartEnhance(forceRerun: Bool = false, applyPreset: Bool = true) {
+        guard !isRunningSmartEnhance, let asset = primaryPhoto, let catalog else { return }
+        guard isSmartEnhanceAvailable else {
+            statusMessage = "無法啟動智慧修圖：請先於 AI 模型管理員下載 DepthAnythingV2Small 模型"
+            showToast("請先下載 DepthAnythingV2Small 模型以啟用智慧修圖", icon: "exclamationmark.triangle")
+            return
+        }
+        if asset.edits.mlEnhance.enabled {
+            mlEnhanceBackupByPhotoID[asset.id] = asset.edits
+        }
+        mlEnhanceOverlay = .none
+        cancelBackgroundPreAnalysis()
+        cancelSmartEnhance()
+        styleActionGeneration &+= 1
+        let gen = styleActionGeneration
+        let targetID = asset.id
+        let isHDR = hdrPreviewEnabled
+        let existing = asset.edits.smartEnhance
+
+        isRunningSmartEnhance = true
+        activeStyleButtonID = "smartEdit"
+        statusMessage = "正在執行智慧修圖 Stage A（ANE / Guided Filter 遮罩與水平分析）..."
+
+        let task = Task {
+            let url = await catalog.fileURL(for: asset)
+            guard !Task.isCancelled else {
+                self.isRunningSmartEnhance = false
+                self.smartEnhanceTask = nil
+                self.clearMLModal()
+                return
+            }
+
+            let needsAnalysis = forceRerun || SmartEnhanceEngine.shared.cachedAnalysis(for: url) == nil
+            if needsAnalysis {
+                self.mlModalTaskTitle = "正在執行智慧修圖"
+                self.mlModalDetail = "使用 ANE 與 Metal Guided Filter 分析地平線、深度、主體與膚色遮罩..."
+                self.mlModalProgress = 0.25
+            }
+
+            let baseCI = await Task.detached(priority: .userInitiated) {
+                ImagePipeline.shared.renderCIImage(
+                    from: url,
+                    edits: EditParameters(),
+                    maxLongEdge: 1024,
+                    hdrEnabled: isHDR
+                )
+            }.value
+            guard !Task.isCancelled else {
+                self.isRunningSmartEnhance = false
+                self.smartEnhanceTask = nil
+                self.clearMLModal()
+                return
+            }
+
+            if needsAnalysis {
+                self.mlModalProgress = 0.65
+            }
+
+            let analysis: SmartEnhanceAnalysis
+            if let baseCI {
+                analysis = await SmartEnhanceEngine.shared.analyze(
+                    url: url,
+                    sourceImage: baseCI,
+                    context: ImagePipeline.shared.context,
+                    force: forceRerun,
+                    onProgress: { [weak self] progress, detail in
+                        guard needsAnalysis else { return }
+                        Task { @MainActor [weak self] in
+                            guard let self, self.isRunningSmartEnhance else { return }
+                            self.mlModalProgress = progress
+                            self.mlModalDetail = detail
+                        }
+                    }
+                )
+            } else {
+                analysis = SmartEnhanceAnalysis()
+            }
+
+            guard !Task.isCancelled, self.primaryPhotoID == targetID, self.styleActionGeneration == gen else {
+                self.isRunningSmartEnhance = false
+                self.smartEnhanceTask = nil
+                self.clearMLModal()
+                return
+            }
+
+            let preset = existing.preset
+            let intensity = existing.styleIntensity
+            let savedBackup = (!forceRerun) ? self.smartEnhanceToneBackupByPhotoID[targetID] : nil
+            self.updatePrimaryEdits(label: forceRerun ? "重新智慧修圖" : "智慧修圖") { edits in
+                if let backup = savedBackup {
+                    edits.exposure = backup.exposure
+                    edits.contrast = backup.contrast
+                    edits.highlights = backup.highlights
+                    edits.shadows = backup.shadows
+                    edits.whites = backup.whites
+                    edits.blacks = backup.blacks
+                    edits.temperatureShift = backup.temperatureShift
+                    edits.tintShift = backup.tintShift
+                    edits.vibrance = backup.vibrance
+                    edits.saturation = backup.saturation
+                    edits.hueRotation = backup.hueRotation
+                    var next = backup.smartEnhance
+                    next.enabled = true
+                    next.autoLevelDegrees = analysis.autoLevelDegrees
+                    edits.smartEnhance = next
+                } else {
+                    var next: SmartEnhanceSettings
+                    if applyPreset {
+                        next = preset.buildSettings(intensity: intensity)
+                        next.autoLevelEnabled = existing.autoLevelEnabled
+                    } else {
+                        next = existing
+                        next.enabled = true
+                    }
+                    next.autoLevelDegrees = analysis.autoLevelDegrees
+                    edits.smartEnhance = next
+                }
+                edits.mlEnhance.enabled = false
+                edits.selectedLook = nil
+            }
+
+            self.isRunningSmartEnhance = false
+            self.smartEnhanceTask = nil
+            self.clearMLModal()
+            self.activeStyleButtonID = "smartEdit"
+            self.scheduleHistogramRender()
+            self.statusMessage = String(
+                format: "智慧修圖就緒：水平 %.1f°、人臉 %d 個（ANE + Guided Filter）",
+                analysis.autoLevelDegrees, analysis.faceCount
+            )
+            self.showToast("已啟用智慧修圖", icon: "bolt.fill")
+        }
+        smartEnhanceTask = task
+        mlModalTask = task
+    }
+
+    public func selectSmartEnhancePreset(_ preset: SmartEnhanceStylePreset) {
+        guard let asset = primaryPhoto else { return }
+        let current = asset.edits.smartEnhance
+        let intensity = current.styleIntensity
+        updatePrimaryEdits(label: "智慧修圖：\(preset.displayName)") { edits in
+            var next = preset.buildSettings(intensity: intensity)
+            next.autoLevelEnabled = current.autoLevelEnabled
+            next.autoLevelDegrees = current.autoLevelDegrees
+            edits.smartEnhance = next
+            edits.selectedLook = nil
+        }
+        activeStyleButtonID = "smartEdit"
+    }
+
+    private func applyCachedMLEnhance(
+        _ cached: MLEnhanceAnalysis,
+        targetID: UUID,
+        existing: MLEnhanceSettings
+    ) {
+        let savedBackup = !existing.enabled ? mlEnhanceBackupByPhotoID[targetID] : nil
+        updatePrimaryEdits(label: "ML 修圖（快取）") { edits in
+            if let backup = savedBackup {
+                edits.mlEnhance = backup.mlEnhance
+                edits.mlEnhance.enabled = true
+            } else {
+                var next = existing
+                next.enabled = true
+                if next.lastRecommendation == nil {
+                    next.apply(cached.recommendation)
+                }
+                edits.mlEnhance = next
+            }
+            edits.smartEnhance.enabled = false
+            edits.selectedLook = nil
+        }
+        mlEnhanceAnalysisRevision &+= 1
+        activeStyleButtonID = "mlEdit"
+        scheduleHistogramRender()
+        statusMessage = "已載入快取的 ML 修圖：" + cached.recommendation.diagnosisSummary
+    }
+
+    public func activateOrRerunMLEnhance(mode: MLEnhanceRerunMode = .full, forceRerun: Bool = false) {
+        guard !isRunningMLEnhance, let asset = primaryPhoto, let catalog else { return }
+        guard isMLEnhanceAvailable else {
+            statusMessage = "無法啟動 ML 修圖：請確認模型已放置於 ~/Library/Application Support/R5Studio/Models/"
+            showToast("缺少 ML 修圖模型（SegFormer / RMBG-2 / DepthAnything）", icon: "exclamationmark.triangle")
+            return
+        }
+        cancelBackgroundPreAnalysis()
+        cancelSmartEnhance()
+        cancelMLEnhance()
+        styleActionGeneration &+= 1
+        let gen = styleActionGeneration
+        let targetID = asset.id
+        let isHDR = hdrPreviewEnabled
+        let existing = asset.edits.mlEnhance
+
+        if mode == .full && !forceRerun {
+            let candidateURL = photoURLCache[targetID] ?? libraryRoot.appendingPathComponent(asset.relativePath)
+            if let cached = MLEnhanceEngine.shared.cachedAnalysis(for: candidateURL) {
+                applyCachedMLEnhance(cached, targetID: targetID, existing: existing)
+                return
+            }
+        }
+
+        let task = Task {
+            let url = await catalog.fileURL(for: asset)
+            self.photoURLCache[targetID] = url
+            guard !Task.isCancelled, self.primaryPhotoID == targetID, self.styleActionGeneration == gen else {
+                self.isRunningMLEnhance = false
+                self.mlEnhanceProgress = nil
+                self.mlEnhanceTask = nil
+                return
+            }
+
+            if mode == .full && !forceRerun, let cached = MLEnhanceEngine.shared.cachedAnalysis(for: url) {
+                self.applyCachedMLEnhance(cached, targetID: targetID, existing: existing)
+                self.mlEnhanceTask = nil
+                return
+            }
+
+            self.isRunningMLEnhance = true
+            self.activeStyleButtonID = "mlEdit"
+            self.mlEnhanceProgress = MLEnhanceProgressState(progress: 0.05, startTime: Date(), currentPhase: "正在準備 ML 修圖 4 層引擎...")
+
+            var stage0Edits = EditParameters()
+            stage0Edits.exposure = asset.edits.exposure
+            stage0Edits.contrast = asset.edits.contrast
+            stage0Edits.highlights = asset.edits.highlights
+            stage0Edits.shadows = asset.edits.shadows
+            stage0Edits.whites = asset.edits.whites
+            stage0Edits.blacks = asset.edits.blacks
+            stage0Edits.temperatureShift = asset.edits.temperatureShift
+            stage0Edits.tintShift = asset.edits.tintShift
+            stage0Edits.vibrance = asset.edits.vibrance
+            stage0Edits.saturation = asset.edits.saturation
+            stage0Edits.selectedLook = .appleNative
+
+            let stage0CI = await Task.detached(priority: .userInitiated) {
+                ImagePipeline.shared.renderCIImage(
+                    from: url,
+                    edits: stage0Edits,
+                    maxLongEdge: 1280,
+                    hdrEnabled: isHDR
+                )
+            }.value
+
+            guard !Task.isCancelled else {
+                self.isRunningMLEnhance = false
+                self.mlEnhanceProgress = nil
+                self.mlEnhanceTask = nil
+                return
+            }
+
+            let analysis: MLEnhanceAnalysis
+            if let stage0CI {
+                analysis = await MLEnhanceEngine.shared.analyze(
+                    url: url,
+                    sourceImage: stage0CI,
+                    settings: existing,
+                    mode: mode,
+                    onProgress: { [weak self] progressState in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.isRunningMLEnhance else { return }
+                            self.mlEnhanceProgress = progressState
+                        }
+                    }
+                )
+            } else {
+                analysis = MLEnhanceAnalysis()
+            }
+
+            guard !Task.isCancelled, self.primaryPhotoID == targetID, self.styleActionGeneration == gen else {
+                self.isRunningMLEnhance = false
+                self.mlEnhanceProgress = nil
+                self.mlEnhanceTask = nil
+                return
+            }
+
+            let savedBackup = (mode == .full && !existing.enabled) ? self.mlEnhanceBackupByPhotoID[targetID] : nil
+            self.updatePrimaryEdits(label: mode == .full ? "ML 修圖" : "ML 重跑") { edits in
+                if let backup = savedBackup {
+                    edits.mlEnhance = backup.mlEnhance
+                    edits.mlEnhance.enabled = true
+                } else if mode == .full || mode == .gradingOnly {
+                    var next = existing
+                    next.enabled = true
+                    next.apply(analysis.recommendation)
+                    edits.mlEnhance = next
+                } else {
+                    edits.mlEnhance.enabled = true
+                }
+                edits.smartEnhance.enabled = false
+                edits.selectedLook = nil
+            }
+
+            self.mlEnhanceAnalysisRevision &+= 1
+            self.isRunningMLEnhance = false
+            self.mlEnhanceProgress = nil
+            self.mlEnhanceTask = nil
+            self.activeStyleButtonID = "mlEdit"
+            self.scheduleHistogramRender()
+            self.statusMessage = "ML 修圖完成：" + analysis.recommendation.diagnosisSummary
+            self.showToast("已完成 ML 修圖分析", icon: "brain")
+        }
+        mlEnhanceTask = task
+    }
+
+    public func applyMLAutoRecommendation() {
+        guard let analysis = currentMLEnhanceAnalysis else { return }
+        updatePrimaryEdits(label: "套用 ML AI 建議") { edits in
+            edits.mlEnhance.enabled = true
+            edits.mlEnhance.apply(analysis.recommendation)
+        }
+        showToast("已套用 ML 光度建議", icon: "sparkles")
+    }
+
+    public func resetMLEnhanceSettings() {
+        updatePrimaryEdits(label: "重設 ML 參數") { edits in
+            var next = MLEnhanceSettings()
+            next.enabled = true
+            next.subtractSubjectFromLandscape = edits.mlEnhance.subtractSubjectFromLandscape
+            next.overlayOnOriginal = edits.mlEnhance.overlayOnOriginal
+            next.lastRecommendation = edits.mlEnhance.lastRecommendation
+            edits.mlEnhance = next
+        }
+    }
+
+    /// Record the finished visual signature of the currently edited photo into the "經驗" style library.
+    public func learnCurrentPhotoToExperience() {
+        guard let asset = primaryPhoto, let catalog else { return }
+        let edits = asset.edits
+        let isHDR = hdrPreviewEnabled
+        statusMessage = "正在學習目前照片的目標視覺風格..."
+
+        Task {
+            let url = await catalog.fileURL(for: asset)
+            let sampleCount = await Task.detached(priority: .userInitiated) { () -> Int in
+                let sourceKind: ImageSourceKind = ImagePipeline.isRawURL(url) ? .linearRAW : .developedSDR
+                let rawBase = ImagePipeline.shared.renderCIImage(
+                    from: url,
+                    edits: EditParameters(),
+                    maxLongEdge: 512,
+                    hdrEnabled: isHDR
+                )
+                let rawStats = rawBase.map {
+                    AdaptiveStyleEngine.analyze(linearImage: $0, url: url, metadata: nil, context: ImagePipeline.shared.context)
+                } ?? .fallback(sourceKind: sourceKind)
+                let bucket = VicPreferenceLearner.sceneBucket(for: rawStats)
+
+                let rendered = ImagePipeline.shared.renderCIImage(
+                    from: url,
+                    edits: edits,
+                    maxLongEdge: 512,
+                    hdrEnabled: isHDR
+                )
+                let afterStats = rendered.map {
+                    AdaptiveStyleEngine.analyze(linearImage: $0, url: url, metadata: nil, context: ImagePipeline.shared.context)
+                } ?? rawStats
+                VicPreferenceLearner.shared.recordAbstractStyleExample(afterStats: afterStats, sceneBucket: bucket)
+                return VicPreferenceLearner.shared.totalAbstractSamples
+            }.value
+            self.statusMessage = "已學習至「經驗」風格庫（累計 \(sampleCount) 張）"
+            self.showToast("已學習至「經驗」風格庫（共 \(sampleCount) 張）", icon: "checkmark.seal.fill")
+        }
+    }
+
     public func applyAutoTone() {
         guard let asset = primaryPhoto, let catalog else { return }
         styleActionGeneration &+= 1
@@ -1831,9 +2734,32 @@ public final class LibraryViewModel {
 
     public func applyMasterLook(_ look: MasterLook) {
         guard let asset = primaryPhoto else { return }
+        cancelBackgroundPreAnalysis()
+        cancelSmartEnhance()
+        cancelMLEnhance()
         styleActionGeneration &+= 1
         let gen = styleActionGeneration
         activeStyleButtonID = look.rawValue
+
+        if look == .appleNative {
+            smartEnhanceOverlay = .none
+            mlEnhanceOverlay = .none
+            if asset.edits.smartEnhance.enabled {
+                smartEnhanceToneBackupByPhotoID[asset.id] = asset.edits
+            }
+            if asset.edits.mlEnhance.enabled {
+                mlEnhanceBackupByPhotoID[asset.id] = asset.edits
+            }
+            updatePrimaryEdits(label: "風格：Apple") { edits in
+                edits = EditParameters.appleStylePreset(preservingFrom: edits)
+                edits.smartEnhance.enabled = false
+                edits.mlEnhance.enabled = false
+            }
+            activeStyleButtonID = MasterLook.appleNative.rawValue
+            statusMessage = "已套用 Apple 風格"
+            return
+        }
+
         guard let catalog else {
             var next = ImagePipeline.shared.applyMasterLook(look, to: asset.edits)
             next.selectedLook = look
@@ -1906,11 +2832,12 @@ public final class LibraryViewModel {
         var updatedEntries: [(id: UUID, edits: EditParameters)] = []
         updatedEntries.reserveCapacity(targets.count)
 
-        for idx in photos.indices where targets.contains(photos[idx].id) {
+        for id in targets {
+            guard let idx = photoIndexByID[id], idx < photos.count, photos[idx].id == id else { continue }
             let merged = photos[idx].edits.applying(sourceEdits, options: options)
             photos[idx].edits = merged
-            updatedEntries.append((photos[idx].id, merged))
-            if photos[idx].id == primaryPhotoID {
+            updatedEntries.append((id, merged))
+            if id == primaryPhotoID {
                 activePrimaryPhoto = photos[idx]
                 syncActiveStyleButtonID(for: merged)
             }
@@ -2037,7 +2964,7 @@ public final class LibraryViewModel {
             }
 
             var edits = stagedAIEdits ?? asset.edits
-            if isCropping {
+            if isCropping || isRotatingGeometry {
                 edits.cropRect = nil
             }
 
@@ -2045,11 +2972,14 @@ public final class LibraryViewModel {
             let focalLength = asset.focalLength
             let maskDir = self.masksDirectory
             let start = CFAbsoluteTimeGetCurrent()
+            let overlay = self.smartEnhanceOverlay
+            let mlOverlay = self.mlEnhanceOverlay
+            let preserveRot = self.isCropping || self.isRotatingGeometry
             let renderedCI: CIImage? = await Task.detached(priority: .userInitiated) {
                 if let edge = renderEdge {
-                    return ImagePipeline.shared.renderProxyCIImage(from: url, edits: edits, maxLongEdge: edge, hdrEnabled: hdr, lensModel: lensModel, focalLength: focalLength, maskDirectory: maskDir)
+                    return ImagePipeline.shared.renderProxyCIImage(from: url, edits: edits, maxLongEdge: edge, hdrEnabled: hdr, lensModel: lensModel, focalLength: focalLength, maskDirectory: maskDir, smartEnhanceOverlay: overlay, mlEnhanceOverlay: mlOverlay, preserveUncroppedRotation: preserveRot)
                 } else {
-                    return ImagePipeline.shared.renderCIImage(from: url, edits: edits, maxLongEdge: nil, hdrEnabled: hdr, lensModel: lensModel, focalLength: focalLength, maskDirectory: maskDir)
+                    return ImagePipeline.shared.renderCIImage(from: url, edits: edits, maxLongEdge: nil, hdrEnabled: hdr, lensModel: lensModel, focalLength: focalLength, maskDirectory: maskDir, smartEnhanceOverlay: overlay, mlEnhanceOverlay: mlOverlay, preserveUncroppedRotation: preserveRot)
                 }
             }.value
             let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
@@ -2068,7 +2998,7 @@ public final class LibraryViewModel {
                 self.previewCIImage = renderedCI
             }
             if showSpinner { self.isRenderingPreview = false }
-            SystemPerformanceMonitor.shared.lastRenderMs = elapsedMs
+            SystemPerformanceMonitor.shared.recordAppGpuRender(durationMs: elapsedMs)
 
             if needsBeforeRender {
                 ensureBeforePreviewRendered()
@@ -2096,13 +3026,25 @@ public final class LibraryViewModel {
     private func scheduleHistogramRender() {
         histogramTask?.cancel()
         guard let asset = primaryPhoto, let catalog else {
+            lastHistogramKey = nil
             histogram = .empty
             return
         }
 
         let targetID = asset.id
         let isBefore = showBeforeAfter
-        let effectiveEdits = stagedAIEdits ?? asset.edits
+        let effectiveEdits = isBefore ? EditParameters() : (stagedAIEdits ?? asset.edits)
+        let isHDR = hdrPreviewEnabled
+        let histKey = HistogramCacheKey(
+            photoID: targetID,
+            isBefore: isBefore,
+            hdrEnabled: isHDR,
+            edits: effectiveEdits
+        )
+        if lastHistogramKey == histKey, !histogram.isEmpty {
+            return
+        }
+
         let cachedURL = photoURLCache[targetID]
         // Throttled RGB Histogram so sliders stay 60fps
         histogramTask = Task {
@@ -2116,12 +3058,12 @@ public final class LibraryViewModel {
                 self.photoURLCache[targetID] = resolved
                 url = resolved
             }
-            let edits = isBefore ? EditParameters() : effectiveEdits
             let maskDir = self.masksDirectory
             let hist = await Task.detached(priority: .utility) {
-                ImagePipeline.shared.computeHistogram(from: url, edits: edits, maskDirectory: maskDir)
+                ImagePipeline.shared.computeHistogram(from: url, edits: effectiveEdits, hdrEnabled: isHDR, maskDirectory: maskDir)
             }.value
             guard !Task.isCancelled, self.primaryPhotoID == targetID else { return }
+            self.lastHistogramKey = histKey
             self.histogram = hist
         }
     }
@@ -2174,7 +3116,7 @@ public final class LibraryViewModel {
 
             let url = await catalog.fileURL(for: asset)
             var edits = stagedAIEdits ?? asset.edits
-            if isCropping {
+            if isCropping || isRotatingGeometry {
                 edits.cropRect = nil
             }
 
@@ -2194,11 +3136,14 @@ public final class LibraryViewModel {
             }
 
             let maskDir = self.masksDirectory
+            let overlay = self.smartEnhanceOverlay
+            let mlOverlay = self.mlEnhanceOverlay
+            let preserveRot = self.isCropping || self.isRotatingGeometry
             let sharpCI: CIImage? = await Task.detached(priority: .userInitiated) {
                 if let edge = longEdge {
-                    return ImagePipeline.shared.renderProxyCIImage(from: url, edits: edits, maxLongEdge: edge, hdrEnabled: hdr, lensModel: lensModel, focalLength: focalLength, maskDirectory: maskDir)
+                    return ImagePipeline.shared.renderProxyCIImage(from: url, edits: edits, maxLongEdge: edge, hdrEnabled: hdr, lensModel: lensModel, focalLength: focalLength, maskDirectory: maskDir, smartEnhanceOverlay: overlay, mlEnhanceOverlay: mlOverlay, preserveUncroppedRotation: preserveRot)
                 } else {
-                    return ImagePipeline.shared.renderCIImage(from: url, edits: edits, maxLongEdge: nil, hdrEnabled: hdr, lensModel: lensModel, focalLength: focalLength, maskDirectory: maskDir)
+                    return ImagePipeline.shared.renderCIImage(from: url, edits: edits, maxLongEdge: nil, hdrEnabled: hdr, lensModel: lensModel, focalLength: focalLength, maskDirectory: maskDir, smartEnhanceOverlay: overlay, mlEnhanceOverlay: mlOverlay, preserveUncroppedRotation: preserveRot)
                 }
             }.value
 
@@ -2355,14 +3300,14 @@ public final class LibraryViewModel {
             _ = await LibraryMaintenance.reconcileLibraryWithDisk(in: catalog)
             if let reloaded = try? await catalog.loadAllPhotos() {
                 self.photos = reloaded
-                if self.viewingTrash {
-                    self.viewingTrash = false
+                self.batchCollectionUpdate {
+                    if self.viewingTrash {
+                        self.viewingTrash = false
+                    }
                 }
-                self.rebuildPhotoCollections()
                 if let latestDay = self.dateFolders.last,
                    self.selectedDateFolder == nil || !self.dateFolders.contains(self.selectedDateFolder!) {
                     self.selectedDateFolder = latestDay
-                    self.rebuildPhotoCollections()
                 }
                 if self.primaryPhotoID == nil, let first = self.filteredPhotos.first {
                     self.selectSinglePhoto(first.id)
@@ -2371,38 +3316,138 @@ public final class LibraryViewModel {
         }
     }
 
-    public func executeSelectedImport(skipExisting: Bool, autoApplyVicStyle: Bool = false) {
+    @discardableResult
+    private func ensureAndJumpToImportDateFolder(
+        for candidates: [ImportCandidate],
+        skipExisting: Bool,
+        libraryRoot: URL
+    ) -> String? {
+        let toImport = candidates.filter { $0.isSelected && (!skipExisting || !$0.alreadyExists) }
+        guard let first = toImport.first else { return nil }
+
+        var createdDirs: Set<String> = []
+        for candidate in toImport {
+            let dir = libraryRoot.appendingPathComponent(candidate.targetRelativeDir, isDirectory: true)
+            if createdDirs.insert(dir.path).inserted {
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+        }
+
+        let targetFolder = Self.folderDateFormatter.string(from: first.metadata.captureDate)
+        batchCollectionUpdate {
+            if viewingTrash {
+                viewingTrash = false
+            }
+            selectedDateFolder = targetFolder
+        }
+        if !dateFolders.contains(targetFolder) {
+            dateFolders = (dateFolders + [targetFolder]).sorted(by: <)
+            datePhotoCounts[targetFolder] = datePhotoCounts[targetFolder] ?? 0
+        }
+        if filteredPhotos.isEmpty {
+            primaryPhotoID = nil
+            activePrimaryPhoto = nil
+            selectedPhotoIDs.removeAll()
+        }
+        return targetFolder
+    }
+
+    private func appendStreamedImportedPhoto(_ asset: PhotoAsset, autoSelectIfFirst: Bool) {
+        guard photoIndexByID[asset.id] == nil else { return }
+        if let insertIdx = photos.firstIndex(where: { $0.captureDate > asset.captureDate }) {
+            photos.insert(asset, at: insertIdx)
+        } else {
+            photos.append(asset)
+        }
+        rebuildPhotoCollections()
+        if autoSelectIfFirst, primaryPhotoID == nil || !filteredPhotos.contains(where: { $0.id == primaryPhotoID }) {
+            selectSinglePhoto(asset.id)
+        }
+    }
+
+    public func executeSelectedImport(
+        skipExisting: Bool,
+        autoApplyVicStyle: Bool = false,
+        autoApplyAppleStyle: Bool = true,
+        autoApplyGeometry: Bool = false
+    ) {
         guard let catalog, !isImporting else { return }
+        cancelBackgroundPreAnalysis()
         let candidates = importCandidates
         showImportSheet = false
         isImporting = true
-        statusMessage = autoApplyVicStyle
-            ? "正在匯入並自動套用 Vic 風格..."
-            : "正在匯入已選取的照片..."
+        statusMessage = autoApplyAppleStyle
+            ? "正在匯入並套用 Apple 風格..."
+            : "正在匯入已選取的照片（無風格）..."
+
+        let jumpedFolder = ensureAndJumpToImportDateFolder(
+            for: candidates,
+            skipExisting: skipExisting,
+            libraryRoot: catalog.libraryRoot
+        )
+        let shouldAutoSelectFirst = (jumpedFolder != nil && filteredPhotos.isEmpty) || primaryPhotoID == nil
 
         importTask?.cancel()
         importTask = Task {
             do {
+                var didAutoSelectFirst = false
                 let imported = try await PhotoImporter.importCandidates(
                     candidates,
                     into: catalog,
                     skipExisting: skipExisting,
-                    autoApplyVicStyle: autoApplyVicStyle
-                ) { [weak self] progress in
-                    Task { @MainActor in
-                        guard let self, self.isImporting else { return }
-                        self.importProgress = progress
+                    autoApplyVicStyle: autoApplyVicStyle,
+                    autoApplyAppleStyle: autoApplyAppleStyle && !autoApplyVicStyle,
+                    onPhotoImported: { [weak self] asset in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.isImporting else { return }
+                            let autoSelect = shouldAutoSelectFirst && !didAutoSelectFirst
+                            if autoSelect {
+                                didAutoSelectFirst = true
+                            }
+                            self.appendStreamedImportedPhoto(asset, autoSelectIfFirst: autoSelect)
+                        }
+                    },
+                    onProgress: { [weak self] progress in
+                        Task { @MainActor in
+                            guard let self, self.isImporting else { return }
+                            self.importProgress = progress
+                        }
+                    }
+                )
+                guard !Task.isCancelled else { return }
+                if autoApplyGeometry && !imported.isEmpty {
+                    for var photo in imported {
+                        guard !Task.isCancelled else { return }
+                        let url = await catalog.fileURL(for: photo)
+                        let geo = await Task.detached(priority: .userInitiated) { () -> AutoGeometryResult? in
+                            guard let base = ImagePipeline.shared.renderCIImage(
+                                from: url,
+                                edits: EditParameters(),
+                                maxLongEdge: 768,
+                                hdrEnabled: false
+                            ) else { return nil }
+                            return AutoGeometryEngine.analyze(image: base, context: ImagePipeline.shared.context)
+                        }.value
+                        if let geo {
+                            if abs(geo.rotationDegrees) > 0.15 {
+                                photo.edits.rotationDegrees = geo.rotationDegrees
+                            }
+                            if abs(geo.perspectiveVertical) > 0.02 {
+                                photo.edits.perspectiveVertical = geo.perspectiveVertical
+                            }
+                        }
+                        try? await catalog.upsertPhoto(photo)
                     }
                 }
-                guard !Task.isCancelled else { return }
                 self.photos = try await catalog.loadAllPhotos()
-                if self.viewingTrash {
-                    self.viewingTrash = false
+                self.batchCollectionUpdate {
+                    if self.viewingTrash {
+                        self.viewingTrash = false
+                    }
+                    if self.selectedDateFolder == nil, let firstImported = imported.first {
+                        self.selectedDateFolder = Self.folderDateFormatter.string(from: firstImported.captureDate)
+                    }
                 }
-                if self.selectedDateFolder != nil, let firstImported = imported.first {
-                    self.selectedDateFolder = Self.folderDateFormatter.string(from: firstImported.captureDate)
-                }
-                self.rebuildPhotoCollections()
                 if let currentID = self.primaryPhotoID,
                    let idx = self.photoIndexByID[currentID],
                    idx < self.photos.count {
@@ -2440,6 +3485,8 @@ public final class LibraryViewModel {
                 self.isImporting = false
                 self.importProgress = nil
                 self.importCandidates = []
+                self.lastPreAnalyzePhotoIDs = self.filteredPhotos.map(\.id)
+                self.scheduleBackgroundPreAnalysis()
             }
             self.importTask = nil
         }
@@ -2775,10 +3822,24 @@ public final class LibraryViewModel {
             var successCount = 0
             var failCount = 0
 
+            let maxConcurrentExports = usesMLSuperRes
+                ? 1
+                : max(2, min(4, ProcessInfo.processInfo.activeProcessorCount / 2))
+
             await withTaskGroup(of: Bool.self) { group in
+                var inFlight = 0
                 for asset in targets {
                     if Task.isCancelled { break }
+                    if inFlight >= maxConcurrentExports, let ok = await group.next() {
+                        inFlight -= 1
+                        if ok { successCount += 1 } else { failCount += 1 }
+                        if usesMLSuperRes {
+                            self.mlModalProgress = Double(successCount + failCount) / Double(max(1, targets.count))
+                        }
+                    }
+                    if Task.isCancelled { break }
                     let sourceURL = await catalog.fileURL(for: asset)
+                    inFlight += 1
                     group.addTask(priority: .userInitiated) {
                         guard !Task.isCancelled else { return false }
                         return (try? ImagePipeline.shared.export(asset: asset, sourceURL: sourceURL, options: options, maskDirectory: maskDir)) != nil
@@ -2813,7 +3874,39 @@ public final class LibraryViewModel {
         }
     }
 
-    public func createVisionMask(kind: MaskKind) {
+    public var activeQuickEditTargetMode: String {
+        guard let maskID = selectedMaskID,
+              let layer = primaryPhoto?.edits.maskLayers.first(where: { $0.id == maskID }) else {
+            return "global"
+        }
+        if layer.kind == .subject {
+            return layer.invert ? "background" : "subject"
+        }
+        return "other"
+    }
+
+    public func selectOrCreateEditTarget(mode: String) {
+        switch mode {
+        case "global":
+            selectedMaskID = nil
+        case "subject":
+            if let existing = primaryPhoto?.edits.maskLayers.first(where: { $0.kind == .subject && !$0.invert }) {
+                selectedMaskID = existing.id
+            } else {
+                createVisionMask(kind: .subject, inverted: false, customName: "主體")
+            }
+        case "background":
+            if let existing = primaryPhoto?.edits.maskLayers.first(where: { $0.kind == .subject && $0.invert }) {
+                selectedMaskID = existing.id
+            } else {
+                createVisionMask(kind: .subject, inverted: true, customName: "背景")
+            }
+        default:
+            selectedMaskID = nil
+        }
+    }
+
+    public func createVisionMask(kind: MaskKind, inverted: Bool = false, customName: String? = nil) {
         guard !isGeneratingMask,
               let asset = primaryPhoto,
               let catalog,
@@ -2893,9 +3986,10 @@ public final class LibraryViewModel {
 
                 let newLayer = MaskLayerConfig(
                     id: layerID,
-                    name: kind.rawValue,
+                    name: customName ?? kind.rawValue,
                     kind: kind,
-                    maskFileName: fileName
+                    maskFileName: fileName,
+                    invert: inverted
                 )
                 self.updatePrimaryEdits(label: "新增遮罩：\(kind.rawValue)") { edits in
                     edits.maskLayers.append(newLayer)

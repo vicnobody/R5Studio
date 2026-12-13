@@ -107,6 +107,25 @@ struct VividStudioApp: App {
                 Toggle(L("顯示下方膠片列", "Show Filmstrip"), isOn: $viewModel.showFilmstrip)
                     .keyboardShortcut("f", modifiers: [.command, .option])
 
+                Toggle(L("顯示直方圖", "Show Histogram"), isOn: $viewModel.showHistogram)
+
+                Toggle(L("顯示 xPU 效能監控", "Show xPU Performance"), isOn: $viewModel.debugModeEnabled)
+
+                Menu(L("編輯面板顯示", "Inspector Panels")) {
+                    Toggle(L("風格", "Looks & AI"), isOn: $viewModel.showPanelLooks)
+                    Toggle(L("光影", "Light"), isOn: $viewModel.showPanelLight)
+                    Toggle(L("色彩", "Color"), isOn: $viewModel.showPanelColor)
+                    Toggle(L("色階曲線", "Tone Curve & Levels"), isOn: $viewModel.showPanelCurveLevels)
+                    Toggle(L("細節", "Detail"), isOn: $viewModel.showPanelDetail)
+                    Toggle(L("HDR", "HDR"), isOn: $viewModel.showPanelHDR)
+                    Toggle(L("鏡頭景深", "Lens Blur"), isOn: $viewModel.showPanelLensBlur)
+                    Toggle(L("空間裁切", "Geometry & Crop"), isOn: $viewModel.showPanelGeometry)
+                    Divider()
+                    Button(L("全部顯示", "Show All Panels")) {
+                        viewModel.showAllInspectorPanels()
+                    }
+                }
+
                 Divider()
 
                 Button(L("放大預覽", "Zoom In")) {

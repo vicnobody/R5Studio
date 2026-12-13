@@ -36,6 +36,8 @@ struct ZoomablePhotoCanvas: View {
     @Binding var panOffset: CGSize
     @Binding var showSpatialGuides: Bool
     @Binding var isCropping: Bool
+    var isRotatingGeometry: Bool = false
+    var originalAspectRatio: CGFloat = 1.5
     @Binding var cropRect: NormalizedRect?
     var cropAspectRatio: CropAspectRatio
     var activeAITool: AIToolMode = .none
@@ -69,6 +71,10 @@ struct ZoomablePhotoCanvas: View {
     @State private var lastSyncedRotationDegrees: Double = 0.0
     @State private var currentMaskStroke: [CGPoint] = []
     @State private var samSelectionBox: CGRect? = nil
+    @State private var zoomLimitHintVisible: Bool = false
+    @State private var zoomLimitHintTask: Task<Void, Never>? = nil
+
+    private let standard100ZoomScale: CGFloat = 2.0
 
     private var effectiveZoomScale: CGFloat {
         transformRelay.zoomScale
@@ -131,11 +137,20 @@ struct ZoomablePhotoCanvas: View {
                     MetalPhotoView(
                         ciImage: displayedCIImage,
                         hdrEnabled: hdrEnabled,
-                        zoomScale: isCropping ? 1.0 : zoomScale,
-                        panOffset: isCropping ? .zero : panOffset,
-                        transformRelay: isCropping ? nil : transformRelay
+                        zoomScale: (isCropping || isRotatingGeometry) ? 1.0 : zoomScale,
+                        panOffset: (isCropping || isRotatingGeometry) ? .zero : panOffset,
+                        transformRelay: (isCropping || isRotatingGeometry) ? nil : transformRelay
                     )
                     .transaction { $0.animation = nil }
+
+                    if interactiveOverlaysEnabled && (isRotatingGeometry || (isCropping && abs(rotationDegrees) > 0.01)) {
+                        RotationInscribedCropOverlay(
+                            imageFrame: imageFrame,
+                            originalAspectRatio: originalAspectRatio,
+                            rotationDegrees: rotationDegrees,
+                            showAngleBadge: isRotatingGeometry
+                        )
+                    }
 
                     if interactiveOverlaysEnabled && activeAITool == .inpaint && !isCropping {
                         AIMaskOverlay(
@@ -197,8 +212,27 @@ struct ZoomablePhotoCanvas: View {
                         gestureScratch.pendingClickZoomRollback = nil
                         let oldScale = effectiveZoomScale
                         let oldPan = effectivePanOffset
+                        let hasControl = NSEvent.modifierFlags.contains(.control)
                         let factor = 1.0 + deltaY * 0.03
-                        let newScale = min(6.0, max(1.0, oldScale * factor))
+                        let requestedScale = oldScale * factor
+                        let newScale: CGFloat
+                        if hasControl {
+                            newScale = min(8.0, max(1.0, requestedScale))
+                        } else if deltaY > 0 {
+                            if oldScale >= standard100ZoomScale - 0.01 {
+                                // Already at or above 100%; do not jump back to Fit, show hint instead
+                                showZoomLimitHint()
+                                return
+                            }
+                            let capped = min(standard100ZoomScale, max(1.0, requestedScale))
+                            if capped >= standard100ZoomScale - 0.01 {
+                                showZoomLimitHint()
+                            }
+                            newScale = capped
+                        } else {
+                            // Zooming out smoothly without snapping back
+                            newScale = max(1.0, requestedScale)
+                        }
 
                         let newPan: CGSize
                         if newScale <= 1.01 {
@@ -536,7 +570,7 @@ struct ZoomablePhotoCanvas: View {
                         }
                         let startZoom = gestureScratch.magnifyStartZoom ?? 1.0
                         let startPan = gestureScratch.magnifyStartPan ?? .zero
-                        let next = min(6.0, max(1.0, startZoom * value.magnification))
+                        let next = min(8.0, max(1.0, startZoom * value.magnification))
                         let nextPan: CGSize
                         if next <= 1.01 {
                             nextPan = .zero
@@ -636,6 +670,22 @@ struct ZoomablePhotoCanvas: View {
                     .padding(.vertical, 6)
                     .background(.ultraThinMaterial, in: Capsule())
                     .padding(.top, 10)
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if zoomLimitHintVisible {
+                    Text("已達 100% · 按住 Ctrl + 滾輪可繼續放大至 8x")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.95))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(Color.black.opacity(0.62), in: Capsule())
+                        .overlay(
+                            Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.75)
+                        )
+                        .padding(.bottom, 18)
+                        .transition(.opacity)
+                        .allowsHitTesting(false)
                 }
             }
             .overlay(alignment: .bottomTrailing) {
@@ -853,6 +903,20 @@ struct ZoomablePhotoCanvas: View {
             animateZoom(to: 2.0, pan: nextPan)
         } else {
             animateZoom(to: 1.0, pan: .zero)
+        }
+    }
+
+    private func showZoomLimitHint() {
+        withAnimation(.easeInOut(duration: 0.15)) {
+            zoomLimitHintVisible = true
+        }
+        zoomLimitHintTask?.cancel()
+        zoomLimitHintTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(1800))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.25)) {
+                zoomLimitHintVisible = false
+            }
         }
     }
 
@@ -1184,6 +1248,115 @@ struct ZoomablePhotoCanvas: View {
 }
 
 // MARK: - Interactive Crop Box Overlay
+
+public enum RotationCropGeometry {
+    public static func inscribedFractions(aspectRatio: CGFloat, rotationDegrees: Double) -> (widthFraction: CGFloat, heightFraction: CGFloat) {
+        let r = max(0.05, aspectRatio)
+        let theta = abs(rotationDegrees) * .pi / 180.0
+        guard theta > 0.0001 else { return (1.0, 1.0) }
+        let c = cos(theta)
+        let sSin = sin(theta)
+        let scale = (c + sSin * max(r, 1.0 / r)) * 1.002
+        let wRot = r * c + sSin
+        let hRot = r * sSin + c
+        let wFrac = max(0.05, min(1.0, (r / scale) / max(0.0001, wRot)))
+        let hFrac = max(0.05, min(1.0, (1.0 / scale) / max(0.0001, hRot)))
+        return (CGFloat(wFrac), CGFloat(hFrac))
+    }
+
+    public static func rotatedOriginalCorners(in imageFrame: CGRect, aspectRatio: CGFloat, rotationDegrees: Double) -> [CGPoint] {
+        let r = max(0.05, aspectRatio)
+        let theta = abs(rotationDegrees) * .pi / 180.0
+        let wRot = r * cos(theta) + sin(theta)
+        let hRot = r * sin(theta) + cos(theta)
+        let origW = imageFrame.width * (r / max(0.0001, wRot))
+        let origH = imageFrame.height * (1.0 / max(0.0001, hRot))
+        let hw = origW / 2.0
+        let hh = origH / 2.0
+        // In SwiftUI Y-down coords, positive rotationDegrees (clockwise) corresponds to CoreImage -radians in Y-up.
+        let angle = rotationDegrees * .pi / 180.0
+        let ca = cos(angle)
+        let sa = sin(angle)
+        let cx = imageFrame.midX
+        let cy = imageFrame.midY
+        let localCorners = [
+            CGPoint(x: -hw, y: -hh),
+            CGPoint(x: hw, y: -hh),
+            CGPoint(x: hw, y: hh),
+            CGPoint(x: -hw, y: hh)
+        ]
+        return localCorners.map { p in
+            CGPoint(x: cx + p.x * ca - p.y * sa, y: cy + p.x * sa + p.y * ca)
+        }
+    }
+}
+
+struct RotationInscribedCropOverlay: View {
+    let imageFrame: CGRect
+    let originalAspectRatio: CGFloat
+    let rotationDegrees: Double
+    var showAngleBadge: Bool = true
+
+    var body: some View {
+        let fracs = RotationCropGeometry.inscribedFractions(aspectRatio: originalAspectRatio, rotationDegrees: rotationDegrees)
+        let box = CGRect(
+            x: imageFrame.midX - (imageFrame.width * fracs.widthFraction) / 2.0,
+            y: imageFrame.midY - (imageFrame.height * fracs.heightFraction) / 2.0,
+            width: imageFrame.width * fracs.widthFraction,
+            height: imageFrame.height * fracs.heightFraction
+        )
+        let poly = RotationCropGeometry.rotatedOriginalCorners(
+            in: imageFrame,
+            aspectRatio: originalAspectRatio,
+            rotationDegrees: rotationDegrees
+        )
+
+        ZStack {
+            Path { path in
+                if let first = poly.first {
+                    path.move(to: first)
+                    for pt in poly.dropFirst() {
+                        path.addLine(to: pt)
+                    }
+                    path.closeSubpath()
+                }
+                path.addRect(box)
+            }
+            .fill(Color.black.opacity(0.55), style: FillStyle(eoFill: true))
+            .allowsHitTesting(false)
+
+            Path { path in
+                for i in 1...2 {
+                    let fx = box.minX + box.width * CGFloat(i) / 3.0
+                    let fy = box.minY + box.height * CGFloat(i) / 3.0
+                    path.move(to: CGPoint(x: fx, y: box.minY))
+                    path.addLine(to: CGPoint(x: fx, y: box.maxY))
+                    path.move(to: CGPoint(x: box.minX, y: fy))
+                    path.addLine(to: CGPoint(x: box.maxX, y: fy))
+                }
+            }
+            .stroke(Color.white.opacity(0.45), lineWidth: 0.8)
+            .allowsHitTesting(false)
+
+            Rectangle()
+                .stroke(Color.white, lineWidth: 1.5)
+                .frame(width: box.width, height: box.height)
+                .position(x: box.midX, y: box.midY)
+                .allowsHitTesting(false)
+
+            if showAngleBadge {
+                Text(String(format: "%.1f°", rotationDegrees))
+                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .position(x: box.midX, y: max(box.minY + 14, 18))
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+}
 
 struct CropOverlayView: View {
     let imageFrame: CGRect

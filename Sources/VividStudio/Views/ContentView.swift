@@ -37,7 +37,7 @@ public struct ContentView: View {
             WindowKeyboardShortcutMonitor(viewModel: viewModel)
                 .allowsHitTesting(false)
         )
-        .navigationTitle("VividStudio \(AppInfo.displayVersion)")
+        .navigationTitle("")
         .toolbar {
             ToolbarItem(placement: .principal) {
                 HStack(spacing: 8) {
@@ -159,7 +159,12 @@ public struct ContentView: View {
             ))
         }
         .overlay {
-            if let modalTitle = viewModel.mlModalTaskTitle {
+            if let mlState = viewModel.mlEnhanceProgress {
+                MLEnhanceLiveProgressOverlay(
+                    state: mlState,
+                    onCancel: { viewModel.cancelMLEnhance() }
+                )
+            } else if let modalTitle = viewModel.mlModalTaskTitle {
                 MLModelProgressModalOverlay(
                     title: modalTitle,
                     detail: viewModel.mlModalDetail,
@@ -687,6 +692,14 @@ public struct ContentView: View {
                     panOffset: $viewModel.panOffset,
                     showSpatialGuides: $viewModel.showSpatialGuides,
                     isCropping: $viewModel.isCropping,
+                    isRotatingGeometry: viewModel.isRotatingGeometry,
+                    originalAspectRatio: {
+                        guard let p = viewModel.primaryPhoto, p.width > 0, p.height > 0 else { return 1.5 }
+                        let turns = ((p.edits.quarterTurns % 2) + 2) % 2
+                        return turns == 1
+                            ? CGFloat(p.height) / CGFloat(p.width)
+                            : CGFloat(p.width) / CGFloat(p.height)
+                    }(),
                     cropRect: Binding(
                         get: { viewModel.primaryPhoto?.edits.cropRect },
                         set: { newRect in
@@ -737,6 +750,13 @@ public struct ContentView: View {
                         viewModel.isSelectingSAMObject = false
                     }
                 )
+                .contextMenu {
+                    Button {
+                        viewModel.showExportSheet = true
+                    } label: {
+                        Label(L("輸出目前照片...", "Export Current Photo..."), systemImage: "square.and.arrow.up")
+                    }
+                }
             } else if viewModel.photos.isEmpty {
                 VStack(spacing: 12) {
                     Image(systemName: "camera.aperture")
@@ -785,7 +805,10 @@ public struct ContentView: View {
     @State private var filmstripVisibleWidth: CGFloat = 0
 
     private var filmstripView: some View {
-        ZStack {
+        let thumbnailsDir = viewModel.libraryRoot
+            .appendingPathComponent(".r5studio", isDirectory: true)
+            .appendingPathComponent("thumbnails", isDirectory: true)
+        return ZStack {
             ScrollViewReader { proxy in
                 ScrollView(.horizontal) {
                     LazyHStack(spacing: 8) {
@@ -793,12 +816,13 @@ public struct ContentView: View {
                             let categories = viewModel.photoEditCategories(photo)
                             FilmstripCell(
                                 photo: photo,
-                                thumbnailURL: thumbnailURL(for: photo),
+                                thumbnailURL: thumbnailsDir.appendingPathComponent("\(photo.id.uuidString).jpg"),
                                 isSelected: viewModel.selectedPhotoIDs.contains(photo.id),
                                 isPrimary: viewModel.primaryPhotoID == photo.id,
                                 isReference: viewModel.referencePhotoID == photo.id,
                                 hasToneColorStyle: categories.toneColorStyle,
                                 hasGeometryCrop: categories.geometryCrop,
+                                hasMLEnhance: categories.mlEnhanced,
                                 focusScore: viewModel.faceQualityScores[photo.id]
                             )
                             .id(photo.id)
@@ -1291,12 +1315,16 @@ struct FilmstripCell: View {
     let isReference: Bool
     let hasToneColorStyle: Bool
     let hasGeometryCrop: Bool
+    var hasMLEnhance: Bool = false
     var focusScore: Double? = nil
 
+    @State private var loadedImage: NSImage? = nil
+
     var body: some View {
+        let displayImage = loadedImage ?? ThumbnailMemoryCache.shared.cachedImage(for: thumbnailURL)
         VStack(spacing: 4) {
             ZStack(alignment: .topTrailing) {
-                if let nsImage = ThumbnailMemoryCache.shared.image(for: thumbnailURL) {
+                if let nsImage = displayImage {
                     Image(nsImage: nsImage)
                         .resizable()
                         .scaledToFill()
@@ -1324,8 +1352,23 @@ struct FilmstripCell: View {
                 }
             }
             .overlay(alignment: .topLeading) {
-                if hasToneColorStyle || hasGeometryCrop {
+                if hasToneColorStyle || hasGeometryCrop || hasMLEnhance {
                     HStack(spacing: 3) {
+                        if hasMLEnhance {
+                            HStack(spacing: 2) {
+                                Image(systemName: "brain")
+                                    .font(.system(size: 8, weight: .bold))
+                                Text("ML")
+                                    .font(.system(size: 7.5, weight: .heavy))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 4.5)
+                            .padding(.vertical, 2)
+                            .background(Color.purple.opacity(0.92), in: Capsule())
+                            .shadow(color: .black.opacity(0.45), radius: 1.5, x: 0, y: 1)
+                            .help(L("已套用 ML 修圖", "ML Enhance Applied"))
+                            .accessibilityLabel(L("已套用 ML 修圖", "ML Enhance Applied"))
+                        }
                         if hasToneColorStyle {
                             Image(systemName: "slider.horizontal.3")
                                 .font(.system(size: 8.5, weight: .bold))
@@ -1386,6 +1429,18 @@ struct FilmstripCell: View {
                 }
             }
             .frame(width: 112, height: 14)
+        }
+        .task(id: thumbnailURL) {
+            if let cached = ThumbnailMemoryCache.shared.cachedImage(for: thumbnailURL) {
+                if loadedImage !== cached {
+                    loadedImage = cached
+                }
+                return
+            }
+            loadedImage = nil
+            let decoded = await ThumbnailMemoryCache.shared.loadImage(for: thumbnailURL, maxPixelSize: 320)
+            guard !Task.isCancelled else { return }
+            loadedImage = decoded
         }
     }
 }
@@ -1960,5 +2015,102 @@ private struct InspectorResizeHandle: View {
                 }
         )
         .help("拖曳調整右側工具列寬度（會自動記住）")
+    }
+}
+
+private struct MLEnhanceLiveProgressOverlay: View {
+    let state: MLEnhanceProgressState
+    let onCancel: () -> Void
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.45)
+                .ignoresSafeArea()
+
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Image(systemName: "brain")
+                        .font(.title3)
+                        .foregroundStyle(Color.accentColor)
+                    Text("ML 修圖 4 層引擎運算中")
+                        .font(.headline)
+                    Spacer()
+                    Text(String(format: "%.0f%%", state.progress * 100.0))
+                        .font(.subheadline.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                }
+
+                ProgressView(value: state.progress, total: 1.0)
+                    .progressViewStyle(.linear)
+
+                TimelineView(.periodic(from: .now, by: 0.25)) { context in
+                    let elapsed = max(0.0, context.date.timeIntervalSince(state.startTime))
+                    let eta: Double? = state.progress > 0.08 && state.progress < 0.99
+                        ? elapsed * (1.0 - state.progress) / state.progress
+                        : nil
+                    HStack {
+                        Text(state.currentPhase)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer()
+                        Text(
+                            eta != nil
+                                ? String(format: "已耗時 %.1fs · 預估剩餘 %.1fs", elapsed, eta!)
+                                : String(format: "已耗時 %.1fs", elapsed)
+                        )
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(state.steps) { step in
+                        HStack(spacing: 8) {
+                            stepIcon(for: step.status)
+                                .frame(width: 14)
+                            Text(step.title)
+                                .font(.caption)
+                            Spacer()
+                            Text(step.status.label)
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.05)))
+
+                HStack {
+                    Spacer()
+                    Button("取消", role: .cancel, action: onCancel)
+                        .buttonStyle(.bordered)
+                }
+            }
+            .padding(18)
+            .frame(width: 440)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+            .shadow(color: .black.opacity(0.35), radius: 18, y: 6)
+        }
+    }
+
+    @ViewBuilder
+    private func stepIcon(for status: MLEnhanceStepStatus) -> some View {
+        switch status {
+        case .pending:
+            Image(systemName: "circle")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+        case .running:
+            ProgressView().controlSize(.mini)
+        case .done:
+            Image(systemName: "checkmark.circle.fill")
+                .font(.caption)
+                .foregroundStyle(.green)
+        case .skipped:
+            Image(systemName: "forward.fill")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
     }
 }
