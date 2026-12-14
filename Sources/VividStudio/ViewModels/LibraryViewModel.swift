@@ -197,8 +197,28 @@ public final class LibraryViewModel {
         showPanelLensBlur = true
         showPanelGeometry = true
     }
+    public enum RightPanelMode: Equatable, Sendable {
+        case none
+        case develop
+        case healingBrush
+    }
+
     public var sidebarPinned: Bool = false
-    public var showInspector: Bool = true
+    public var rightPanelMode: RightPanelMode = .develop
+    public var showInspector: Bool {
+        get { rightPanelMode == .develop }
+        set {
+            if newValue {
+                if activeAITool == .healingBrush {
+                    activeAITool = .none
+                    showHealingMaskOverlay = false
+                }
+                rightPanelMode = .develop
+            } else if rightPanelMode == .develop {
+                rightPanelMode = .none
+            }
+        }
+    }
     public var showFilmstrip: Bool = true
     public var isPointerOverFilmstrip: Bool = false
     public var showCaptionEditor: Bool = false
@@ -229,6 +249,48 @@ public final class LibraryViewModel {
 
     // AI On-Demand Tool State (Staged & Stackable)
     public var activeAITool: AIToolMode = .none
+
+    public func setHealingBrushActive(_ active: Bool) {
+        if active {
+            guard primaryPhoto != nil else { return }
+            activeAITool = .healingBrush
+            showHealingMaskOverlay = true
+            rightPanelMode = .healingBrush
+        } else {
+            activeAITool = .none
+            showHealingMaskOverlay = false
+            if rightPanelMode == .healingBrush {
+                rightPanelMode = .none
+            }
+        }
+    }
+
+    public func toggleHealingBrushTool() {
+        setHealingBrushActive(activeAITool != .healingBrush)
+    }
+
+    public func toggleDevelopPanel() {
+        if rightPanelMode == .develop {
+            rightPanelMode = .none
+        } else {
+            if activeAITool == .healingBrush {
+                activeAITool = .none
+                showHealingMaskOverlay = false
+            }
+            rightPanelMode = .develop
+        }
+    }
+
+    public func promptImportFromFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = L("選擇匯入資料夾", "Choose Import Folder")
+        if panel.runModal() == .OK, let url = panel.url {
+            prepareImport(from: url)
+        }
+    }
     public var aiMaskBrushSize: CGFloat = 28
     public var aiMaskStrokes: [[CGPoint]] = []   // Normalized [0...1] in unscaled image coordinates
     public var aiMaskBox: CGRect? = nil          // Normalized [0...1] in unscaled image coordinates
@@ -296,7 +358,33 @@ public final class LibraryViewModel {
         let _ = sd15ModelRevision
         return SD15InpaintingEngine.isModelInstalled
     }
-    public var healingSD15Steps: Int = 12
+    public var healingSD15Steps: Int = 20
+    public var healingSD15Prompt: String = ""
+    public var healingSD15ROIScale: Double = 2.4
+    public var isAdjustingSD15ROI: Bool = false
+
+    public func updateSelectedSD15ROIScale(_ newScale: Double, reroll: Bool = false) {
+        let clamped = max(1.5, min(4.0, newScale))
+        healingSD15ROIScale = clamped
+        guard let asset = primaryPhoto,
+              let selID = selectedHealingStrokeID,
+              let idx = asset.edits.healingStrokes.firstIndex(where: { $0.id == selID && $0.mode == .sd15Generative }) else {
+            return
+        }
+        updatePrimaryEdits(label: "調整 SD 1.5 參考框範圍") { edits in
+            guard idx < edits.healingStrokes.count, edits.healingStrokes[idx].id == selID else { return }
+            edits.healingStrokes[idx].roiScale = clamped
+        }
+        if reroll {
+            rerollSD15Stroke(id: selID)
+        }
+    }
+
+    public func effectiveSD15Prompts() -> (positive: String, negative: String) {
+        let pos = healingSD15Prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let neg = "blurry, fog, white haze, washed out, smudged, low quality, artifacts"
+        return (pos, neg)
+    }
 
     // Non-blocking SD 1.5 Generative Healing Queue (MLXStudio-style)
     public var sd15ActiveJob: SD15PendingJob? = nil
@@ -304,7 +392,18 @@ public final class LibraryViewModel {
     public var sd15Progress: Double = 0.0
     public var sd15StatusDetail: String = ""
     public var sd15StartedAt: Date? = nil
+    public var sd15DebugSnapshot: SD15DebugSnapshot? = nil
+    public var showSD15DebugSheet: Bool = false
     private var sd15WorkerTask: Task<Void, Never>? = nil
+
+    public var currentHealingBrushPhotoPixels: Int {
+        let photoW = CGFloat(primaryPhoto?.width ?? 0)
+        guard photoW > 10, displayedPhotoWidth > 10 else {
+            return Int(healingBrushSize.rounded())
+        }
+        let px = (healingBrushSize / max(1.0, zoomScale)) * (photoW / displayedPhotoWidth)
+        return max(1, Int(px.rounded()))
+    }
 
     public var isProcessingSD15Healing: Bool {
         sd15ActiveJob != nil || !sd15JobQueue.isEmpty
@@ -360,7 +459,18 @@ public final class LibraryViewModel {
                 showToast("請先下載 SD 1.5 模型", icon: "exclamationmark.triangle")
                 return
             }
-            enqueueSD15Stroke(stroke, isReroll: false)
+            var enriched = stroke
+            let prompts = effectiveSD15Prompts()
+            if enriched.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                enriched.prompt = prompts.positive
+            }
+            if enriched.negativePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                enriched.negativePrompt = prompts.negative
+            }
+            enriched.roiScale = healingSD15ROIScale
+            enriched.feather = 0.10
+            enriched.opacity = 1.0
+            enqueueSD15Stroke(enriched, isReroll: false)
             return
         }
         updatePrimaryEdits(label: "修復筆刷") { edits in
@@ -392,6 +502,12 @@ public final class LibraryViewModel {
         }
         updated.seed = UInt32.random(in: 1...UInt32.max)
         updated.steps = healingSD15Steps
+        updated.roiScale = healingSD15ROIScale
+        updated.feather = 0.10
+        updated.opacity = 1.0
+        let prompts = effectiveSD15Prompts()
+        updated.prompt = prompts.positive
+        updated.negativePrompt = prompts.negative
         enqueueSD15Stroke(updated, isReroll: true)
     }
 
@@ -447,10 +563,13 @@ public final class LibraryViewModel {
                 }
 
                 let isHDR = self.hdrPreviewEnabled
-                let edge = self.currentHighResLongEdge() ?? 1600
-                var baseEdits = EditParameters()
-                baseEdits.selectedLook = nil
+                // Feed the exact final graded display image (all tone, color, styles, Smart/ML Enhance, geometry)
+                // into SD 1.5 so generated patch colors/brightness match what the user sees on screen 1:1.
+                var baseEdits = asset.edits
                 baseEdits.healingStrokes = asset.edits.healingStrokes.filter { $0.id != job.stroke.id }
+                let lensModel = asset.lensModel
+                let focalLength = asset.focalLength
+                let maskDir = self.masksDirectory
 
                 let url: URL
                 if let cached = self.photoURLCache[job.photoID] {
@@ -461,11 +580,14 @@ public final class LibraryViewModel {
                 }
 
                 let baseCI = await Task.detached(priority: .userInitiated) {
-                    ImagePipeline.shared.renderProxyCIImage(
+                    ImagePipeline.shared.renderCIImage(
                         from: url,
                         edits: baseEdits,
-                        maxLongEdge: edge,
-                        hdrEnabled: isHDR
+                        maxLongEdge: nil,
+                        hdrEnabled: isHDR,
+                        lensModel: lensModel,
+                        focalLength: focalLength,
+                        maskDirectory: maskDir
                     )
                 }.value
 
@@ -487,6 +609,7 @@ public final class LibraryViewModel {
                 }
 
                 if patch != nil {
+                    self.sd15DebugSnapshot = SD15InpaintingEngine.shared.latestDebugSnapshot
                     self.updatePrimaryEdits(label: job.isReroll ? "SD 1.5 換一張" : "SD 1.5 生成修復") { edits in
                         if let idx = edits.healingStrokes.firstIndex(where: { $0.id == job.stroke.id }) {
                             edits.healingStrokes[idx] = job.stroke
@@ -553,8 +676,8 @@ public final class LibraryViewModel {
 
     public func adjustActiveBrushSize(delta: CGFloat) {
         if activeAITool == .healingBrush {
-            healingBrushSize = max(8, min(120, healingBrushSize + delta))
-            statusMessage = "修復筆刷大小：\(Int(healingBrushSize))px"
+            healingBrushSize = max(4, min(160, healingBrushSize + delta))
+            statusMessage = "修復筆刷大小：\(Int(healingBrushSize))pt (原圖 \(currentHealingBrushPhotoPixels)px)"
             flashHealingBrushPreview()
         } else if activeAITool == .inpaint {
             aiMaskBrushSize = max(8, min(80, aiMaskBrushSize + delta))

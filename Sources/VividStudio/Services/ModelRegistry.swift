@@ -86,16 +86,17 @@ public enum ModelRegistry {
             description: "Zero-download ANE models for Subject/Person instance masking, attention saliency, horizon detection, and fallback depth estimation."
         ),
         AIModelSpec(
-            id: "vic-ia3dlut",
-            name: "Vic AI 3D LUT",
-            category: "Color & Style",
-            repoID: "VicIA3DLUT (Local)",
-            downloadURL: nil,
-            fileName: "vic_ia3dlut/VicIA3DLUT.mlpackage",
-            sizeDescription: "~12 MB",
-            hardware: "Core ML (ANE + GPU)",
-            license: "Custom / Local",
-            description: "Image-adaptive 3D LUT weight predictor blending 5 learned basis 33^3 LUTs for personalized Vic color grading."
+            id: "depth-anything-v2-small",
+            name: "Depth Anything V2 Small",
+            category: "Depth & Lens Blur",
+            repoID: "apple/coreml-depth-anything-v2-small",
+            downloadURL: URL(string: "https://huggingface.co/api/models/apple/coreml-depth-anything-v2-small/tree/main/DepthAnythingV2SmallF16.mlpackage?recursive=true"),
+            repoDirectoryPath: "DepthAnythingV2SmallF16.mlpackage",
+            fileName: "DepthAnythingV2Small.mlpackage",
+            sizeDescription: "~50 MB",
+            hardware: "Core ML (ANE)",
+            license: "Apache 2.0",
+            description: "Monocular relative depth estimator used by Smart/ML Enhance and optical lens blur."
         ),
         AIModelSpec(
             id: "coreml-sam2.1-tiny",
@@ -112,99 +113,48 @@ public enum ModelRegistry {
             sizeDescription: "~170 MB",
             hardware: "Core ML (ANE + GPU)",
             license: "Apache 2.0",
-            description: "Segment Anything 2.1 Tiny for interactive point-and-box object segmentation and precision local mask refinement."
+            description: "Segment Anything 2.1 Tiny for interactive point-and-box object segmentation."
         ),
         AIModelSpec(
-            id: "depth-anything-v2-small",
-            name: "Depth Anything V2 Small",
-            category: "Depth & Lens Blur",
-            repoID: "apple/coreml-depth-anything-v2-small",
-            downloadURL: URL(string: "https://huggingface.co/api/models/apple/coreml-depth-anything-v2-small/tree/main/DepthAnythingV2SmallF16.mlpackage?recursive=true"),
-            repoDirectoryPath: "DepthAnythingV2SmallF16.mlpackage",
-            fileName: "DepthAnythingV2Small.mlpackage",
-            sizeDescription: "~50 MB",
-            hardware: "Core ML (ANE)",
-            license: "Apache 2.0",
-            description: "Monocular relative depth estimator producing crisp 0..1 depth maps for realistic multi-band optical bokeh and focus plane control."
-        ),
-        AIModelSpec(
-            id: "fastvit-t8",
-            name: "FastViT-T8",
-            category: "Smart Tagging & Search",
-            repoID: "apple/coreml-FastViT-T8",
-            downloadURL: URL(string: "https://huggingface.co/api/models/apple/coreml-FastViT-T8/tree/main/FastViTT8F16.mlpackage?recursive=true"),
-            repoDirectoryPath: "FastViTT8F16.mlpackage",
-            fileName: "FastViTT8.mlpackage",
-            sizeDescription: "~8 MB",
-            hardware: "Core ML (ANE)",
-            license: "Apple Sample Code License",
-            description: "Ultra-fast hybrid vision transformer for instant scene classification, library auto-tagging, and similarity indexing."
-        ),
-        AIModelSpec(
-            id: "migan-512-places2",
-            name: "MI-GAN 512 Places2",
-            category: "Object Removal",
-            repoID: "mlx-community/MI-GAN-512-places2-fp16",
-            downloadURL: URL(string: "https://huggingface.co/mlx-community/MI-GAN-512-places2-fp16/resolve/main/model.safetensors"),
-            fileName: "MI-GAN-512-places2-fp16.safetensors",
-            sizeDescription: "~38 MB",
-            hardware: "MLX (Apple GPU)",
-            license: "MIT",
-            description: "Lightweight fp16 generative inpainting model for fast blemish, wire, and small distraction removal."
-        ),
-        AIModelSpec(
-            id: "lama-fp32",
-            name: "LaMa Inpainting",
-            category: "Object Removal",
-            repoID: "mlx-community/LaMa-fp32",
-            downloadURL: URL(string: "https://huggingface.co/mlx-community/LaMa-fp32/resolve/main/model.safetensors"),
-            fileName: "LaMa-fp32.safetensors",
-            sizeDescription: "~205 MB",
-            hardware: "MLX (Apple GPU)",
-            license: "Apache 2.0",
-            description: "Large Mask Inpainting using Fast Fourier Convolutions for clean structural reconstruction across large removed regions."
-        ),
-        AIModelSpec(
-            id: "realistic-vision-inpaint",
-            name: "Realistic Vision Inpaint",
-            category: "Generative Fill",
-            repoID: "jc-builds/realistic-vision-inpaint-coreml",
-            downloadURL: URL(string: "https://huggingface.co/jc-builds/realistic-vision-inpaint-coreml/resolve/main/realistic-vision-inpaint-coreml.zip"),
-            fileName: "RealisticVisionInpaint",
-            sizeDescription: "~1.9 GB",
+            id: "lama-coreml",
+            name: "LaMa Inpainting (Core ML)",
+            category: "Healing Brush",
+            repoID: "Carve/LaMa-CoreML",
+            downloadURL: nil,
+            fileName: "LaMa.mlmodelc",
+            sizeDescription: "~200 MB",
             hardware: "Core ML (ANE + GPU)",
+            license: "Apache 2.0",
+            description: "Seamless structural inpainting engine powering the Healing Brush seamless heal mode."
+        ),
+        AIModelSpec(
+            id: "sd15-inpaint-coreml",
+            name: "SD 1.5 Inpainting (Core ML)",
+            category: "Generative Healing Brush",
+            repoID: "jc-builds/sd-v1-5-inpainting-coreml",
+            downloadURL: nil,
+            fileName: "SD15Inpaint",
+            sizeDescription: "~2.1 GB",
+            hardware: "Core ML (GPU)",
             license: "CreativeML Open RAIL-M",
-            description: "Diffusion-based photorealistic inpainting and outpainting model for complex background synthesis."
+            description: "9-channel Stable Diffusion 1.5 Inpainting model for generative object/person removal in the Healing Brush."
         ),
         AIModelSpec(
             id: "nafnet-denoise",
             name: "NAFNet RAW Denoise",
-            category: "Denoise & Restoration",
-            repoID: "megvii-research/NAFNet (Local / SCUNet)",
+            category: "ML Enhance Denoise",
+            repoID: "megvii-research/NAFNet (Core ML)",
             downloadURL: nil,
             fileName: "NAFNet.mlpackage",
             sizeDescription: "~115 MB",
-            hardware: "Core ML / Sidecar (GPU)",
+            hardware: "Core ML (GPU)",
             license: "MIT",
-            description: "Nonlinear Activation Free Network for detail-preserving high-ISO RAW noise reduction without plastic smoothing."
-        ),
-        AIModelSpec(
-            id: "qwen2.5-vl-7b-4bit",
-            name: "Qwen2.5-VL 7B (4-bit)",
-            category: "Vision-Language AI",
-            repoID: "mlx-community/Qwen2.5-VL-7B-Instruct-4bit",
-            downloadURL: URL(string: "https://huggingface.co/api/models/mlx-community/Qwen2.5-VL-7B-Instruct-4bit/tree/main?recursive=true"),
-            repoDirectoryPath: "",
-            fileName: "Qwen2.5-VL-7B-Instruct-4bit",
-            sizeDescription: "~4.8 GB",
-            hardware: "MLX (Unified Memory GPU)",
-            license: "Apache 2.0",
-            description: "Multimodal vision-language assistant for natural-language photo search, semantic critique, and metadata captioning."
+            description: "Nonlinear Activation Free Network used in ML Enhance Stage 1 for detail-preserving RAW noise reduction."
         ),
         AIModelSpec(
             id: "realesrgan-x4-coreml",
             name: "Real-ESRGAN x4",
-            category: "Super Resolution",
+            category: "Export Super Resolution",
             repoID: "singletonstudio/Real-ESRGAN-x4-CoreML",
             downloadURL: URL(string: "https://huggingface.co/api/models/singletonstudio/Real-ESRGAN-x4-CoreML/tree/main/RealESRGAN_x4.mlpackage?recursive=true"),
             repoDirectoryPath: "RealESRGAN_x4.mlpackage",
@@ -212,7 +162,7 @@ public enum ModelRegistry {
             sizeDescription: "~67 MB",
             hardware: "Core ML (ANE + GPU)",
             license: "BSD 3-Clause",
-            description: "4x neural upscaler for recovering crisp micro-detail and clean edges on heavy crops and archival images."
+            description: "4x neural upscaler for 2x/4x high-resolution photo export."
         )
     ]
 }

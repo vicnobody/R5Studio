@@ -2875,8 +2875,8 @@ struct VerifyMain {
         // 32f. SD 1.5 Generative Brush Codable compat & model availability check
         let legacyStrokeJSON = "{\"points\":[{\"x\":0.5,\"y\":0.5}]}".data(using: .utf8)!
         let decodedLegacyStroke = try? JSONDecoder().decode(HealingStroke.self, from: legacyStrokeJSON)
-        check(decodedLegacyStroke?.seed == 42 && decodedLegacyStroke?.steps == 12 && decodedLegacyStroke?.isVisible == true,
-              "Legacy HealingStroke JSON must default seed=42, steps=12, isVisible=true")
+        check(decodedLegacyStroke?.seed == 42 && decodedLegacyStroke?.steps == 20 && decodedLegacyStroke?.isVisible == true,
+              "Legacy HealingStroke JSON must default seed=42, steps=20, isVisible=true")
         var hiddenStroke = cloneStroke
         hiddenStroke.isVisible = false
         let hiddenOut = HealingBrushEngine.shared.apply(strokes: [hiddenStroke], to: blemished)
@@ -2885,7 +2885,160 @@ struct VerifyMain {
         check(hiddenPx[0] < 0.05, "Hidden healing stroke (isVisible=false) must not modify pixels (got \(hiddenPx[0]))")
         check(SD15InpaintingEngine.requiredModelDirs.count == 4,
               "SD15InpaintingEngine must require 4 CoreML components (Unet, VAEEncoder, VAEDecoder, TextEncoder)")
-        let _ = SD15InpaintingEngine.isModelInstalled
+
+        // 32g. Real CoreML SD 1.5 End-to-End Verification (spatial alignment, color/gamma, multi-res cache, cancel, sequential)
+        if SD15InpaintingEngine.isModelInstalled {
+            let sdExt = CGRect(x: 0, y: 0, width: 1024, height: 682)
+            let greenBG = CIImage(color: CIColor(red: 0.14, green: 0.34, blue: 0.10, alpha: 1.0)).cropped(to: sdExt)
+            // Top-down (0.28, 0.22) -> CoreImage Y = (1 - 0.22) * 682 = 532
+            let obsCenter = CGPoint(x: 0.28 * sdExt.width, y: (1.0 - 0.22) * sdExt.height)
+            let redObstacle = CIImage(color: CIColor(red: 0.85, green: 0.04, blue: 0.04, alpha: 1.0))
+                .cropped(to: CGRect(x: obsCenter.x - 24, y: obsCenter.y - 24, width: 48, height: 48))
+            let scene1024 = redObstacle.composited(over: greenBG).cropped(to: sdExt)
+
+            var beforePx = [Float](repeating: 0, count: 4)
+            ctx.render(scene1024, toBitmap: &beforePx, rowBytes: 16, bounds: CGRect(x: Int(obsCenter.x), y: Int(obsCenter.y), width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+
+            let sdPrompt = DiffusionPromptPreset.all.first(where: { $0.id == "remove" })?.prompt ?? ""
+            let sdStroke = HealingStroke(
+                mode: .sd15Generative,
+                points: [HealingPoint(x: 0.28, y: 0.22)],
+                sourceOffset: HealingPoint(x: 0.0, y: 0.0),
+                radius: 0.04,
+                feather: 0.35,
+                opacity: 1.0,
+                seed: 1234,
+                steps: 8,
+                isVisible: true,
+                prompt: sdPrompt,
+                negativePrompt: "person, people, human, blurry, fog, white haze, washed out, smudged, low quality, artifacts"
+            )
+
+            let patch1024 = await SD15InpaintingEngine.shared.inpaint(stroke: sdStroke, on: scene1024)
+            check(patch1024 != nil, "Real SD 1.5 inpaint must return a non-nil patch")
+
+            let applied1024 = HealingBrushEngine.shared.apply(strokes: [sdStroke], to: scene1024)
+            var afterPx = [Float](repeating: 0, count: 4)
+            ctx.render(applied1024, toBitmap: &afterPx, rowBytes: 16, bounds: CGRect(x: Int(obsCenter.x), y: Int(obsCenter.y), width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+
+            let mirrorY = Int(0.22 * sdExt.height) // mirrored bottom (0.28, 0.78)
+            var mirrorPx = [Float](repeating: 0, count: 4)
+            ctx.render(applied1024, toBitmap: &mirrorPx, rowBytes: 16, bounds: CGRect(x: Int(obsCenter.x), y: mirrorY, width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+
+            var bgPx = [Float](repeating: 0, count: 4)
+            ctx.render(greenBG, toBitmap: &bgPx, rowBytes: 16, bounds: CGRect(x: Int(obsCenter.x), y: mirrorY, width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+
+            let luma = 0.2126 * afterPx[0] + 0.7152 * afterPx[1] + 0.0722 * afterPx[2]
+            let bgLuma = 0.2126 * bgPx[0] + 0.7152 * bgPx[1] + 0.0722 * bgPx[2]
+            print(String(format: "   SD15 1024px: before=(%.2f,%.2f,%.2f) after=(%.2f,%.2f,%.2f) bg=(%.2f,%.2f,%.2f) luma=%.3f mirror=(%.2f,%.2f,%.2f)",
+                         beforePx[0], beforePx[1], beforePx[2], afterPx[0], afterPx[1], afterPx[2], bgPx[0], bgPx[1], bgPx[2], luma, mirrorPx[0], mirrorPx[1], mirrorPx[2]))
+
+            check(afterPx[0] < beforePx[0] * 0.4 && afterPx[1] > afterPx[0] && (afterPx[0] - afterPx[1]) < 0.05,
+                  "SD 1.5 must remove red obstacle at (0.28, 0.22) without Y-flip (before=\(beforePx[0]),\(beforePx[1]) after=\(afterPx[0]),\(afterPx[1]),\(afterPx[2]))")
+            check(abs(mirrorPx[0] - bgPx[0]) < 0.005 && abs(mirrorPx[1] - bgPx[1]) < 0.005,
+                  "SD 1.5 must leave mirrored bottom (0.28, 0.78) untouched (mirror=\(mirrorPx[0]),\(mirrorPx[1]) bg=\(bgPx[0]),\(bgPx[1]))")
+            check(abs(luma - bgLuma) < 0.05,
+                  "SD 1.5 repaired luminance must match surrounding green background without double-gamma (luma=\(luma), bgLuma=\(bgLuma))")
+
+            // Multi-resolution cache hit check: scale to 1536x1023 and apply without re-running inpaint
+            let scene1536 = scene1024
+                .transformed(by: CGAffineTransform(scaleX: 1.5, y: 1.5))
+                .cropped(to: CGRect(x: 0, y: 0, width: 1536, height: 1023))
+            let applied1536 = HealingBrushEngine.shared.apply(strokes: [sdStroke], to: scene1536)
+            var px1536 = [Float](repeating: 0, count: 4)
+            ctx.render(applied1536, toBitmap: &px1536, rowBytes: 16, bounds: CGRect(x: Int(0.28 * 1536), y: Int((1.0 - 0.22) * 1023), width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+            check(px1536[0] < beforePx[0] * 0.4, "SD 1.5 patch cache must hit across 1536x1023 resolution (R=\(px1536[0]))")
+
+            // Debug snapshot check (all 6 stages captured; roiInput & finalComposited at native ROI resolution)
+            if let snap = SD15InpaintingEngine.shared.latestDebugSnapshot {
+                check(snap.strokeID == sdStroke.id, "SD 1.5 debug snapshot strokeID must match latest stroke")
+                check(snap.roiInput.width >= 512 && snap.maskedInput.width == 512 && snap.maskImage.width == 512 &&
+                      snap.vaeDecoderOutput.width == 512 && snap.colorMatchedOutput.width >= 512 && snap.finalComposited.width == snap.roiInput.width,
+                      "SD 1.5 debug snapshot must contain all 6 valid stage images matching native ROI & 512x512 SD stages")
+                if ModelRegistry.resolveModelURL(fileName: "RealESRGANx4.mlmodelc") != nil ||
+                   ModelRegistry.resolveModelURL(fileName: "RealESRGANx4.mlpackage") != nil {
+                    let esrganResized = ImagePipeline.shared.upscalePatchWithRealESRGAN(
+                        snap.vaeDecoderOutput,
+                        targetSize: CGSize(width: 900, height: 760)
+                    )
+                    check(esrganResized != nil && esrganResized?.width == 900 && esrganResized?.height == 760,
+                          "RealESRGAN 4x patch upscaler must upscale 512x512 and resize to exact original ROI 900x760 (got \(esrganResized?.width ?? 0)x\(esrganResized?.height ?? 0))")
+                }
+            } else {
+                check(false, "SD 1.5 latestDebugSnapshot must be populated after inpaint")
+            }
+
+            // Verify exact MLXStudio DDIM timestep schedules for 8, 12, 16, 20 steps
+            for s in [8, 12, 16, 20] {
+                let ts = SD15InpaintingEngine.ddimTimesteps(for: s)
+                check(ts.count == s && ts.first == 999 && (ts.last ?? 999) > 0 && (ts.last ?? 999) < 150,
+                      "SD 1.5 DDIM timesteps for \(s) steps must have exact length \(s) descending from 999 (got \(ts))")
+            }
+
+            // Disk cache persistence check across simulated app restart (clear RAM cache, must reload from disk)
+            SD15InpaintingEngine.shared.clearMemoryCacheForTesting()
+            let reloadedFromDisk = SD15InpaintingEngine.shared.cachedPatch(for: sdStroke, extent: sdExt)
+            check(reloadedFromDisk != nil, "SD 1.5 patch must persist on disk and reload after RAM cache eviction / app restart")
+
+            // Cancellation check
+            let cancelStroke = HealingStroke(
+                mode: .sd15Generative,
+                points: [HealingPoint(x: 0.70, y: 0.30)],
+                sourceOffset: HealingPoint(x: 0.0, y: 0.0),
+                radius: 0.04,
+                seed: 5678,
+                steps: 12,
+                prompt: sdPrompt
+            )
+            let cancelTask = Task {
+                await SD15InpaintingEngine.shared.inpaint(stroke: cancelStroke, on: scene1024)
+            }
+            try? await Task.sleep(for: .milliseconds(50))
+            cancelTask.cancel()
+            let cancelledPatch = await cancelTask.value
+            check(cancelledPatch == nil, "Cancelled SD 1.5 inpaint task must return nil")
+
+            // Sequential second stroke check (must still succeed after completion & cancellation)
+            let secondStroke = HealingStroke(
+                mode: .sd15Generative,
+                points: [HealingPoint(x: 0.72, y: 0.75)],
+                sourceOffset: HealingPoint(x: 0.0, y: 0.0),
+                radius: 0.04,
+                seed: 9999,
+                steps: 6,
+                prompt: sdPrompt
+            )
+            let secondPatch = await SD15InpaintingEngine.shared.inpaint(stroke: secondStroke, on: scene1024)
+            check(secondPatch != nil, "Sequential second SD 1.5 stroke must succeed after prior completion & cancellation")
+
+            // Verify custom prompt conditioning genuinely steers UNet output (same stroke & seed, different English prompts)
+            let promptBlueStroke = HealingStroke(
+                mode: .sd15Generative,
+                points: [HealingPoint(x: 0.50, y: 0.50)],
+                sourceOffset: HealingPoint(x: 0.0, y: 0.0),
+                radius: 0.06,
+                feather: 0.10,
+                opacity: 1.0,
+                seed: 7777,
+                steps: 8,
+                prompt: "bright blue sky with vivid cobalt blue color, photorealistic"
+            )
+            var promptRedStroke = promptBlueStroke
+            promptRedStroke.prompt = "bright red rose flower petals, vivid crimson red, photorealistic"
+            let bluePatch = await SD15InpaintingEngine.shared.inpaint(stroke: promptBlueStroke, on: scene1024)
+            let redPatch = await SD15InpaintingEngine.shared.inpaint(stroke: promptRedStroke, on: scene1024)
+            if let bluePatch, let redPatch {
+                var bPx = [Float](repeating: 0, count: 4)
+                var rPx = [Float](repeating: 0, count: 4)
+                ctx.render(bluePatch, toBitmap: &bPx, rowBytes: 16, bounds: CGRect(x: Int(sdExt.midX), y: Int(sdExt.midY), width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+                ctx.render(redPatch, toBitmap: &rPx, rowBytes: 16, bounds: CGRect(x: Int(sdExt.midX), y: Int(sdExt.midY), width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+                let promptDelta = abs(bPx[0] - rPx[0]) + abs(bPx[1] - rPx[1]) + abs(bPx[2] - rPx[2])
+                print(String(format: "   SD15 prompt conditioning check: bluePrompt=(%.2f,%.2f,%.2f) redPrompt=(%.2f,%.2f,%.2f) delta=%.3f", bPx[0], bPx[1], bPx[2], rPx[0], rPx[1], rPx[2], promptDelta))
+                check(promptDelta > 0.03, "SD 1.5 custom English prompts must measurably steer generated pixels (delta=\(promptDelta))")
+            } else {
+                check(false, "SD 1.5 prompt conditioning test patches must both succeed")
+            }
+        }
 
         print("   Healing Brush (LaMa=\(HealingBrushEngine.isLaMaAvailable), SD15=\(SD15InpaintingEngine.isModelInstalled)), Metal Kernels, NAS Filter, Fuzzy Search & Trash Dedup OK (clone=\(String(format: "%.2f", clonePx[0])), heal=\(String(format: "%.2f", healPx[0])))")
     }

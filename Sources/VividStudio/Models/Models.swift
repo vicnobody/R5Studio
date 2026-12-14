@@ -690,6 +690,23 @@ public enum HealingBrushMode: String, CaseIterable, Identifiable, Codable, Senda
     public var id: String { rawValue }
 }
 
+public struct DiffusionPromptPreset: Identifiable, Sendable {
+    public let id: String
+    public let label: String
+    public let prompt: String
+
+    public static let all: [DiffusionPromptPreset] = [
+        DiffusionPromptPreset(id: "auto", label: "自動延續", prompt: ""),
+        DiffusionPromptPreset(id: "remove", label: "移除人物/雜物", prompt: "empty clean natural background, seamless matching surrounding texture, photorealistic, sharp focus, high detail"),
+        DiffusionPromptPreset(id: "grass", label: "草地", prompt: "natural green grass and foliage, photorealistic, sharp detail"),
+        DiffusionPromptPreset(id: "water", label: "水面", prompt: "natural water surface with gentle ripples and reflections, photorealistic"),
+        DiffusionPromptPreset(id: "sand", label: "泥土石礫", prompt: "natural wet sand, pebbles and riverbank ground texture, photorealistic"),
+        DiffusionPromptPreset(id: "sky", label: "天空", prompt: "natural sky with soft clouds, seamless lighting, photorealistic"),
+        DiffusionPromptPreset(id: "skin", label: "皮膚", prompt: "natural skin texture with fine pores, soft lighting, photorealistic"),
+        DiffusionPromptPreset(id: "wall", label: "建築牆面", prompt: "clean natural wall and architectural surface texture, matching lighting, photorealistic")
+    ]
+}
+
 public struct HealingPoint: Codable, Equatable, Sendable {
     public var x: Double
     public var y: Double
@@ -711,6 +728,9 @@ public struct HealingStroke: Identifiable, Codable, Equatable, Sendable {
     public var seed: UInt32
     public var steps: Int
     public var isVisible: Bool
+    public var prompt: String
+    public var negativePrompt: String
+    public var roiScale: Double
 
     public init(
         id: UUID = UUID(),
@@ -721,8 +741,11 @@ public struct HealingStroke: Identifiable, Codable, Equatable, Sendable {
         feather: Double = 0.45,
         opacity: Double = 1.0,
         seed: UInt32 = 42,
-        steps: Int = 12,
-        isVisible: Bool = true
+        steps: Int = 20,
+        isVisible: Bool = true,
+        prompt: String = "",
+        negativePrompt: String = "",
+        roiScale: Double = 2.4
     ) {
         self.id = id
         self.mode = mode
@@ -734,10 +757,13 @@ public struct HealingStroke: Identifiable, Codable, Equatable, Sendable {
         self.seed = seed
         self.steps = steps
         self.isVisible = isVisible
+        self.prompt = prompt
+        self.negativePrompt = negativePrompt
+        self.roiScale = roiScale
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, mode, points, sourceOffset, radius, feather, opacity, seed, steps, isVisible
+        case id, mode, points, sourceOffset, radius, feather, opacity, seed, steps, isVisible, prompt, negativePrompt, roiScale
     }
 
     public init(from decoder: Decoder) throws {
@@ -750,8 +776,11 @@ public struct HealingStroke: Identifiable, Codable, Equatable, Sendable {
         self.feather = try c.decodeIfPresent(Double.self, forKey: .feather) ?? 0.45
         self.opacity = try c.decodeIfPresent(Double.self, forKey: .opacity) ?? 1.0
         self.seed = try c.decodeIfPresent(UInt32.self, forKey: .seed) ?? 42
-        self.steps = try c.decodeIfPresent(Int.self, forKey: .steps) ?? 12
+        self.steps = try c.decodeIfPresent(Int.self, forKey: .steps) ?? 20
         self.isVisible = try c.decodeIfPresent(Bool.self, forKey: .isVisible) ?? true
+        self.prompt = try c.decodeIfPresent(String.self, forKey: .prompt) ?? ""
+        self.negativePrompt = try c.decodeIfPresent(String.self, forKey: .negativePrompt) ?? ""
+        self.roiScale = try c.decodeIfPresent(Double.self, forKey: .roiScale) ?? 2.4
     }
 }
 

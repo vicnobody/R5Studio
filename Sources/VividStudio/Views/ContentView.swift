@@ -39,6 +39,66 @@ public struct ContentView: View {
         )
         .navigationTitle("")
         .toolbar {
+            ToolbarItemGroup(placement: .navigation) {
+                Button {
+                    viewModel.undo()
+                } label: {
+                    Label(L("上一步", "Undo"), systemImage: "arrow.uturn.backward")
+                }
+                .help(L("上一步 (⌘Z)", "Undo (⌘Z)"))
+                .disabled(!viewModel.canUndo)
+                .keyboardShortcut("z", modifiers: .command)
+
+                Button {
+                    viewModel.redo()
+                } label: {
+                    Label(L("下一步", "Redo"), systemImage: "arrow.uturn.forward")
+                }
+                .help(L("下一步 (⇧⌘Z)", "Redo (⇧⌘Z)"))
+                .disabled(!viewModel.canRedo)
+                .keyboardShortcut("z", modifiers: [.command, .shift])
+
+                Menu {
+                    if let graph = viewModel.currentHistoryGraph {
+                        let recentNodes = Array(graph.nodes.reversed().prefix(25))
+                        ForEach(recentNodes) { node in
+                            let isCurrent = (node.id == graph.currentNodeID)
+                            Button {
+                                viewModel.jumpToHistoryNode(node)
+                            } label: {
+                                Text("\(isCurrent ? "✓ " : "    ")\(node.label)  (\(Self.historyTimeFormatter.string(from: node.timestamp)))")
+                            }
+                        }
+                    }
+                } label: {
+                    Label(L("歷史紀錄", "History"), systemImage: "clock.arrow.circlepath")
+                }
+                .help(L("修圖歷史步驟", "Edit History Steps"))
+                .disabled(viewModel.currentHistoryGraph == nil)
+
+                Button {
+                    viewModel.promptImportFromFolder()
+                } label: {
+                    Label(L("輸入", "Import"), systemImage: "square.and.arrow.down")
+                }
+                .help(L("從資料夾輸入照片", "Import Photos from Folder"))
+                .disabled(viewModel.isScanningImport || viewModel.isImporting)
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        viewModel.showSidebar.toggle()
+                        viewModel.sidebarPinned = viewModel.showSidebar
+                    }
+                } label: {
+                    Label(
+                        L("資料夾", "Folders"),
+                        systemImage: viewModel.showSidebar ? "folder.fill" : "folder"
+                    )
+                }
+                .tint(viewModel.showSidebar ? .accentColor : nil)
+                .help(viewModel.showSidebar ? L("收合左側圖庫欄", "Hide Library Sidebar") : L("顯示左側圖庫欄", "Show Library Sidebar"))
+            }
+
             ToolbarItem(placement: .principal) {
                 HStack(spacing: 8) {
                     ToolbarStarFilterView(viewModel: viewModel)
@@ -60,45 +120,38 @@ public struct ContentView: View {
             }
 
             ToolbarItemGroup(placement: .primaryAction) {
+                let isDevelop = (viewModel.rightPanelMode == .develop)
                 Button {
-                    viewModel.undo()
-                } label: {
-                    Label(L("復原", "Undo"), systemImage: "arrow.uturn.backward")
-                }
-                .disabled(!viewModel.canUndo)
-                .keyboardShortcut("z", modifiers: .command)
-
-                Button {
-                    viewModel.redo()
-                } label: {
-                    Label(L("重做", "Redo"), systemImage: "arrow.uturn.forward")
-                }
-                .disabled(!viewModel.canRedo)
-                .keyboardShortcut("z", modifiers: [.command, .shift])
-
-                Menu {
-                    if let graph = viewModel.currentHistoryGraph {
-                        let recentNodes = Array(graph.nodes.reversed().prefix(25))
-                        ForEach(recentNodes) { node in
-                            let isCurrent = (node.id == graph.currentNodeID)
-                            Button {
-                                viewModel.jumpToHistoryNode(node)
-                            } label: {
-                                Text("\(isCurrent ? "✓ " : "    ")\(node.label)  (\(Self.historyTimeFormatter.string(from: node.timestamp)))")
-                            }
-                        }
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        viewModel.toggleDevelopPanel()
                     }
                 } label: {
-                    Label(L("修圖歷史步驟", "Edit History Steps"), systemImage: "clock.arrow.circlepath")
+                    Label(L("調整", "Adjustments"), systemImage: "slider.horizontal.3")
                 }
-                .help(L("修圖歷史步驟", "Edit History Steps"))
-                .disabled(viewModel.currentHistoryGraph == nil)
+                .tint(isDevelop ? .accentColor : nil)
+                .help(isDevelop ? L("隱藏右側調整面板", "Hide Adjustments Panel") : L("顯示右側調整面板", "Show Adjustments Panel"))
+
+                let isHealing = (viewModel.rightPanelMode == .healingBrush)
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        viewModel.toggleHealingBrushTool()
+                    }
+                } label: {
+                    Label(
+                        L("修復筆刷", "Healing Brush"),
+                        systemImage: isHealing ? "bandage.fill" : "bandage"
+                    )
+                }
+                .tint(isHealing ? .teal : nil)
+                .disabled(viewModel.primaryPhoto == nil)
+                .help(isHealing ? L("結束修復筆刷並收合右側面板", "Finish Healing Brush & Collapse Panel") : L("啟用修復筆刷並開啟右側面板 (J)", "Enable Healing Brush & Open Panel (J)"))
 
                 Button {
                     viewModel.showExportSheet = true
                 } label: {
-                    Label(L("匯出 (\(viewModel.selectedPhotoIDs.count))", "Export (\(viewModel.selectedPhotoIDs.count))"), systemImage: "square.and.arrow.up")
+                    Label(L("輸出 (\(viewModel.selectedPhotoIDs.count))", "Export (\(viewModel.selectedPhotoIDs.count))"), systemImage: "square.and.arrow.up")
                 }
+                .help(L("輸出所選照片 (⌘E)", "Export Selected Photos (⌘E)"))
                 .disabled(viewModel.selectedPhotoIDs.isEmpty)
                 .keyboardShortcut("e", modifiers: .command)
             }
@@ -108,6 +161,25 @@ public struct ContentView: View {
         }
         .sheet(isPresented: $viewModel.showImportSheet) {
             ImportSheetView(viewModel: viewModel)
+        }
+        .sheet(isPresented: $viewModel.showSD15DebugSheet) {
+            if let snap = viewModel.sd15DebugSnapshot {
+                SD15DebugInspectorSheet(snapshot: snap)
+            } else {
+                VStack(spacing: 12) {
+                    Text(L("尚無 SD 1.5 生成紀錄", "No SD 1.5 generation snapshot yet"))
+                        .font(.headline)
+                    Text(L("請先使用 SD 1.5 生成筆刷塗抹並完成一次生成後，再開啟 Debug 檢視。", "Run SD 1.5 inpainting once to inspect all pipeline stages."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button(L("關閉", "Close")) {
+                        viewModel.showSD15DebugSheet = false
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                .padding(24)
+                .frame(width: 360)
+            }
         }
         .alert(
             "偵測到重複照片",
@@ -192,12 +264,33 @@ public struct ContentView: View {
     }
 
     private var singleScreenWorkspace: some View {
-        ZStack(alignment: .leading) {
+        ZStack {
+            // Base HStack: right panel is pinned so the photo recedes cleanly when opened;
+            // left sidebar remains a floating overlay so browsing folders never shrinks the photo.
             HStack(spacing: 0) {
-                if viewModel.showSidebar && viewModel.sidebarPinned {
-                    sidebarView
-                }
+                centerWorkspace
+                    .frame(minWidth: 460, maxWidth: .infinity, maxHeight: .infinity)
 
+                if viewModel.rightPanelMode != .none {
+                    InspectorResizeHandle(width: $inspectorWidth, minWidth: 180.0, maxWidth: 360.0)
+                    Divider()
+                    Group {
+                        switch viewModel.rightPanelMode {
+                        case .develop:
+                            DevelopInspectorView(viewModel: viewModel)
+                        case .healingBrush:
+                            rightHealingBrushPanel
+                        case .none:
+                            EmptyView()
+                        }
+                    }
+                    .frame(width: clampedInspectorWidth)
+                    .frame(maxHeight: .infinity)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            HStack {
                 EdgeCollapseBar(
                     edge: .left,
                     isExpanded: $viewModel.showSidebar,
@@ -215,36 +308,23 @@ public struct ContentView: View {
                         scheduleSidebarAutoHide()
                     }
                 }
-
-                HStack(spacing: 0) {
-                    centerWorkspace
-                        .frame(minWidth: 460, maxWidth: .infinity, maxHeight: .infinity)
-
-                    if viewModel.showInspector {
-                        InspectorResizeHandle(width: $inspectorWidth, minWidth: 180.0, maxWidth: 360.0)
-                    }
-
-                    EdgeCollapseBar(
-                        edge: .right,
-                        isExpanded: $viewModel.showInspector,
-                        tooltip: viewModel.showInspector ? L("收合右側編輯面板", "Collapse Inspector") : L("展開右側編輯面板", "Expand Inspector")
-                    )
-
-                    if viewModel.showInspector {
-                        DevelopInspectorView(viewModel: viewModel)
-                            .frame(width: clampedInspectorWidth)
-                            .frame(maxHeight: .infinity)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Spacer()
             }
+            .zIndex(10)
 
-            if viewModel.showSidebar && !viewModel.sidebarPinned {
+            if viewModel.showSidebar {
                 HStack(spacing: 0) {
                     sidebarView
                     Divider()
+                    Spacer(minLength: 0)
                 }
-                .background(Color(nsColor: .windowBackgroundColor))
+                .background(
+                    HStack(spacing: 0) {
+                        Color(nsColor: .windowBackgroundColor).opacity(0.96)
+                            .frame(width: 230)
+                        Spacer(minLength: 0)
+                    }
+                )
                 .shadow(color: .black.opacity(0.28), radius: 12, x: 4, y: 0)
                 .transition(.move(edge: .leading).combined(with: .opacity))
                 .onHover { hovering in
@@ -258,6 +338,7 @@ public struct ContentView: View {
             }
         }
         .animation(.easeInOut(duration: 0.16), value: viewModel.showSidebar)
+        .animation(.easeInOut(duration: 0.16), value: viewModel.rightPanelMode)
     }
 
     private func scheduleSidebarAutoHide() {
@@ -481,23 +562,6 @@ public struct ContentView: View {
                 }
 
                 Section {
-                    sidebarHealingBrushPanel
-                } header: {
-                    HStack {
-                        Label(L("修復筆刷專區", "Healing Brush"), systemImage: "bandage.fill")
-                        Spacer()
-                        let strokesCount = viewModel.primaryPhoto?.edits.healingStrokes.count ?? 0
-                        if strokesCount > 0 {
-                            Text("\(strokesCount)")
-                                .font(.caption2.monospacedDigit())
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(Color.teal.opacity(0.22), in: Capsule())
-                        }
-                    }
-                }
-
-                Section {
                     Text("VividStudio \(AppInfo.displayVersion)")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -512,7 +576,7 @@ public struct ContentView: View {
 
     private var centerWorkspace: some View {
         VStack(spacing: 0) {
-            if viewModel.activeAITool != .none || viewModel.hasStagedAIEdits {
+            if (viewModel.activeAITool != .none && viewModel.activeAITool != .healingBrush) || viewModel.hasStagedAIEdits {
                 ActiveAIToolStrip(viewModel: viewModel)
                 Divider()
             }
@@ -824,6 +888,7 @@ public struct ContentView: View {
                     healingStrokes: viewModel.primaryPhoto?.edits.healingStrokes ?? [],
                     healingBrushMode: viewModel.healingBrushMode,
                     healingBrushSize: viewModel.healingBrushSize,
+                    photoPixelWidth: CGFloat(viewModel.primaryPhoto?.width ?? 0),
                     healingBrushFeather: viewModel.healingBrushFeather,
                     healingBrushOpacity: viewModel.healingBrushOpacity,
                     selectedHealingStrokeID: viewModel.selectedHealingStrokeID,
@@ -847,8 +912,12 @@ public struct ContentView: View {
                     isSD15HealingAvailable: viewModel.isSD15InpaintAvailable,
                     healingSD15Steps: viewModel.healingSD15Steps,
                     showHealingMaskOverlay: viewModel.showHealingMaskOverlay,
+                    showSD15ROIBox: viewModel.isAdjustingSD15ROI,
                     pendingSD15Strokes: viewModel.pendingSD15StrokesForPrimaryPhoto,
-                    activeSD15StrokeID: viewModel.sd15ActiveJob?.stroke.id
+                    activeSD15StrokeID: viewModel.sd15ActiveJob?.stroke.id,
+                    onUpdateSD15ROIScale: { scale, reroll in
+                        viewModel.updateSelectedSD15ROIScale(scale, reroll: reroll)
+                    }
                 )
                 .contextMenu {
                     Button {
@@ -1026,247 +1095,378 @@ public struct ContentView: View {
     }
 
     @ViewBuilder
-    private var sidebarHealingBrushPanel: some View {
+    private var rightHealingBrushPanel: some View {
         let isHealingActive = (viewModel.activeAITool == .healingBrush)
         let strokes = viewModel.primaryPhoto?.edits.healingStrokes ?? []
 
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
+                Label(L("修復筆刷", "Healing Brush"), systemImage: "bandage.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.teal)
+                if !strokes.isEmpty {
+                    Text("\(strokes.count)")
+                        .font(.caption2.monospacedDigit())
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.teal.opacity(0.2), in: Capsule())
+                }
+                Spacer()
                 Button {
-                    viewModel.activeAITool = isHealingActive ? .none : .healingBrush
-                    if viewModel.activeAITool == .healingBrush {
-                        viewModel.showHealingMaskOverlay = true
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        viewModel.setHealingBrushActive(false)
                     }
                 } label: {
-                    Label(
-                        isHealingActive ? L("筆刷使用中 (點擊完成)", "Brush Active (Done)") : L("啟用修復筆刷", "Enable Healing Brush"),
-                        systemImage: isHealingActive ? "checkmark.circle.fill" : "bandage"
-                    )
-                    .font(.caption.weight(.semibold))
-                    .frame(maxWidth: .infinity)
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
                 }
-                .controlSize(.small)
-                .buttonStyle(.borderedProminent)
-                .tint(isHealingActive ? .teal : .accentColor)
-                .disabled(viewModel.primaryPhoto == nil)
+                .buttonStyle(.plain)
+                .help(L("完成並關閉修復筆刷面板", "Close Healing Brush Panel"))
             }
-
-            Toggle(L("顯示筆刷疊加層 (Overlay)", "Show Brush Overlay"), isOn: $viewModel.showHealingMaskOverlay)
-                .controlSize(.mini)
-                .font(.caption)
-
-            Picker("", selection: $viewModel.healingBrushMode) {
-                ForEach(HealingBrushMode.allCases) { mode in
-                    Text(mode.rawValue).tag(mode)
-                }
-            }
-            .pickerStyle(.segmented)
-            .controlSize(.mini)
-
-            if viewModel.healingBrushMode == .sd15Generative {
-                if !viewModel.isSD15InpaintAvailable {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.caption2)
-                                .foregroundStyle(.orange)
-                            Text(L("尚未下載 SD 1.5 模型", "SD 1.5 model not downloaded"))
-                                .font(.caption2)
-                                .foregroundStyle(.orange)
-                        }
-                        Button(L("下載 SD 1.5 模型", "Download SD 1.5 Model")) {
-                            viewModel.downloadSD15InpaintModel()
-                        }
-                        .controlSize(.mini)
-                        .buttonStyle(.borderedProminent)
-                        .tint(.orange)
-                    }
-                } else {
-                    HStack(spacing: 6) {
-                        Text(L("步數", "Steps"))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                        Picker("", selection: $viewModel.healingSD15Steps) {
-                            Text("8").tag(8)
-                            Text("12").tag(12)
-                            Text("16").tag(16)
-                            Text("20").tag(20)
-                        }
-                        .controlSize(.mini)
-                        .frame(width: 56)
-                        Spacer()
-                        Button {
-                            viewModel.rerollSelectedSD15Stroke()
-                        } label: {
-                            Label(L("換一張", "Re-roll"), systemImage: "dice")
-                                .font(.caption2)
-                        }
-                        .controlSize(.mini)
-                        .buttonStyle(.bordered)
-                        .disabled(!strokes.contains(where: { $0.mode == .sd15Generative }))
-                    }
-
-                    if viewModel.isProcessingSD15Healing {
-                        HStack(spacing: 6) {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .tint(.orange)
-                            Text("SD 1.5 生成中" + (viewModel.sd15JobQueue.isEmpty ? "" : " (+\(viewModel.sd15JobQueue.count) 佇列)"))
-                                .font(.caption2)
-                                .foregroundStyle(.orange)
-                            Spacer()
-                            Button(L("取消", "Cancel")) {
-                                viewModel.cancelSD15Queue()
-                            }
-                            .buttonStyle(.borderless)
-                            .font(.caption2)
-                            .foregroundStyle(.red)
-                        }
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 4)
-                        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
-                    }
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text(L("大小", "Size"))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text("\(Int(viewModel.healingBrushSize))px")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                Slider(
-                    value: Binding(
-                        get: { Double(viewModel.healingBrushSize) },
-                        set: { viewModel.healingBrushSize = CGFloat($0) }
-                    ),
-                    in: 8...120,
-                    step: 2
-                )
-                .controlSize(.mini)
-                .onChange(of: viewModel.healingBrushSize) { _, _ in
-                    viewModel.flashHealingBrushPreview()
-                }
-
-                HStack {
-                    Text(L("羽化", "Feather"))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text("\(Int(viewModel.healingBrushFeather * 100))%")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                Slider(value: $viewModel.healingBrushFeather, in: 0.0...1.0, step: 0.05)
-                    .controlSize(.mini)
-                    .onChange(of: viewModel.healingBrushFeather) { _, _ in
-                        viewModel.flashHealingBrushPreview()
-                    }
-
-                HStack {
-                    Text(L("不透明度", "Opacity"))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text("\(Int(viewModel.healingBrushOpacity * 100))%")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                Slider(value: $viewModel.healingBrushOpacity, in: 0.1...1.0, step: 0.05)
-                    .controlSize(.mini)
-            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(.bar)
 
             Divider()
 
-            if strokes.isEmpty {
-                Text(L("尚無修復筆刷圖層（啟用筆刷後於畫面塗抹）", "No healing layers on this photo"))
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-            } else {
-                Text(L("此照片修復圖層", "Photo Healing Layers"))
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
-
-                ForEach(Array(strokes.enumerated()), id: \.element.id) { index, stroke in
-                    let isSelected = (viewModel.selectedHealingStrokeID == stroke.id)
-                    let badgeColor: Color = {
-                        switch stroke.mode {
-                        case .heal: return .teal
-                        case .clone: return .green
-                        case .sd15Generative: return .orange
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            viewModel.toggleHealingBrushTool()
                         }
-                    }()
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(badgeColor)
-                            .frame(width: 7, height: 7)
-                        Text("#\(index + 1) \(stroke.mode.rawValue)")
-                            .font(.caption2.weight(isSelected ? .semibold : .regular))
-                            .foregroundStyle(stroke.isVisible ? .primary : .tertiary)
-                            .lineLimit(1)
-                        Spacer(minLength: 2)
-                        Button {
-                            viewModel.toggleHealingStrokeVisibility(id: stroke.id)
-                        } label: {
-                            Image(systemName: stroke.isVisible ? "eye" : "eye.slash")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(stroke.isVisible ? .secondary : .tertiary)
-                        }
-                        .buttonStyle(.plain)
-                        .help(stroke.isVisible ? L("隱藏此圖層", "Hide Layer") : L("顯示此圖層", "Show Layer"))
+                    } label: {
+                        Label(
+                            isHealingActive ? L("筆刷使用中 (點擊完成)", "Brush Active (Done)") : L("啟用修復筆刷", "Enable Healing Brush"),
+                            systemImage: isHealingActive ? "checkmark.circle.fill" : "bandage"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                    .tint(isHealingActive ? .teal : .accentColor)
+                    .disabled(viewModel.primaryPhoto == nil)
 
-                        if stroke.mode == .sd15Generative && viewModel.isSD15InpaintAvailable {
-                            Button {
-                                viewModel.rerollSD15Stroke(id: stroke.id)
-                            } label: {
-                                Image(systemName: "dice")
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(.orange)
+                    Toggle(L("顯示筆刷疊加層 (Overlay)", "Show Brush Overlay"), isOn: $viewModel.showHealingMaskOverlay)
+                        .controlSize(.mini)
+                        .font(.caption)
+
+                    Picker("", selection: $viewModel.healingBrushMode) {
+                        ForEach(HealingBrushMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .controlSize(.mini)
+
+                    if viewModel.healingBrushMode == .sd15Generative {
+                        if !viewModel.isSD15InpaintAvailable {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(.orange)
+                                    Text(L("尚未下載 SD 1.5 模型", "SD 1.5 model not downloaded"))
+                                        .font(.caption2)
+                                        .foregroundStyle(.orange)
+                                }
+                                Button(L("下載 SD 1.5 模型", "Download SD 1.5 Model")) {
+                                    viewModel.downloadSD15InpaintModel()
+                                }
+                                .controlSize(.mini)
+                                .buttonStyle(.borderedProminent)
+                                .tint(.orange)
                             }
-                            .buttonStyle(.plain)
-                            .help(L("重新生成此 SD 1.5 圖層", "Re-roll SD 1.5 Layer"))
-                        }
+                        } else {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(L("提示詞（SD 1.5 適用）", "Prompt (SD 1.5)"))
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
 
-                        Button {
-                            viewModel.deleteHealingStroke(id: stroke.id)
-                        } label: {
-                            Image(systemName: "trash")
-                                .font(.system(size: 10.5))
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 5) {
+                                        ForEach(DiffusionPromptPreset.all) { preset in
+                                            let active = (viewModel.healingSD15Prompt == preset.prompt)
+                                            Button(preset.label) {
+                                                viewModel.healingSD15Prompt = preset.prompt
+                                            }
+                                            .buttonStyle(.plain)
+                                            .font(.system(size: 10, weight: active ? .bold : .medium))
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .foregroundStyle(active ? Color.primary : Color.secondary)
+                                            .background(
+                                                Capsule().fill(active ? Color.orange.opacity(0.32) : Color.secondary.opacity(0.12))
+                                            )
+                                            .overlay(
+                                                Capsule().strokeBorder(active ? Color.orange : Color.secondary.opacity(0.22), lineWidth: 0.8)
+                                            )
+                                        }
+                                    }
+                                }
+
+                                TextField(
+                                    L("輸入英文提示詞（按 Enter 立即生成，留空自動延續）", "Enter English prompt (Return to apply, empty = auto)"),
+                                    text: $viewModel.healingSD15Prompt
+                                )
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption2)
+                                .onSubmit {
+                                    if strokes.contains(where: { $0.mode == .sd15Generative }) {
+                                        viewModel.rerollSelectedSD15Stroke()
+                                    }
+                                }
+
+                                if viewModel.healingSD15Prompt.unicodeScalars.contains(where: { !$0.isASCII }) {
+                                    Text(L("⚠️ SD 1.5 CLIP 僅支援英文提示詞（如 wooden bench, green grass）", "⚠️ SD 1.5 CLIP supports English prompts only"))
+                                        .font(.system(size: 9.5))
+                                        .foregroundStyle(.orange)
+                                }
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack {
+                                        Text(L("參考框範圍 (ROI)", "Context ROI"))
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                        Spacer()
+                                        Text(String(format: "%.1f×", viewModel.healingSD15ROIScale))
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.orange)
+                                        if abs(viewModel.healingSD15ROIScale - 2.4) > 0.05 {
+                                            Button(L("預設", "Reset")) {
+                                                viewModel.updateSelectedSD15ROIScale(2.4, reroll: true)
+                                            }
+                                            .buttonStyle(.borderless)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    Slider(
+                                        value: Binding(
+                                            get: { viewModel.healingSD15ROIScale },
+                                            set: { viewModel.updateSelectedSD15ROIScale($0, reroll: false) }
+                                        ),
+                                        in: 1.5...4.0,
+                                        step: 0.1,
+                                        onEditingChanged: { editing in
+                                            viewModel.isAdjustingSD15ROI = editing
+                                            if !editing, strokes.contains(where: { $0.mode == .sd15Generative }) {
+                                                viewModel.updateSelectedSD15ROIScale(viewModel.healingSD15ROIScale, reroll: true)
+                                            }
+                                        }
+                                    )
+                                    .controlSize(.mini)
+                                    .tint(.orange)
+                                }
+
+                                HStack(spacing: 4) {
+                                    Text(L("步數", "Steps"))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    Picker("", selection: $viewModel.healingSD15Steps) {
+                                        Text("8").tag(8)
+                                        Text("12").tag(12)
+                                        Text("16").tag(16)
+                                        Text("20").tag(20)
+                                    }
+                                    .controlSize(.mini)
+                                    .frame(width: 52)
+                                    Spacer(minLength: 2)
+                                    Button {
+                                        viewModel.rerollSelectedSD15Stroke()
+                                    } label: {
+                                        Label(L("換一張", "Re-roll"), systemImage: "dice")
+                                            .font(.caption2)
+                                    }
+                                    .controlSize(.mini)
+                                    .buttonStyle(.bordered)
+                                    .disabled(!strokes.contains(where: { $0.mode == .sd15Generative }))
+
+                                    Button {
+                                        viewModel.showSD15DebugSheet = true
+                                    } label: {
+                                        Image(systemName: "ladybug")
+                                            .font(.caption2)
+                                    }
+                                    .controlSize(.mini)
+                                    .buttonStyle(.bordered)
+                                    .disabled(viewModel.sd15DebugSnapshot == nil)
+                                    .help(L("開啟 SD 1.5 Debug 檢視（查看 Input / Masked / Mask / VAE Decoder / 邊界對齊 / 最終貼回）", "Open SD 1.5 Pipeline Debug Inspector"))
+                                }
+
+                                if viewModel.isProcessingSD15Healing {
+                                    HStack(spacing: 6) {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                            .tint(.orange)
+                                        Text("SD 1.5 生成中" + (viewModel.sd15JobQueue.isEmpty ? "" : " (+\(viewModel.sd15JobQueue.count) 佇列)"))
+                                            .font(.caption2)
+                                            .foregroundStyle(.orange)
+                                        Spacer()
+                                        Button(L("取消", "Cancel")) {
+                                            viewModel.cancelSD15Queue()
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .font(.caption2)
+                                        .foregroundStyle(.red)
+                                    }
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 4)
+                                    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
+                                }
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(L("大小", "Size"))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("\(Int(viewModel.healingBrushSize))pt · 原圖 \(viewModel.currentHealingBrushPhotoPixels)px")
+                                .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.plain)
-                        .help(L("刪除此圖層", "Delete Layer"))
-                    }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(isSelected ? badgeColor.opacity(0.16) : Color.clear)
-                    )
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        viewModel.selectedHealingStrokeID = stroke.id
-                        viewModel.showHealingMaskOverlay = true
-                    }
-                }
+                        Slider(
+                            value: Binding(
+                                get: { Double(viewModel.healingBrushSize) },
+                                set: { viewModel.healingBrushSize = CGFloat($0) }
+                            ),
+                            in: 4...160,
+                            step: 1
+                        )
+                        .controlSize(.mini)
+                        .onChange(of: viewModel.healingBrushSize) { _, _ in
+                            viewModel.flashHealingBrushPreview()
+                        }
 
-                HStack(spacing: 6) {
-                    Button(L("復原一筆", "Undo")) {
-                        viewModel.undoLastHealingStroke()
+                        if viewModel.healingBrushMode != .sd15Generative {
+                            HStack {
+                                Text(L("羽化", "Feather"))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text("\(Int(viewModel.healingBrushFeather * 100))%")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(value: $viewModel.healingBrushFeather, in: 0.0...1.0, step: 0.05)
+                                .controlSize(.mini)
+                                .onChange(of: viewModel.healingBrushFeather) { _, _ in
+                                    viewModel.flashHealingBrushPreview()
+                                }
+
+                            HStack {
+                                Text(L("不透明度", "Opacity"))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text("\(Int(viewModel.healingBrushOpacity * 100))%")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Slider(value: $viewModel.healingBrushOpacity, in: 0.1...1.0, step: 0.05)
+                                .controlSize(.mini)
+                        }
                     }
-                    .controlSize(.mini)
-                    Button(L("清除全部", "Clear All"), role: .destructive) {
-                        viewModel.clearAllHealingStrokes()
+
+                    Divider()
+
+                    if strokes.isEmpty {
+                        Text(L("尚無修復筆刷圖層（直接於照片上塗抹即可新增）", "No healing layers on this photo"))
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    } else {
+                        Text(L("此照片修復圖層", "Photo Healing Layers"))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+
+                        ForEach(Array(strokes.enumerated()), id: \.element.id) { index, stroke in
+                            let isSelected = (viewModel.selectedHealingStrokeID == stroke.id)
+                            let badgeColor: Color = {
+                                switch stroke.mode {
+                                case .heal: return .teal
+                                case .clone: return .green
+                                case .sd15Generative: return .orange
+                                }
+                            }()
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(badgeColor)
+                                    .frame(width: 7, height: 7)
+                                Text("#\(index + 1) \(stroke.mode.rawValue)")
+                                    .font(.caption2.weight(isSelected ? .semibold : .regular))
+                                    .foregroundStyle(stroke.isVisible ? .primary : .tertiary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 2)
+                                Button {
+                                    viewModel.toggleHealingStrokeVisibility(id: stroke.id)
+                                } label: {
+                                    Image(systemName: stroke.isVisible ? "eye" : "eye.slash")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(stroke.isVisible ? .secondary : .tertiary)
+                                }
+                                .buttonStyle(.plain)
+                                .help(stroke.isVisible ? L("隱藏此圖層", "Hide Layer") : L("顯示此圖層", "Show Layer"))
+
+                                if stroke.mode == .sd15Generative && viewModel.isSD15InpaintAvailable {
+                                    Button {
+                                        viewModel.rerollSD15Stroke(id: stroke.id)
+                                    } label: {
+                                        Image(systemName: "dice")
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(.orange)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help(L("重新生成此 SD 1.5 圖層", "Re-roll SD 1.5 Layer"))
+                                }
+
+                                Button {
+                                    viewModel.deleteHealingStroke(id: stroke.id)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help(L("刪除此圖層", "Delete Layer"))
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4)
+                                    .fill(isSelected ? badgeColor.opacity(0.16) : Color.clear)
+                            )
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                viewModel.selectedHealingStrokeID = stroke.id
+                                viewModel.showHealingMaskOverlay = true
+                                if stroke.mode == .sd15Generative {
+                                    viewModel.healingSD15Steps = stroke.steps
+                                    viewModel.healingSD15ROIScale = stroke.roiScale
+                                    viewModel.healingSD15Prompt = stroke.prompt
+                                }
+                            }
+                        }
+
+                        HStack(spacing: 6) {
+                            Button(L("復原一筆", "Undo")) {
+                                viewModel.undoLastHealingStroke()
+                            }
+                            .controlSize(.mini)
+                            Button(L("清除全部", "Clear All"), role: .destructive) {
+                                viewModel.clearAllHealingStrokes()
+                            }
+                            .controlSize(.mini)
+                        }
                     }
-                    .controlSize(.mini)
                 }
+                .padding(12)
             }
         }
-        .padding(.vertical, 2)
     }
 
     private func thumbnailURL(for photo: PhotoAsset) -> URL {
@@ -1516,7 +1716,7 @@ struct ActiveAIToolStrip: View {
                         }
                     }
 
-                    Text("大小 \(Int(viewModel.healingBrushSize))px")
+                    Text("大小 \(Int(viewModel.healingBrushSize))pt (\(viewModel.currentHealingBrushPhotoPixels)px)")
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                     Slider(
@@ -1524,8 +1724,8 @@ struct ActiveAIToolStrip: View {
                             get: { Double(viewModel.healingBrushSize) },
                             set: { viewModel.healingBrushSize = CGFloat($0) }
                         ),
-                        in: 8...120,
-                        step: 2
+                        in: 4...160,
+                        step: 1
                     )
                     .frame(width: 72)
                     .controlSize(.mini)
@@ -2704,5 +2904,126 @@ struct SD15QueueStatusToast: View {
             )
             .shadow(color: .black.opacity(0.45), radius: 12, y: 4)
         }
+    }
+}
+
+private struct SD15DebugInspectorSheet: View {
+    let snapshot: SD15DebugSnapshot
+    @Environment(\.dismiss) private var dismiss
+
+    private func debugTile(title: String, subtitle: String, cgImage: CGImage) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                Text(subtitle)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            ZStack {
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(Color.black.opacity(0.85))
+                Image(decorative: cgImage, scale: 1.0)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .padding(4)
+            }
+            .frame(maxWidth: .infinity)
+            .aspectRatio(1.0, contentMode: .fit)
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+            )
+            Text("\(cgImage.width) × \(cgImage.height) px")
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(.secondary)
+        }
+        .padding(8)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("SD 1.5 生成管線 Debug 檢視", systemImage: "ladybug.fill")
+                    .font(.headline)
+                    .foregroundStyle(.orange)
+                Spacer()
+                Button("關閉") {
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 14) {
+                    Text("ROI 原始範圍：\(Int(snapshot.roiPixelSize.width))×\(Int(snapshot.roiPixelSize.height)) px")
+                    Text("最終補丁：\(Int(snapshot.outputPixelSize.width))×\(Int(snapshot.outputPixelSize.height)) px")
+                    Text(String(format: "參考框倍率：%.1f×", snapshot.roiScale))
+                    Text("Steps：\(snapshot.steps)")
+                    Text("Seed：\(snapshot.seed)")
+                    Text("ESRGAN：\(snapshot.usedESRGAN ? "已啟用" : "未啟用")")
+                    Text(String(format: "耗時：%.2fs", snapshot.elapsedSeconds))
+                }
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(.primary)
+
+                Text("邊界色調對齊：\(snapshot.borderMatchSummary)")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+
+                Text("Prompt：\(snapshot.prompt)")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.black.opacity(0.22), in: RoundedRectangle(cornerRadius: 8))
+
+            let columns = [
+                GridItem(.flexible(), spacing: 10),
+                GridItem(.flexible(), spacing: 10),
+                GridItem(.flexible(), spacing: 10)
+            ]
+            ScrollView {
+                LazyVGrid(columns: columns, spacing: 10) {
+                    debugTile(
+                        title: "1. 原始 ROI 裁切",
+                        subtitle: "依筆刷與參考框自原圖裁切（原解析度）",
+                        cgImage: snapshot.roiInput
+                    )
+                    debugTile(
+                        title: "2. 縮放 512×512 Masked → VAE Encoder",
+                        subtitle: "縮放給 SD 1.5 並將塗抹區歸零",
+                        cgImage: snapshot.maskedInput
+                    )
+                    debugTile(
+                        title: "3. 512×512 二值遮罩 → UNet",
+                        subtitle: "白色=重繪區，黑色=保留原圖",
+                        cgImage: snapshot.maskImage
+                    )
+                    debugTile(
+                        title: "4. VAE Decoder 原始輸出",
+                        subtitle: "UNet 去噪後 VAEDecoder 512×512 解碼",
+                        cgImage: snapshot.vaeDecoderOutput
+                    )
+                    debugTile(
+                        title: "5. 邊界對齊 + ESRGAN 4× → 回原 ROI",
+                        subtitle: "24px 環色調對齊 + 4× 超分縮放回原框尺寸",
+                        cgImage: snapshot.colorMatchedOutput
+                    )
+                    debugTile(
+                        title: "6. 最終羽化貼回結果",
+                        subtitle: "原 ROI 解析度 1:1 羽化融合回原圖",
+                        cgImage: snapshot.finalComposited
+                    )
+                }
+            }
+        }
+        .padding(16)
+        .frame(minWidth: 880, idealWidth: 960, minHeight: 680, idealHeight: 740)
     }
 }

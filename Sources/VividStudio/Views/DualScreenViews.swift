@@ -778,6 +778,7 @@ public struct DualScreenPhotoOnlyView: View {
                     healingStrokes: viewModel.primaryPhoto?.edits.healingStrokes ?? [],
                     healingBrushMode: viewModel.healingBrushMode,
                     healingBrushSize: viewModel.healingBrushSize,
+                    photoPixelWidth: CGFloat(viewModel.primaryPhoto?.width ?? 0),
                     healingBrushFeather: viewModel.healingBrushFeather,
                     healingBrushOpacity: viewModel.healingBrushOpacity,
                     selectedHealingStrokeID: viewModel.selectedHealingStrokeID,
@@ -801,8 +802,12 @@ public struct DualScreenPhotoOnlyView: View {
                     isSD15HealingAvailable: viewModel.isSD15InpaintAvailable,
                     healingSD15Steps: viewModel.healingSD15Steps,
                     showHealingMaskOverlay: viewModel.showHealingMaskOverlay,
+                    showSD15ROIBox: viewModel.isAdjustingSD15ROI,
                     pendingSD15Strokes: viewModel.pendingSD15StrokesForPrimaryPhoto,
-                    activeSD15StrokeID: viewModel.sd15ActiveJob?.stroke.id
+                    activeSD15StrokeID: viewModel.sd15ActiveJob?.stroke.id,
+                    onUpdateSD15ROIScale: { scale, reroll in
+                        viewModel.updateSelectedSD15ROIScale(scale, reroll: reroll)
+                    }
                 )
                 .ignoresSafeArea()
             } else if viewModel.photos.isEmpty {

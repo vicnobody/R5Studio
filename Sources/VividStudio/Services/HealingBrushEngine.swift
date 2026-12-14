@@ -502,7 +502,14 @@ public final class HealingBrushEngine: @unchecked Sendable {
             .transformed(by: CGAffineTransform(scaleX: w / CGFloat(mw), y: h / CGFloat(mh)))
             .transformed(by: CGAffineTransform(translationX: extent.origin.x, y: extent.origin.y))
 
-        let featherSigma = max(0.5, stroke.radius * Double(longEdge) * max(0.05, stroke.feather) * 0.45)
+        let shortEdge = min(extent.width, extent.height)
+        let featherSigma: CGFloat
+        if stroke.mode == .sd15Generative || stroke.mode == .heal {
+            // Exact MLXStudio featherMask formula so large brushes never ghost the original subject back through the center
+            featherSigma = max(0.5, CGFloat(stroke.feather) * max(4.0, shortEdge * 0.012))
+        } else {
+            featherSigma = max(0.5, stroke.radius * Double(longEdge) * max(0.05, stroke.feather) * 0.45)
+        }
         maskCI = maskCI
             .clampedToExtent()
             .applyingGaussianBlur(sigma: featherSigma)

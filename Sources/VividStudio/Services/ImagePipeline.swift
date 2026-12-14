@@ -585,8 +585,9 @@ public final class ImagePipeline: @unchecked Sendable {
         }
 
         // 0b.5 Non-Destructive Healing / Clone Brush (Stage 0.5 before tone & ML grading)
-        if !edits.healingStrokes.isEmpty {
-            current = HealingBrushEngine.shared.apply(strokes: edits.healingStrokes, to: current)
+        let preGradeHealing = edits.healingStrokes.filter { $0.mode != .sd15Generative }
+        if !preGradeHealing.isEmpty {
+            current = HealingBrushEngine.shared.apply(strokes: preGradeHealing, to: current)
         }
 
         // 0c. AI Denoise (if enabled via explicit AI Denoise tool)
@@ -809,6 +810,13 @@ public final class ImagePipeline: @unchecked Sendable {
             autoDistortion: autoProfile?.distortionCorrection ?? 0.0,
             preserveUncroppedRotation: preserveUncroppedRotation
         )
+
+        // 12. Post-Grade SD 1.5 Generative Inpainting (applied directly on the final graded display image
+        // so generated patch colors/brightness and coordinates match what the user sees on screen 1:1)
+        let postGradeSD15 = edits.healingStrokes.filter { $0.mode == .sd15Generative }
+        if !postGradeSD15.isEmpty {
+            current = HealingBrushEngine.shared.apply(strokes: postGradeSD15, to: current)
+        }
 
         return current
     }
@@ -2371,19 +2379,12 @@ public final class ImagePipeline: @unchecked Sendable {
         targetExtent: CGRect
     ) -> CIImage? {
         let modelsDir = ModelRegistry.modelsDirectory
+        let resolvedURL = ModelRegistry.resolveModelURL(fileName: "RealESRGANx4.mlmodelc")
+            ?? ModelRegistry.resolveModelURL(fileName: "RealESRGANx4.mlpackage")
         let compiledURL = modelsDir.appendingPathComponent("RealESRGANx4.mlmodelc", isDirectory: true)
-        let packageURL = modelsDir.appendingPathComponent("RealESRGANx4.mlpackage", isDirectory: true)
+        let sourcePath = resolvedURL?.path
 
-        let sourcePath: String?
-        if FileManager.default.fileExists(atPath: compiledURL.path) {
-            sourcePath = compiledURL.path
-        } else if FileManager.default.fileExists(atPath: packageURL.path) {
-            sourcePath = packageURL.path
-        } else {
-            sourcePath = nil
-        }
-
-        guard let sourcePath else { return nil }
+        guard let sourcePath, let resolvedSourceURL = resolvedURL else { return nil }
 
         superResModelLock.lock()
         let model: MLModel?
@@ -2392,13 +2393,21 @@ public final class ImagePipeline: @unchecked Sendable {
             superResModelLock.unlock()
         } else {
             superResModelLock.unlock()
-            let resolvedURL: URL?
-            if sourcePath == compiledURL.path {
-                resolvedURL = compiledURL
+            let loadURL: URL?
+            if resolvedSourceURL.pathExtension == "mlmodelc" {
+                loadURL = resolvedSourceURL
+            } else if let tmpCompiled = try? MLModel.compileModel(at: resolvedSourceURL) {
+                try? FileManager.default.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+                if !FileManager.default.fileExists(atPath: compiledURL.path) {
+                    try? FileManager.default.copyItem(at: tmpCompiled, to: compiledURL)
+                }
+                loadURL = FileManager.default.fileExists(atPath: compiledURL.path) ? compiledURL : tmpCompiled
             } else {
-                resolvedURL = try? MLModel.compileModel(at: packageURL)
+                loadURL = nil
             }
-            let loaded = resolvedURL.flatMap { try? MLModel(contentsOf: $0, configuration: AppleSiliconAIEngine.preferredComputeConfig) }
+            let cfg = MLModelConfiguration()
+            cfg.computeUnits = .cpuAndGPU
+            let loaded = loadURL.flatMap { try? MLModel(contentsOf: $0, configuration: cfg) }
             if let loaded {
                 superResModelLock.lock()
                 cachedSuperResModel = loaded
@@ -2485,6 +2494,172 @@ public final class ImagePipeline: @unchecked Sendable {
             ]).cropped(to: targetExtent)
         }
         return mlCI
+    }
+
+    /// Upscales a square sRGB CGImage patch (e.g. 512x512 SD 1.5 output) using Real-ESRGAN x4 CoreML
+    /// with automatic tiling when the model's fixed input tile size is smaller than the patch.
+    /// Runs 4x Real-ESRGAN super-resolution first, then scales cleanly back to the exact original ROI pixel size.
+    public func upscalePatchWithRealESRGAN(_ cgImage: CGImage, targetSize: CGSize) -> CGImage? {
+        let targetW = max(1, min(4096, Int(targetSize.width.rounded())))
+        let targetH = max(1, min(4096, Int(targetSize.height.rounded())))
+        guard targetW > cgImage.width || targetH > cgImage.height else { return nil }
+
+        let modelsDir = ModelRegistry.modelsDirectory
+        let resolvedURL = ModelRegistry.resolveModelURL(fileName: "RealESRGANx4.mlmodelc")
+            ?? ModelRegistry.resolveModelURL(fileName: "RealESRGANx4.mlpackage")
+        guard let resolvedURL else { return nil }
+        let sourcePath = resolvedURL.path
+        let compiledURL = modelsDir.appendingPathComponent("RealESRGANx4.mlmodelc", isDirectory: true)
+
+        superResModelLock.lock()
+        let model: MLModel?
+        if let existing = cachedSuperResModel, cachedSuperResModelPath == sourcePath {
+            model = existing
+            superResModelLock.unlock()
+        } else {
+            superResModelLock.unlock()
+            let loadURL: URL?
+            if resolvedURL.pathExtension == "mlmodelc" {
+                loadURL = resolvedURL
+            } else if let tmpCompiled = try? MLModel.compileModel(at: resolvedURL) {
+                try? FileManager.default.createDirectory(at: modelsDir, withIntermediateDirectories: true)
+                if !FileManager.default.fileExists(atPath: compiledURL.path) {
+                    try? FileManager.default.copyItem(at: tmpCompiled, to: compiledURL)
+                }
+                loadURL = FileManager.default.fileExists(atPath: compiledURL.path) ? compiledURL : tmpCompiled
+            } else {
+                loadURL = nil
+            }
+            let cfg = MLModelConfiguration()
+            cfg.computeUnits = .cpuAndGPU
+            let loaded = loadURL.flatMap { try? MLModel(contentsOf: $0, configuration: cfg) }
+            if let loaded {
+                superResModelLock.lock()
+                cachedSuperResModel = loaded
+                cachedSuperResModelPath = sourcePath
+                superResModelLock.unlock()
+            }
+            model = loaded
+        }
+
+        guard let model,
+              let inputDesc = model.modelDescription.inputDescriptionsByName.first,
+              inputDesc.value.type == .image,
+              let constraint = inputDesc.value.imageConstraint,
+              let outName = model.modelDescription.outputDescriptionsByName.first?.key else {
+            return nil
+        }
+
+        let inputName = inputDesc.key
+        let tileW = max(64, constraint.pixelsWide)
+        let tileH = max(64, constraint.pixelsHigh)
+        let srcCI = CIImage(cgImage: cgImage)
+        let srcW = cgImage.width
+        let srcH = cgImage.height
+
+        func runTile(_ tileCI: CIImage) -> CIImage? {
+            let ext = tileCI.extent
+            let sx = CGFloat(tileW) / max(1.0, ext.width)
+            let sy = CGFloat(tileH) / max(1.0, ext.height)
+            let fitted = tileCI
+                .transformed(by: CGAffineTransform(translationX: -ext.minX, y: -ext.minY))
+                .transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+                .cropped(to: CGRect(x: 0, y: 0, width: tileW, height: tileH))
+
+            var pixelBuffer: CVPixelBuffer?
+            let attrs: [CFString: Any] = [
+                kCVPixelBufferCGImageCompatibilityKey: true,
+                kCVPixelBufferCGBitmapContextCompatibilityKey: true
+            ]
+            guard CVPixelBufferCreate(
+                kCFAllocatorDefault,
+                tileW,
+                tileH,
+                kCVPixelFormatType_32BGRA,
+                attrs as CFDictionary,
+                &pixelBuffer
+            ) == kCVReturnSuccess, let inBuf = pixelBuffer else {
+                return nil
+            }
+            context.render(fitted, to: inBuf, bounds: fitted.extent, colorSpace: srgbColorSpace)
+            guard let provider = try? MLDictionaryFeatureProvider(dictionary: [inputName: MLFeatureValue(pixelBuffer: inBuf)]),
+                  let out = try? model.prediction(from: provider),
+                  let outBuf = out.featureValue(for: outName)?.imageBufferValue else {
+                return nil
+            }
+            return CIImage(cvPixelBuffer: outBuf)
+        }
+
+        let upscaledCI: CIImage
+        if srcW <= tileW && srcH <= tileH {
+            guard let single = runTile(srcCI) else { return nil }
+            upscaledCI = single
+        } else {
+            // Tiled 2x2 or grid Real-ESRGAN inference with 16px overlap to preserve 100% of 512x512 detail
+            let overlap = min(16, tileW / 8)
+            let stepX = max(32, tileW - overlap * 2)
+            let stepY = max(32, tileH - overlap * 2)
+            let scaleFactor: CGFloat = 4.0
+            let fullOutRect = CGRect(x: 0, y: 0, width: CGFloat(srcW) * scaleFactor, height: CGFloat(srcH) * scaleFactor)
+            var canvas = CIImage(color: .clear).cropped(to: fullOutRect)
+
+            var y = 0
+            while y < srcH {
+                let y0 = max(0, min(srcH - tileH, y))
+                var x = 0
+                while x < srcW {
+                    if Task.isCancelled { return nil }
+                    let x0 = max(0, min(srcW - tileW, x))
+                    let tileRect = CGRect(x: x0, y: y0, width: min(tileW, srcW - x0), height: min(tileH, srcH - y0))
+                    guard let outTile = runTile(srcCI.cropped(to: tileRect)) else { return nil }
+                    let outExt = outTile.extent
+                    let sx = (tileRect.width * scaleFactor) / max(1.0, outExt.width)
+                    let sy = (tileRect.height * scaleFactor) / max(1.0, outExt.height)
+                    // Crop inner non-overlapping region except at outer edges to avoid seam artifacts
+                    let trimL: CGFloat = (x0 > 0) ? CGFloat(overlap) * scaleFactor : 0
+                    let trimB: CGFloat = (y0 > 0) ? CGFloat(overlap) * scaleFactor : 0
+                    let trimR: CGFloat = (x0 + Int(tileRect.width) < srcW) ? CGFloat(overlap) * scaleFactor : 0
+                    let trimT: CGFloat = (y0 + Int(tileRect.height) < srcH) ? CGFloat(overlap) * scaleFactor : 0
+                    let placedRect = CGRect(
+                        x: tileRect.minX * scaleFactor + trimL,
+                        y: tileRect.minY * scaleFactor + trimB,
+                        width: max(1, tileRect.width * scaleFactor - trimL - trimR),
+                        height: max(1, tileRect.height * scaleFactor - trimB - trimT)
+                    )
+                    let placed = outTile
+                        .transformed(by: CGAffineTransform(translationX: -outExt.minX, y: -outExt.minY))
+                        .transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+                        .transformed(by: CGAffineTransform(translationX: tileRect.minX * scaleFactor, y: tileRect.minY * scaleFactor))
+                        .cropped(to: placedRect)
+                    canvas = placed.composited(over: canvas).cropped(to: fullOutRect)
+                    if x0 + tileW >= srcW { break }
+                    x += stepX
+                }
+                if y0 + tileH >= srcH { break }
+                y += stepY
+            }
+            upscaledCI = canvas
+        }
+
+        let uExt = upscaledCI.extent
+        let targetRect = CGRect(x: 0, y: 0, width: targetW, height: targetH)
+        let normalizedCI = upscaledCI
+            .transformed(by: CGAffineTransform(translationX: -uExt.minX, y: -uExt.minY))
+        let scaleX = CGFloat(targetW) / max(1.0, uExt.width)
+        let scaleY = CGFloat(targetH) / max(1.0, uExt.height)
+        let finalCI: CIImage
+        if abs(scaleX - scaleY) < 0.005, let lanczos = CIFilter(name: "CILanczosScaleTransform") {
+            lanczos.setValue(normalizedCI, forKey: kCIInputImageKey)
+            lanczos.setValue(scaleY, forKey: kCIInputScaleKey)
+            lanczos.setValue(scaleX / max(1e-6, scaleY), forKey: kCIInputAspectRatioKey)
+            finalCI = (lanczos.outputImage ?? normalizedCI.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY)))
+                .cropped(to: targetRect)
+        } else {
+            finalCI = normalizedCI
+                .transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+                .cropped(to: targetRect)
+        }
+        return context.createCGImage(finalCI, from: targetRect, format: .RGBA8, colorSpace: srgbColorSpace)
     }
 
     private func uniqueExportURL(directory: URL, stem: String, ext: String) -> URL {

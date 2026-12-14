@@ -318,12 +318,12 @@ struct VividStudioApp: App {
     }
 
     private func toggleAITool(_ mode: AIToolMode) {
+        if mode == .healingBrush {
+            viewModel.toggleHealingBrushTool()
+            return
+        }
         let next: AIToolMode = (viewModel.activeAITool == mode) ? .none : mode
         viewModel.activeAITool = next
-        if next == .healingBrush {
-            viewModel.showSidebar = true
-            viewModel.showHealingMaskOverlay = true
-        }
     }
 
     private func aiMenuTitle(_ mode: AIToolMode, _ title: String) -> String {
