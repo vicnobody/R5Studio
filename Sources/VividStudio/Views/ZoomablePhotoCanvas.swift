@@ -74,7 +74,14 @@ struct ZoomablePhotoCanvas: View {
     var onSetCustomHealingSource: ((HealingPoint) -> Void)? = nil
     var showHealingBrushCenterPreview: Bool = false
     var isSD15HealingAvailable: Bool = false
-    var healingSD15Steps: Int = 20
+    var healingSD15Steps: Int = 4
+    var isQwenHealingAvailable: Bool = false
+    var healingQwenSteps: Int = 6
+    var isSAMClickHealActive: Bool = false
+    var onSAMClickHeal: ((CGPoint) -> Void)? = nil
+    var onSAMSmartBrush: (([CGPoint]) -> Void)? = nil
+    var samSelectionOverlayImage: CGImage? = nil
+    var sam3SelectionBox: CGRect? = nil
     var showHealingMaskOverlay: Bool = true
     var showSD15ROIBox: Bool = false
     var pendingSD15Strokes: [HealingStroke] = []
@@ -108,9 +115,22 @@ struct ZoomablePhotoCanvas: View {
         transformRelay.panOffset
     }
 
+    private var needsOverlayTransformSync: Bool {
+        guard interactiveOverlaysEnabled && !isCropping else { return false }
+        return activeAITool == .inpaint
+            || activeAITool == .healingBrush
+            || showHealingMaskOverlay
+            || !pendingSD15Strokes.isEmpty
+            || samSelectionOverlayImage != nil
+            || sam3SelectionBox != nil
+            || showSpatialGuides
+            || isPickingFocusPoint
+            || isSelectingSAMObject
+    }
+
     private func applyLiveTransform(zoom: CGFloat, pan: CGSize) {
         transformRelay.push(zoomScale: zoom, panOffset: pan)
-        if interactiveOverlaysEnabled && (activeAITool == .inpaint || activeAITool == .healingBrush || showSpatialGuides || isPickingFocusPoint || isSelectingSAMObject) && !isCropping {
+        if needsOverlayTransformSync {
             overlayZoom = zoom
             overlayPan = pan
         }
@@ -143,6 +163,30 @@ struct ZoomablePhotoCanvas: View {
             && !isCropping
             && !showSpatialGuides
             && !(interactiveOverlaysEnabled && activeAITool == .inpaint)
+    }
+
+    @ViewBuilder
+    private func sam3SelectionOverlay(imageFrame: CGRect) -> some View {
+        ZStack {
+            if let samCG = samSelectionOverlayImage {
+                Image(decorative: samCG, scale: 1.0)
+                    .resizable()
+                    .frame(width: imageFrame.width, height: imageFrame.height)
+                    .position(x: imageFrame.midX, y: imageFrame.midY)
+                    .allowsHitTesting(false)
+            }
+            if let box = sam3SelectionBox {
+                let bw = max(8.0, box.width * imageFrame.width)
+                let bh = max(8.0, box.height * imageFrame.height)
+                let cx = imageFrame.minX + box.midX * imageFrame.width
+                let cy = imageFrame.minY + box.midY * imageFrame.height
+                Rectangle()
+                    .stroke(Color.cyan, style: StrokeStyle(lineWidth: 1.5, dash: [6, 3]))
+                    .frame(width: bw, height: bh)
+                    .position(x: cx, y: cy)
+                    .allowsHitTesting(false)
+            }
+        }
     }
 
     var body: some View {
@@ -190,7 +234,16 @@ struct ZoomablePhotoCanvas: View {
                         .animation(nil, value: overlayPan)
                     }
 
-                    let effectiveBrushFeather: Double = (healingBrushMode == .sd15Generative) ? 0.10 : healingBrushFeather
+                    if interactiveOverlaysEnabled && !isCropping,
+                       (samSelectionOverlayImage != nil || sam3SelectionBox != nil) {
+                        sam3SelectionOverlay(imageFrame: imageFrame)
+                            .scaleEffect(overlayZoom)
+                            .offset(overlayPan)
+                            .animation(nil, value: overlayZoom)
+                            .animation(nil, value: overlayPan)
+                    }
+
+                    let effectiveBrushFeather: Double = healingBrushMode.isGenerative ? 0.10 : healingBrushFeather
                     let shouldShowHealingOverlay = interactiveOverlaysEnabled
                         && !isCropping
                         && (activeAITool == .healingBrush || !pendingSD15Strokes.isEmpty || (showHealingMaskOverlay && !healingStrokes.isEmpty))
@@ -220,8 +273,9 @@ struct ZoomablePhotoCanvas: View {
                     }
                 }
 
-                let canPaintHealing = (healingBrushMode != .sd15Generative || isSD15HealingAvailable)
-                let effectiveCursorFeather: Double = (healingBrushMode == .sd15Generative) ? 0.10 : healingBrushFeather
+                let canPaintHealing = (healingBrushMode != .flux2Generative || isSD15HealingAvailable)
+                    && (healingBrushMode != .qwenGenerative || isQwenHealingAvailable)
+                let effectiveCursorFeather: Double = healingBrushMode.isGenerative ? 0.10 : healingBrushFeather
                 if interactiveOverlaysEnabled && activeAITool == .healingBrush && !isCropping && canPaintHealing {
                     if let hoverPt = healingHoverLocation, !isHoveringHealingPin {
                         FeatherBrushPreviewCircle(
@@ -394,11 +448,11 @@ struct ZoomablePhotoCanvas: View {
                     NSCursor.arrow.set()
                 }
             }
-            .onChange(of: activeAITool) { _, tool in
-                // Always sync overlay transform with live GPU zoom/pan so brush strokes align 1:1 with the photo
+            .onChange(of: "\(activeAITool.rawValue)_\(showHealingMaskOverlay)") { _, _ in
+                // Always sync overlay transform with live GPU zoom/pan so brush strokes & masks align 1:1 with the photo
                 overlayZoom = transformRelay.zoomScale
                 overlayPan = transformRelay.panOffset
-                if tool != .healingBrush {
+                if activeAITool != .healingBrush {
                     isHoveringHealingPin = false
                     healingHoverLocation = nil
                     NSCursor.arrow.set()
@@ -416,9 +470,15 @@ struct ZoomablePhotoCanvas: View {
                     .onChanged { value in
                         guard !isCropping else { return }
 
-                        // Healing / Clone / SD 1.5 Brush mode
+                        // Healing / Clone / FLUX.2 / Qwen / SAM 3 Smart Brush mode
                         if interactiveOverlaysEnabled && activeAITool == .healingBrush {
-                            guard healingBrushMode != .sd15Generative || isSD15HealingAvailable else {
+                            if isSAMClickHealActive {
+                                let normPt = screenToNormImage(value.location, containerSize: activeContainerSize, imageFrame: imageFrame)
+                                currentHealingPoints.append(HealingPoint(x: normPt.x, y: normPt.y))
+                                return
+                            }
+                            guard (healingBrushMode != .flux2Generative || isSD15HealingAvailable),
+                                  (healingBrushMode != .qwenGenerative || isQwenHealingAvailable) else {
                                 return
                             }
                             if NSEvent.modifierFlags.contains(.option) {
@@ -579,6 +639,21 @@ struct ZoomablePhotoCanvas: View {
                         guard !isCropping else { return }
 
                         if interactiveOverlaysEnabled && activeAITool == .healingBrush {
+                            if isSAMClickHealActive {
+                                let pts = currentHealingPoints.map { CGPoint(x: $0.x, y: $0.y) }
+                                currentHealingPoints.removeAll()
+                                if pts.count > 1, let onSAMSmartBrush {
+                                    onSAMSmartBrush(pts)
+                                } else {
+                                    let normPt = pts.first ?? screenToNormImage(value.location, containerSize: activeContainerSize, imageFrame: imageFrame)
+                                    if let onSAMSmartBrush {
+                                        onSAMSmartBrush([normPt])
+                                    } else {
+                                        onSAMClickHeal?(normPt)
+                                    }
+                                }
+                                return
+                            }
                             if !currentHealingPoints.isEmpty {
                                 let pts = currentHealingPoints
                                 currentHealingPoints.removeAll()
@@ -596,10 +671,10 @@ struct ZoomablePhotoCanvas: View {
                                     points: pts,
                                     sourceOffset: offset,
                                     radius: normRadius,
-                                    feather: healingBrushMode == .sd15Generative ? 0.10 : healingBrushFeather,
-                                    opacity: healingBrushMode == .sd15Generative ? 1.0 : healingBrushOpacity,
+                                    feather: healingBrushMode.isGenerative ? 0.10 : healingBrushFeather,
+                                    opacity: healingBrushMode.isGenerative ? 1.0 : healingBrushOpacity,
                                     seed: UInt32.random(in: 1...UInt32.max),
-                                    steps: healingSD15Steps
+                                    steps: healingBrushMode == .qwenGenerative ? healingQwenSteps : healingSD15Steps
                                 )
                                 onAddHealingStroke?(stroke)
                             }
@@ -996,7 +1071,7 @@ struct ZoomablePhotoCanvas: View {
                 if clamped != transformRelay.panOffset || zoomScale != transformRelay.zoomScale {
                     gestureScratch.scrollCommitTask?.cancel()
                     transformRelay.push(zoomScale: zoomScale, panOffset: clamped)
-                    if interactiveOverlaysEnabled && (activeAITool == .inpaint || showSpatialGuides || isPickingFocusPoint) && !isCropping {
+                    if needsOverlayTransformSync {
                         if overlayZoom != zoomScale { overlayZoom = zoomScale }
                         if overlayPan != clamped { overlayPan = clamped }
                     }
@@ -1137,9 +1212,7 @@ struct ZoomablePhotoCanvas: View {
             return
         }
 
-        let overlaySyncNeeded = interactiveOverlaysEnabled
-            && (activeAITool == .inpaint || showSpatialGuides || isPickingFocusPoint)
-            && !isCropping
+        let overlaySyncNeeded = needsOverlayTransformSync
 
         let scratch = gestureScratch
         scratch.zoomAnimationTick = {
@@ -1175,7 +1248,7 @@ struct ZoomablePhotoCanvas: View {
 
     private func commitZoomTarget(zoom targetZoom: CGFloat, pan targetPan: CGSize) {
         transformRelay.push(zoomScale: targetZoom, panOffset: targetPan)
-        if interactiveOverlaysEnabled && (activeAITool == .inpaint || showSpatialGuides || isPickingFocusPoint) && !isCropping {
+        if needsOverlayTransformSync {
             overlayZoom = targetZoom
             overlayPan = targetPan
         }
@@ -1945,7 +2018,8 @@ struct HealingBrushOverlay: View {
         switch mode {
         case .heal: return .teal
         case .clone: return .green
-        case .sd15Generative: return .orange
+        case .flux2Generative: return .cyan
+        case .qwenGenerative: return .purple
         }
     }
 
@@ -1967,7 +2041,7 @@ struct HealingBrushOverlay: View {
                     let diameter = max(12.0, CGFloat(stroke.radius) * longEdge * 2.0)
                     let innerDiameter = max(4.0, diameter * CGFloat(1.0 - max(0.0, min(1.0, stroke.feather))))
 
-                    if stroke.mode == .sd15Generative {
+                    if stroke.mode.isGenerative {
                         // Exact MLXStudio MetalCanvasView rounded bounding rectangle + center pin
                         let r = max(6.0, diameter * 0.5)
                         let screenPts = stroke.points.map { pt in
@@ -2020,7 +2094,7 @@ struct HealingBrushOverlay: View {
                                 }
 
                             if isSelected {
-                                if showSD15ROIBox, let normROI = SD15InpaintingEngine.normalizedDisplayROIRect(for: stroke, imageSize: imageFrame.size) {
+                                if showSD15ROIBox, let normROI = Flux2InpaintingEngine.normalizedDisplayROIRect(for: stroke, imageSize: imageFrame.size) {
                                     let roiScreenRect = CGRect(
                                         x: imageFrame.minX + normROI.minX * imageFrame.width,
                                         y: imageFrame.minY + normROI.minY * imageFrame.height,
@@ -2028,15 +2102,15 @@ struct HealingBrushOverlay: View {
                                         height: normROI.height * imageFrame.height
                                     )
                                     Rectangle()
-                                        .stroke(Color.orange.opacity(0.65), style: StrokeStyle(lineWidth: 1.2, dash: [6, 4]))
+                                        .stroke(tint.opacity(0.65), style: StrokeStyle(lineWidth: 1.2, dash: [6, 4]))
                                         .frame(width: roiScreenRect.width, height: roiScreenRect.height)
                                         .position(x: roiScreenRect.midX, y: roiScreenRect.midY)
                                         .allowsHitTesting(false)
 
-                                    // Draggable bottom-right corner handle to resize SD 1.5 context ROI (1.5x...4.0x)
+                                    // Draggable bottom-right corner handle to resize context ROI (1.5x...4.0x)
                                     ZStack {
                                         RoundedRectangle(cornerRadius: 2.5)
-                                            .fill(Color.orange)
+                                            .fill(tint)
                                         RoundedRectangle(cornerRadius: 2.5)
                                             .strokeBorder(Color.white, lineWidth: 1.2)
                                     }

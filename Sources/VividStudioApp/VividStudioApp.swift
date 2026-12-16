@@ -28,6 +28,9 @@ struct VividStudioApp: App {
                 .onChange(of: languageManager.language) { _, newLanguage in
                     AppMenuLocalizer.scheduleApply(for: newLanguage)
                 }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                    Flux2InpaintingEngine.shared.shutdownResidentWorker()
+                }
                 .sheet(isPresented: $showKeyboardShortcuts) {
                     KeyboardShortcutsSheet()
                 }
@@ -840,6 +843,27 @@ struct AppSettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
+            Section(L("AI 生成常駐引擎（二選一）", "Resident AI Generative Engine")) {
+                Picker(L("常駐記憶體引擎", "Resident Engine"), selection: $viewModel.residentGenerativeEngine) {
+                    ForEach(ResidentGenerativeEngine.allCases) { engine in
+                        Text(engine.displayName).tag(engine)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                HStack {
+                    Text(L("常駐狀態", "Resident Status"))
+                    Spacer()
+                    Text(viewModel.residentEngineStatusText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Text(L("開啟 App 時僅自動預載所選引擎並常駐於記憶體中（直到關閉 App 才釋放），另一引擎不會自動預載以節省記憶體。預設為 FLUX.2-klein-4B。", "Only the selected engine is preloaded and kept resident in memory until the app quits; the other engine is not preloaded to save RAM. Defaults to FLUX.2-klein-4B."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section(L("圖庫快取與維護", "Library Cache & Maintenance")) {
                 Picker(L("快取空間上限", "Cache Limit"), selection: $cacheLimitGB) {
                     ForEach(cacheLimitOptions, id: \.self) { gb in
@@ -905,9 +929,10 @@ struct AppSettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 460, height: 450)
+        .frame(width: 460, height: 550)
         .onAppear {
             learnedSamples = VicPreferenceLearner.shared.totalSamples
+            viewModel.refreshResidentEngineStatus()
         }
         .onChange(of: languageManager.language) { _, newLanguage in
             AppMenuLocalizer.scheduleApply(for: newLanguage)

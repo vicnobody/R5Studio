@@ -163,17 +163,36 @@ public struct ContentView: View {
             ImportSheetView(viewModel: viewModel)
         }
         .sheet(isPresented: $viewModel.showSD15DebugSheet) {
-            if let snap = viewModel.sd15DebugSnapshot {
-                SD15DebugInspectorSheet(snapshot: snap)
+            if let snap = viewModel.flux2DebugSnapshot {
+                Flux2DebugInspectorSheet(snapshot: snap)
             } else {
                 VStack(spacing: 12) {
-                    Text(L("尚無 SD 1.5 生成紀錄", "No SD 1.5 generation snapshot yet"))
+                    Text(L("尚無 FLUX.2 生成紀錄", "No FLUX.2 generation snapshot yet"))
                         .font(.headline)
-                    Text(L("請先使用 SD 1.5 生成筆刷塗抹並完成一次生成後，再開啟 Debug 檢視。", "Run SD 1.5 inpainting once to inspect all pipeline stages."))
+                    Text(L("請先使用 FLUX.2 生成筆刷塗抹或 SAM 點選完成一次生成後，再開啟 Debug 檢視。", "Run FLUX.2-klein-4B once to inspect pipeline stages."))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Button(L("關閉", "Close")) {
                         viewModel.showSD15DebugSheet = false
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                .padding(24)
+                .frame(width: 360)
+            }
+        }
+        .sheet(isPresented: $viewModel.showQwenDebugSheet) {
+            if let snap = viewModel.qwenDebugSnapshot {
+                QwenDebugInspectorSheet(snapshot: snap)
+            } else {
+                VStack(spacing: 12) {
+                    Text(L("尚無 Qwen 生成紀錄", "No Qwen-Image generation snapshot yet"))
+                        .font(.headline)
+                    Text(L("請先使用 Qwen 生成筆刷塗抹並完成一次生成後，再開啟 Debug 檢視。", "Run Qwen-Image inpainting once to inspect pipeline stages."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button(L("關閉", "Close")) {
+                        viewModel.showQwenDebugSheet = false
                     }
                     .buttonStyle(.borderedProminent)
                 }
@@ -911,6 +930,13 @@ public struct ContentView: View {
                     showHealingBrushCenterPreview: viewModel.showHealingBrushCenterPreview,
                     isSD15HealingAvailable: viewModel.isSD15InpaintAvailable,
                     healingSD15Steps: viewModel.healingSD15Steps,
+                    isQwenHealingAvailable: viewModel.isQwenImageAvailable,
+                    healingQwenSteps: viewModel.healingQwenSteps,
+                    isSAMClickHealActive: viewModel.isSAMClickHealActive,
+                    onSAMClickHeal: { pt in viewModel.handleSAMClickHeal(at: pt) },
+                    onSAMSmartBrush: { pts in viewModel.handleSAMSmartBrush(points: pts) },
+                    samSelectionOverlayImage: viewModel.samSelectionPhotoID == viewModel.primaryPhotoID ? viewModel.samSelectionOverlayImage : nil,
+                    sam3SelectionBox: viewModel.samSelectionPhotoID == viewModel.primaryPhotoID ? viewModel.samSelectionBox : nil,
                     showHealingMaskOverlay: viewModel.showHealingMaskOverlay,
                     showSD15ROIBox: viewModel.isAdjustingSD15ROI,
                     pendingSD15Strokes: viewModel.pendingSD15StrokesForPrimaryPhoto,
@@ -1096,7 +1122,6 @@ public struct ContentView: View {
 
     @ViewBuilder
     private var rightHealingBrushPanel: some View {
-        let isHealingActive = (viewModel.activeAITool == .healingBrush)
         let strokes = viewModel.primaryPhoto?.edits.healingStrokes ?? []
 
         VStack(alignment: .leading, spacing: 0) {
@@ -1132,62 +1157,278 @@ public struct ContentView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            viewModel.toggleHealingBrushTool()
-                        }
-                    } label: {
-                        Label(
-                            isHealingActive ? L("筆刷使用中 (點擊完成)", "Brush Active (Done)") : L("啟用修復筆刷", "Enable Healing Brush"),
-                            systemImage: isHealingActive ? "checkmark.circle.fill" : "bandage"
-                        )
-                        .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                    }
-                    .controlSize(.small)
-                    .buttonStyle(.borderedProminent)
-                    .tint(isHealingActive ? .teal : .accentColor)
-                    .disabled(viewModel.primaryPhoto == nil)
-
                     Toggle(L("顯示筆刷疊加層 (Overlay)", "Show Brush Overlay"), isOn: $viewModel.showHealingMaskOverlay)
                         .controlSize(.mini)
                         .font(.caption)
 
-                    Picker("", selection: $viewModel.healingBrushMode) {
-                        ForEach(HealingBrushMode.allCases) { mode in
-                            Text(mode.rawValue).tag(mode)
+                    let generativeMode = viewModel.activeGenerativeHealingMode
+                    let brushModeBinding = Binding<HealingBrushMode>(
+                        get: {
+                            viewModel.healingBrushMode.isGenerative ? generativeMode : viewModel.healingBrushMode
+                        },
+                        set: { newMode in
+                            viewModel.healingBrushMode = newMode.isGenerative ? viewModel.activeGenerativeHealingMode : newMode
                         }
+                    )
+                    Picker("", selection: brushModeBinding) {
+                        Text(L("無縫", "Heal")).tag(HealingBrushMode.heal)
+                        Text(L("仿製", "Clone")).tag(HealingBrushMode.clone)
+                        Text(L("生成式", "Generative")).tag(generativeMode)
                     }
                     .pickerStyle(.segmented)
                     .controlSize(.mini)
 
-                    if viewModel.healingBrushMode == .sd15Generative {
-                        if !viewModel.isSD15InpaintAvailable {
+                    if viewModel.healingBrushMode.isGenerative && SAM3ServerClient.isAvailable {
+                        Button {
+                            viewModel.isSAMClickHealActive.toggle()
+                        } label: {
+                            HStack(spacing: 5) {
+                                if viewModel.isSAMClickRunning {
+                                    ProgressView().controlSize(.mini)
+                                } else {
+                                    Image(systemName: viewModel.isSAMClickHealActive ? "wand.and.stars.inverse" : "wand.and.stars")
+                                        .font(.caption2)
+                                }
+                                Text(viewModel.isSAMClickHealActive
+                                     ? L("SAM 3 智慧筆刷中（塗抹物件自動框選）", "SAM 3 Smart Brush (Paint object)")
+                                     : L("✨ SAM 3 智慧選取筆刷", "✨ SAM 3 Smart Object Brush"))
+                                    .font(.caption2.weight(.medium))
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.bordered)
+                        .tint(viewModel.isSAMClickHealActive ? .cyan : .secondary)
+                        .disabled(viewModel.isSAMClickRunning)
+
+                        if let prefillMsg = viewModel.idlePrefillStatus {
+                            Text(prefillMsg)
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(viewModel.idlePrefilledPhotoID == viewModel.primaryPhotoID ? .green : .secondary)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    if viewModel.healingBrushMode == .qwenGenerative {
+                        let hwProfile = QwenImageInpaintingEngine.appleSiliconProfile()
+                        if !viewModel.isQwenImageAvailable {
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack(spacing: 4) {
-                                    Image(systemName: "exclamationmark.triangle.fill")
+                                    Image(systemName: "sparkles")
                                         .font(.caption2)
-                                        .foregroundStyle(.orange)
-                                    Text(L("尚未下載 SD 1.5 模型", "SD 1.5 model not downloaded"))
-                                        .font(.caption2)
-                                        .foregroundStyle(.orange)
+                                        .foregroundStyle(.purple)
+                                    Text(L("尚未安裝 Qwen-Image Apple Silicon 引擎", "Qwen-Image MLX runtime not installed"))
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.purple)
                                 }
-                                Button(L("下載 SD 1.5 模型", "Download SD 1.5 Model")) {
-                                    viewModel.downloadSD15InpaintModel()
+                                Text(hwProfile.summary)
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(.secondary)
+                                Text(L("原生支援中文／英文自然語言修圖指令，使用 Apple Silicon MLX 量化與分段記憶體釋放。", "Native Chinese & English edit instructions via Apple Silicon MLX with quantization and stage-wise cache clearing."))
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(.secondary)
+                                Button(L("下載 Qwen-Image 推論引擎", "Download Qwen-Image Runtime")) {
+                                    viewModel.downloadQwenImageRuntime()
                                 }
                                 .controlSize(.mini)
                                 .buttonStyle(.borderedProminent)
-                                .tint(.orange)
+                                .tint(.purple)
                             }
+                            .padding(8)
+                            .background(Color.purple.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
                         } else {
                             VStack(alignment: .leading, spacing: 6) {
-                                Text(L("提示詞（SD 1.5 適用）", "Prompt (SD 1.5)"))
+                                HStack(spacing: 4) {
+                                    Image(systemName: "cpu")
+                                        .font(.system(size: 9.5))
+                                        .foregroundStyle(.purple)
+                                    Text(QwenImageInpaintingEngine.activeBackendDisplayName)
+                                        .font(.system(size: 9.5))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+
+                                Text(L("修圖指令（支援中文與英文）", "Edit Prompt (Chinese & English)"))
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(.secondary)
 
                                 ScrollView(.horizontal, showsIndicators: false) {
                                     HStack(spacing: 5) {
-                                        ForEach(DiffusionPromptPreset.all) { preset in
+                                        ForEach(QwenPromptPreset.all) { preset in
+                                            let active = (viewModel.healingQwenPrompt == preset.prompt)
+                                            Button(preset.label) {
+                                                viewModel.healingQwenPrompt = preset.prompt
+                                            }
+                                            .buttonStyle(.plain)
+                                            .font(.system(size: 10, weight: active ? .bold : .medium))
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .foregroundStyle(active ? Color.primary : Color.secondary)
+                                            .background(
+                                                Capsule().fill(active ? Color.purple.opacity(0.32) : Color.secondary.opacity(0.12))
+                                            )
+                                            .overlay(
+                                                Capsule().strokeBorder(active ? Color.purple : Color.secondary.opacity(0.22), lineWidth: 0.8)
+                                            )
+                                        }
+                                    }
+                                }
+
+                                TextField(
+                                    L("輸入中英文修圖指令（按 Enter 立即生成）", "Enter Chinese or English prompt (Return to apply)"),
+                                    text: $viewModel.healingQwenPrompt
+                                )
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption2)
+                                .onSubmit {
+                                    if strokes.contains(where: { $0.mode == .qwenGenerative }) {
+                                        viewModel.rerollSelectedQwenStroke()
+                                    }
+                                }
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack {
+                                        Text(L("參考框範圍 (ROI)", "Context ROI"))
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                        Spacer()
+                                        Text(String(format: "%.1f×", viewModel.healingQwenROIScale))
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.purple)
+                                        if abs(viewModel.healingQwenROIScale - 2.4) > 0.05 {
+                                            Button(L("預設", "Reset")) {
+                                                viewModel.updateSelectedSD15ROIScale(2.4, reroll: true)
+                                            }
+                                            .buttonStyle(.borderless)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    Slider(
+                                        value: Binding(
+                                            get: { viewModel.healingQwenROIScale },
+                                            set: { viewModel.updateSelectedSD15ROIScale($0, reroll: false) }
+                                        ),
+                                        in: 1.5...4.0,
+                                        step: 0.1,
+                                        onEditingChanged: { editing in
+                                            viewModel.isAdjustingSD15ROI = editing
+                                            if !editing, strokes.contains(where: { $0.mode == .qwenGenerative }) {
+                                                viewModel.updateSelectedSD15ROIScale(viewModel.healingQwenROIScale, reroll: true)
+                                            }
+                                        }
+                                    )
+                                    .controlSize(.mini)
+                                    .tint(.purple)
+                                }
+
+                                HStack(spacing: 4) {
+                                    Text(L("量化", "Quant"))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    Picker("", selection: $viewModel.healingQwenQuantBits) {
+                                        Text("4-bit").tag(4)
+                                        Text("8-bit").tag(8)
+                                    }
+                                    .controlSize(.mini)
+                                    .frame(width: 58)
+
+                                    Text(L("步數", "Steps"))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    Picker("", selection: $viewModel.healingQwenSteps) {
+                                        Text("4").tag(4)
+                                        Text("6").tag(6)
+                                        Text("8").tag(8)
+                                        Text("12").tag(12)
+                                    }
+                                    .controlSize(.mini)
+                                    .frame(width: 48)
+                                }
+
+                                HStack(spacing: 4) {
+                                    Toggle(L("超分擴圖", "AI Upscale"), isOn: $viewModel.useSeedVR2Upscale)
+                                        .toggleStyle(.checkbox)
+                                        .controlSize(.mini)
+                                        .font(.caption2)
+                                        .help(L("預設關閉以避免失焦背景被過度銳化；修補合焦高解析度主體時可勾選啟用 AI 超分", "Off by default to avoid over-sharpening bokeh backgrounds; enable for sharp high-res details"))
+                                    Spacer()
+                                    Button {
+                                        viewModel.rerollSelectedQwenStroke()
+                                    } label: {
+                                        Label(L("換一張", "Re-roll"), systemImage: "dice")
+                                            .font(.caption2)
+                                    }
+                                    .controlSize(.mini)
+                                    .buttonStyle(.bordered)
+                                    .disabled(!strokes.contains(where: { $0.mode == .qwenGenerative }))
+
+                                    Button {
+                                        viewModel.showQwenDebugSheet = true
+                                    } label: {
+                                        Image(systemName: "ladybug")
+                                            .font(.caption2)
+                                    }
+                                    .controlSize(.mini)
+                                    .buttonStyle(.bordered)
+                                    .disabled(viewModel.qwenDebugSnapshot == nil)
+                                    .help(L("開啟 Qwen-Image Debug 檢視", "Open Qwen-Image Debug Inspector"))
+                                }
+
+                                if viewModel.isProcessingSD15Healing && viewModel.sd15ActiveJob?.stroke.mode == .qwenGenerative {
+                                    HStack(spacing: 6) {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                            .tint(.purple)
+                                        Text("Qwen 生成中" + (viewModel.sd15JobQueue.isEmpty ? "" : " (+\(viewModel.sd15JobQueue.count) 佇列)"))
+                                            .font(.caption2)
+                                            .foregroundStyle(.purple)
+                                        Spacer()
+                                        Button(L("取消", "Cancel")) {
+                                            viewModel.cancelSD15Queue()
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .font(.caption2)
+                                        .foregroundStyle(.red)
+                                    }
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 4)
+                                    .background(Color.purple.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
+                                }
+                            }
+                        }
+                    } else if viewModel.healingBrushMode == .flux2Generative {
+                        if !viewModel.isSD15InpaintAvailable {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(.cyan)
+                                    Text(L("找不到 mflux FLUX.2-klein-4B 引擎", "mflux FLUX.2-klein-4B not found"))
+                                        .font(.caption2)
+                                        .foregroundStyle(.cyan)
+                                }
+                                Text(L("請確認已安裝 mflux（內建 flux2-klein-4b，支援 4-bit 4 步極速生成與中英文指令）。", "Install mflux for FLUX.2-klein-4B 4-step MMDiT editing."))
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(8)
+                            .background(Color.cyan.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                        } else {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "bolt.fill")
+                                        .font(.system(size: 9.5))
+                                        .foregroundStyle(.cyan)
+                                    Text("FLUX.2-klein-4B · 4-bit MMDiT · 中英文")
+                                        .font(.system(size: 9.5))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 5) {
+                                        ForEach(QwenPromptPreset.all) { preset in
                                             let active = (viewModel.healingSD15Prompt == preset.prompt)
                                             Button(preset.label) {
                                                 viewModel.healingSD15Prompt = preset.prompt
@@ -1198,31 +1439,25 @@ public struct ContentView: View {
                                             .padding(.vertical, 3)
                                             .foregroundStyle(active ? Color.primary : Color.secondary)
                                             .background(
-                                                Capsule().fill(active ? Color.orange.opacity(0.32) : Color.secondary.opacity(0.12))
+                                                Capsule().fill(active ? Color.cyan.opacity(0.30) : Color.secondary.opacity(0.12))
                                             )
                                             .overlay(
-                                                Capsule().strokeBorder(active ? Color.orange : Color.secondary.opacity(0.22), lineWidth: 0.8)
+                                                Capsule().strokeBorder(active ? Color.cyan : Color.secondary.opacity(0.22), lineWidth: 0.8)
                                             )
                                         }
                                     }
                                 }
 
                                 TextField(
-                                    L("輸入英文提示詞（按 Enter 立即生成，留空自動延續）", "Enter English prompt (Return to apply, empty = auto)"),
+                                    L("輸入中英文指令（留空移除物件，按 Enter 生成）", "Chinese/English prompt (empty = remove, Return to apply)"),
                                     text: $viewModel.healingSD15Prompt
                                 )
                                 .textFieldStyle(.roundedBorder)
                                 .font(.caption2)
                                 .onSubmit {
-                                    if strokes.contains(where: { $0.mode == .sd15Generative }) {
+                                    if strokes.contains(where: { $0.mode == .flux2Generative }) {
                                         viewModel.rerollSelectedSD15Stroke()
                                     }
-                                }
-
-                                if viewModel.healingSD15Prompt.unicodeScalars.contains(where: { !$0.isASCII }) {
-                                    Text(L("⚠️ SD 1.5 CLIP 僅支援英文提示詞（如 wooden bench, green grass）", "⚠️ SD 1.5 CLIP supports English prompts only"))
-                                        .font(.system(size: 9.5))
-                                        .foregroundStyle(.orange)
                                 }
 
                                 VStack(alignment: .leading, spacing: 2) {
@@ -1233,7 +1468,7 @@ public struct ContentView: View {
                                         Spacer()
                                         Text(String(format: "%.1f×", viewModel.healingSD15ROIScale))
                                             .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(.orange)
+                                            .foregroundStyle(.cyan)
                                         if abs(viewModel.healingSD15ROIScale - 2.4) > 0.05 {
                                             Button(L("預設", "Reset")) {
                                                 viewModel.updateSelectedSD15ROIScale(2.4, reroll: true)
@@ -1252,37 +1487,42 @@ public struct ContentView: View {
                                         step: 0.1,
                                         onEditingChanged: { editing in
                                             viewModel.isAdjustingSD15ROI = editing
-                                            if !editing, strokes.contains(where: { $0.mode == .sd15Generative }) {
+                                            if !editing, strokes.contains(where: { $0.mode == .flux2Generative }) {
                                                 viewModel.updateSelectedSD15ROIScale(viewModel.healingSD15ROIScale, reroll: true)
                                             }
                                         }
                                     )
                                     .controlSize(.mini)
-                                    .tint(.orange)
+                                    .tint(.cyan)
                                 }
 
                                 HStack(spacing: 4) {
-                                    Text(L("步數", "Steps"))
+                                    Toggle(L("超分擴圖", "AI Upscale"), isOn: $viewModel.useSeedVR2Upscale)
+                                        .toggleStyle(.checkbox)
+                                        .controlSize(.mini)
                                         .font(.caption2)
-                                        .foregroundStyle(.secondary)
+                                        .help(L("預設關閉以避免失焦背景被過度銳化；修補合焦高解析度主體時可勾選啟用 AI 超分", "Off by default to avoid over-sharpening bokeh backgrounds; enable for sharp high-res details"))
+
+                                    Spacer(minLength: 2)
+
                                     Picker("", selection: $viewModel.healingSD15Steps) {
-                                        Text("8").tag(8)
-                                        Text("12").tag(12)
-                                        Text("16").tag(16)
-                                        Text("20").tag(20)
+                                        Text("4步").tag(4)
+                                        Text("6步").tag(6)
+                                        Text("8步").tag(8)
                                     }
                                     .controlSize(.mini)
-                                    .frame(width: 52)
-                                    Spacer(minLength: 2)
+                                    .frame(width: 50)
+
                                     Button {
                                         viewModel.rerollSelectedSD15Stroke()
                                     } label: {
-                                        Label(L("換一張", "Re-roll"), systemImage: "dice")
+                                        Image(systemName: "dice")
                                             .font(.caption2)
                                     }
                                     .controlSize(.mini)
                                     .buttonStyle(.bordered)
-                                    .disabled(!strokes.contains(where: { $0.mode == .sd15Generative }))
+                                    .disabled(!strokes.contains(where: { $0.mode == .flux2Generative }))
+                                    .help(L("換一張", "Re-roll"))
 
                                     Button {
                                         viewModel.showSD15DebugSheet = true
@@ -1292,18 +1532,18 @@ public struct ContentView: View {
                                     }
                                     .controlSize(.mini)
                                     .buttonStyle(.bordered)
-                                    .disabled(viewModel.sd15DebugSnapshot == nil)
-                                    .help(L("開啟 SD 1.5 Debug 檢視（查看 Input / Masked / Mask / VAE Decoder / 邊界對齊 / 最終貼回）", "Open SD 1.5 Pipeline Debug Inspector"))
+                                    .disabled(viewModel.flux2DebugSnapshot == nil)
+                                    .help(L("開啟 FLUX.2 Debug 檢視", "Open FLUX.2 Debug Inspector"))
                                 }
 
-                                if viewModel.isProcessingSD15Healing {
+                                if viewModel.isProcessingSD15Healing && viewModel.sd15ActiveJob?.stroke.mode == .flux2Generative {
                                     HStack(spacing: 6) {
                                         ProgressView()
                                             .controlSize(.mini)
-                                            .tint(.orange)
-                                        Text("SD 1.5 生成中" + (viewModel.sd15JobQueue.isEmpty ? "" : " (+\(viewModel.sd15JobQueue.count) 佇列)"))
+                                            .tint(.cyan)
+                                        Text("FLUX.2 生成中" + (viewModel.sd15JobQueue.isEmpty ? "" : " (+\(viewModel.sd15JobQueue.count) 佇列)"))
                                             .font(.caption2)
-                                            .foregroundStyle(.orange)
+                                            .foregroundStyle(.cyan)
                                         Spacer()
                                         Button(L("取消", "Cancel")) {
                                             viewModel.cancelSD15Queue()
@@ -1314,7 +1554,7 @@ public struct ContentView: View {
                                     }
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 4)
-                                    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
+                                    .background(Color.cyan.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
                                 }
                             }
                         }
@@ -1343,7 +1583,7 @@ public struct ContentView: View {
                             viewModel.flashHealingBrushPreview()
                         }
 
-                        if viewModel.healingBrushMode != .sd15Generative {
+                        if !viewModel.healingBrushMode.isGenerative {
                             HStack {
                                 Text(L("羽化", "Feather"))
                                     .font(.caption2)
@@ -1390,7 +1630,8 @@ public struct ContentView: View {
                                 switch stroke.mode {
                                 case .heal: return .teal
                                 case .clone: return .green
-                                case .sd15Generative: return .orange
+                                case .flux2Generative: return .cyan
+                                case .qwenGenerative: return .purple
                                 }
                             }()
                             HStack(spacing: 6) {
@@ -1412,16 +1653,26 @@ public struct ContentView: View {
                                 .buttonStyle(.plain)
                                 .help(stroke.isVisible ? L("隱藏此圖層", "Hide Layer") : L("顯示此圖層", "Show Layer"))
 
-                                if stroke.mode == .sd15Generative && viewModel.isSD15InpaintAvailable {
+                                if stroke.mode == .flux2Generative && viewModel.isSD15InpaintAvailable {
                                     Button {
                                         viewModel.rerollSD15Stroke(id: stroke.id)
                                     } label: {
                                         Image(systemName: "dice")
                                             .font(.system(size: 10.5))
-                                            .foregroundStyle(.orange)
+                                            .foregroundStyle(.cyan)
                                     }
                                     .buttonStyle(.plain)
-                                    .help(L("重新生成此 SD 1.5 圖層", "Re-roll SD 1.5 Layer"))
+                                    .help(L("重新生成此 FLUX.2 圖層", "Re-roll FLUX.2 Layer"))
+                                } else if stroke.mode == .qwenGenerative && viewModel.isQwenImageAvailable {
+                                    Button {
+                                        viewModel.rerollQwenStroke(id: stroke.id)
+                                    } label: {
+                                        Image(systemName: "dice")
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(.purple)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help(L("重新生成此 Qwen 圖層", "Re-roll Qwen Layer"))
                                 }
 
                                 Button {
@@ -1444,10 +1695,14 @@ public struct ContentView: View {
                             .onTapGesture {
                                 viewModel.selectedHealingStrokeID = stroke.id
                                 viewModel.showHealingMaskOverlay = true
-                                if stroke.mode == .sd15Generative {
+                                if stroke.mode == .flux2Generative {
                                     viewModel.healingSD15Steps = stroke.steps
                                     viewModel.healingSD15ROIScale = stroke.roiScale
                                     viewModel.healingSD15Prompt = stroke.prompt
+                                } else if stroke.mode == .qwenGenerative {
+                                    viewModel.healingQwenSteps = stroke.steps
+                                    viewModel.healingQwenROIScale = stroke.roiScale
+                                    viewModel.healingQwenPrompt = stroke.prompt
                                 }
                             }
                         }
@@ -1680,40 +1935,24 @@ struct ActiveAIToolStrip: View {
                     .controlSize(.mini)
                     .help(L("無縫修復：CoreML LaMa 自動補全；仿製圖章：綠色圈取樣；SD 1.5 生成：CoreML Diffusion 局部重繪", "Heal: LaMa; Clone: sample source; SD 1.5: CoreML Diffusion inpaint"))
 
-                    if viewModel.healingBrushMode == .sd15Generative {
-                        if !viewModel.isSD15InpaintAvailable {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.caption2)
-                                .foregroundStyle(.orange)
-                            Button(L("下載 SD 1.5 模型", "Download SD 1.5")) {
-                                viewModel.downloadSD15InpaintModel()
-                            }
-                            .controlSize(.mini)
-                            .buttonStyle(.borderedProminent)
-                            .tint(.orange)
-                            .help(L("需先下載 CoreML SD 1.5 Inpainting 模型才能使用生成筆刷", "Download SD 1.5 Inpainting model to enable generative brush"))
-                        } else {
-                            Picker("", selection: $viewModel.healingSD15Steps) {
-                                Text("8 步").tag(8)
-                                Text("12 步").tag(12)
-                                Text("16 步").tag(16)
-                                Text("20 步").tag(20)
-                            }
-                            .controlSize(.mini)
-                            .frame(width: 68)
-                            .help(L("SD 1.5 DDIM 推論步數", "SD 1.5 DDIM inference steps"))
-
-                            Button {
-                                viewModel.rerollSelectedSD15Stroke()
-                            } label: {
-                                Label("換一張", systemImage: "dice")
-                                    .font(.caption2)
-                            }
-                            .controlSize(.mini)
-                            .buttonStyle(.bordered)
-                            .disabled(!(viewModel.primaryPhoto?.edits.healingStrokes.contains(where: { $0.mode == .sd15Generative }) ?? false))
-                            .help(L("用新的隨機種子重新生成選取的 SD 1.5 區域", "Re-roll seed for selected SD 1.5 stroke"))
+                    if viewModel.healingBrushMode == .flux2Generative && viewModel.isSD15InpaintAvailable {
+                        Picker("", selection: $viewModel.healingSD15Steps) {
+                            Text("4 步").tag(4)
+                            Text("6 步").tag(6)
+                            Text("8 步").tag(8)
                         }
+                        .controlSize(.mini)
+                        .frame(width: 60)
+
+                        Button {
+                            viewModel.rerollSelectedSD15Stroke()
+                        } label: {
+                            Label("換一張", systemImage: "dice")
+                                .font(.caption2)
+                        }
+                        .controlSize(.mini)
+                        .buttonStyle(.bordered)
+                        .disabled(!(viewModel.primaryPhoto?.edits.healingStrokes.contains(where: { $0.mode == .flux2Generative }) ?? false))
                     }
 
                     Text("大小 \(Int(viewModel.healingBrushSize))pt (\(viewModel.currentHealingBrushPhotoPixels)px)")
@@ -2848,21 +3087,24 @@ struct SD15QueueStatusToast: View {
             let elapsed = viewModel.sd15StartedAt.map { max(0.0, ctx.date.timeIntervalSince($0)) } ?? 0.0
             let clamped = min(1.0, max(0.0, viewModel.sd15Progress))
             let isReroll = viewModel.sd15ActiveJob?.isReroll == true
+            let isQwen = viewModel.sd15ActiveJob?.stroke.mode == .qwenGenerative
+            let accent: Color = isQwen ? .purple : .cyan
+            let engineLabel = isQwen ? "Qwen-2.1" : "FLUX.2-klein-4B"
             let queuedCount = viewModel.sd15JobQueue.count
 
             HStack(spacing: 12) {
                 ProgressView()
                     .controlSize(.small)
-                    .tint(.orange)
+                    .tint(accent)
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
-                        Text(isReroll ? "✨ SD 1.5 重新生成中..." : "✨ SD 1.5 生成修復中...")
+                        Text(isReroll ? "✨ \(engineLabel) 重新生成中..." : "✨ \(engineLabel) 生成修復中...")
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(.white)
                         Text("\(Int((clamped * 100).rounded()))%")
                             .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(accent)
                         Text(String(format: "%.1fs", elapsed))
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(.secondary)
@@ -2907,8 +3149,8 @@ struct SD15QueueStatusToast: View {
     }
 }
 
-private struct SD15DebugInspectorSheet: View {
-    let snapshot: SD15DebugSnapshot
+private struct Flux2DebugInspectorSheet: View {
+    let snapshot: Flux2DebugSnapshot
     @Environment(\.dismiss) private var dismiss
 
     private func debugTile(title: String, subtitle: String, cgImage: CGImage) -> some View {
@@ -2947,9 +3189,9 @@ private struct SD15DebugInspectorSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("SD 1.5 生成管線 Debug 檢視", systemImage: "ladybug.fill")
+                Label("FLUX.2-klein-4B (MMDiT + SeedVR2) Debug 檢視", systemImage: "ladybug.fill")
                     .font(.headline)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(.cyan)
                 Spacer()
                 Button("關閉") {
                     dismiss()
@@ -2959,18 +3201,17 @@ private struct SD15DebugInspectorSheet: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 14) {
-                    Text("ROI 原始範圍：\(Int(snapshot.roiPixelSize.width))×\(Int(snapshot.roiPixelSize.height)) px")
+                    Text("原始 ROI：\(Int(snapshot.roiPixelSize.width))×\(Int(snapshot.roiPixelSize.height)) px")
                     Text("最終補丁：\(Int(snapshot.outputPixelSize.width))×\(Int(snapshot.outputPixelSize.height)) px")
-                    Text(String(format: "參考框倍率：%.1f×", snapshot.roiScale))
+                    Text("量化：\(snapshot.quantBits)-bit")
                     Text("Steps：\(snapshot.steps)")
-                    Text("Seed：\(snapshot.seed)")
-                    Text("ESRGAN：\(snapshot.usedESRGAN ? "已啟用" : "未啟用")")
+                    Text("超分：\(snapshot.upscalerUsed)")
                     Text(String(format: "耗時：%.2fs", snapshot.elapsedSeconds))
                 }
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(.primary)
 
-                Text("邊界色調對齊：\(snapshot.borderMatchSummary)")
+                Text("邊界對齊：\(snapshot.borderMatchSummary)")
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(.secondary)
 
@@ -2985,6 +3226,115 @@ private struct SD15DebugInspectorSheet: View {
 
             let columns = [
                 GridItem(.flexible(), spacing: 10),
+                GridItem(.flexible(), spacing: 10)
+            ]
+            ScrollView {
+                LazyVGrid(columns: columns, spacing: 10) {
+                    debugTile(
+                        title: "1. 原始 ROI 裁切",
+                        subtitle: "依筆刷或 SAM 3 自原圖裁切（原解析度）",
+                        cgImage: snapshot.roiInput
+                    )
+                    debugTile(
+                        title: "2. FLUX.2-klein-4B 原始輸出",
+                        subtitle: "4-bit MMDiT (\(snapshot.steps) steps)",
+                        cgImage: snapshot.flux2RawOutput
+                    )
+                    debugTile(
+                        title: "3. 邊界對齊 + \(snapshot.upscalerUsed)",
+                        subtitle: "色調對齊並還原至原 ROI 像素尺寸",
+                        cgImage: snapshot.colorMatchedOutput
+                    )
+                    debugTile(
+                        title: "4. 最終羽化貼回結果",
+                        subtitle: "原 ROI 解析度 1:1 羽化融合回原圖",
+                        cgImage: snapshot.finalComposited
+                    )
+                }
+            }
+        }
+        .padding(16)
+        .frame(minWidth: 780, idealWidth: 860, minHeight: 680, idealHeight: 740)
+    }
+}
+
+private struct QwenDebugInspectorSheet: View {
+    let snapshot: QwenDebugSnapshot
+    @Environment(\.dismiss) private var dismiss
+
+    private func debugTile(title: String, subtitle: String, cgImage: CGImage) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                Text(subtitle)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            ZStack {
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(Color.black.opacity(0.85))
+                Image(decorative: cgImage, scale: 1.0)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .padding(4)
+            }
+            .frame(maxWidth: .infinity)
+            .aspectRatio(1.0, contentMode: .fit)
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+            )
+            Text("\(cgImage.width) × \(cgImage.height) px")
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(.secondary)
+        }
+        .padding(8)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Qwen-Image-Edit (Apple Silicon MLX) Debug 檢視", systemImage: "ladybug.fill")
+                    .font(.headline)
+                    .foregroundStyle(.purple)
+                Spacer()
+                Button("關閉") {
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 14) {
+                    Text("原始 ROI：\(Int(snapshot.roiPixelSize.width))×\(Int(snapshot.roiPixelSize.height)) px")
+                    Text("工作解析度：\(snapshot.workResolution)px")
+                    Text("最終補丁：\(Int(snapshot.outputPixelSize.width))×\(Int(snapshot.outputPixelSize.height)) px")
+                    Text("量化：\(snapshot.quantBits)-bit")
+                    Text("Steps：\(snapshot.steps)")
+                    Text("ESRGAN：\(snapshot.usedESRGAN ? "已啟用" : "未啟用")")
+                    Text(String(format: "耗時：%.2fs", snapshot.elapsedSeconds))
+                }
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(.primary)
+
+                Text("Apple Silicon 設定：\(snapshot.hardwareProfileSummary) · \(snapshot.borderMatchSummary)")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+
+                Text("Prompt：\(snapshot.prompt)")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.black.opacity(0.22), in: RoundedRectangle(cornerRadius: 8))
+
+            let columns = [
                 GridItem(.flexible(), spacing: 10),
                 GridItem(.flexible(), spacing: 10)
             ]
@@ -2996,27 +3346,17 @@ private struct SD15DebugInspectorSheet: View {
                         cgImage: snapshot.roiInput
                     )
                     debugTile(
-                        title: "2. 縮放 512×512 Masked → VAE Encoder",
-                        subtitle: "縮放給 SD 1.5 並將塗抹區歸零",
-                        cgImage: snapshot.maskedInput
+                        title: "2. Qwen-Image-Edit 原始輸出",
+                        subtitle: "Apple Silicon MLX (\(snapshot.quantBits)-bit · \(snapshot.steps) steps)",
+                        cgImage: snapshot.qwenRawOutput
                     )
                     debugTile(
-                        title: "3. 512×512 二值遮罩 → UNet",
-                        subtitle: "白色=重繪區，黑色=保留原圖",
-                        cgImage: snapshot.maskImage
-                    )
-                    debugTile(
-                        title: "4. VAE Decoder 原始輸出",
-                        subtitle: "UNet 去噪後 VAEDecoder 512×512 解碼",
-                        cgImage: snapshot.vaeDecoderOutput
-                    )
-                    debugTile(
-                        title: "5. 邊界對齊 + ESRGAN 4× → 回原 ROI",
-                        subtitle: "24px 環色調對齊 + 4× 超分縮放回原框尺寸",
+                        title: "3. 邊界對齊 + ESRGAN 4× → 回原 ROI",
+                        subtitle: "背景色調對齊 + 超分縮放回原框尺寸",
                         cgImage: snapshot.colorMatchedOutput
                     )
                     debugTile(
-                        title: "6. 最終羽化貼回結果",
+                        title: "4. 最終羽化貼回結果",
                         subtitle: "原 ROI 解析度 1:1 羽化融合回原圖",
                         cgImage: snapshot.finalComposited
                     )
@@ -3024,6 +3364,6 @@ private struct SD15DebugInspectorSheet: View {
             }
         }
         .padding(16)
-        .frame(minWidth: 880, idealWidth: 960, minHeight: 680, idealHeight: 740)
+        .frame(minWidth: 780, idealWidth: 860, minHeight: 680, idealHeight: 740)
     }
 }

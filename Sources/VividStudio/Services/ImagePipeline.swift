@@ -585,7 +585,7 @@ public final class ImagePipeline: @unchecked Sendable {
         }
 
         // 0b.5 Non-Destructive Healing / Clone Brush (Stage 0.5 before tone & ML grading)
-        let preGradeHealing = edits.healingStrokes.filter { $0.mode != .sd15Generative }
+        let preGradeHealing = edits.healingStrokes.filter { !$0.mode.isGenerative }
         if !preGradeHealing.isEmpty {
             current = HealingBrushEngine.shared.apply(strokes: preGradeHealing, to: current)
         }
@@ -811,11 +811,11 @@ public final class ImagePipeline: @unchecked Sendable {
             preserveUncroppedRotation: preserveUncroppedRotation
         )
 
-        // 12. Post-Grade SD 1.5 Generative Inpainting (applied directly on the final graded display image
+        // 12. Post-Grade Generative Inpainting (SD 1.5 & Qwen-Image-Edit, applied directly on the final graded display image
         // so generated patch colors/brightness and coordinates match what the user sees on screen 1:1)
-        let postGradeSD15 = edits.healingStrokes.filter { $0.mode == .sd15Generative }
-        if !postGradeSD15.isEmpty {
-            current = HealingBrushEngine.shared.apply(strokes: postGradeSD15, to: current)
+        let postGradeGenerative = edits.healingStrokes.filter { $0.mode.isGenerative }
+        if !postGradeGenerative.isEmpty {
+            current = HealingBrushEngine.shared.apply(strokes: postGradeGenerative, to: current)
         }
 
         return current

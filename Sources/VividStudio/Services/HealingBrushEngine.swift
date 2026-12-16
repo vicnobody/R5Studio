@@ -111,9 +111,18 @@ public final class HealingBrushEngine: @unchecked Sendable {
                     )
                 }
 
-            case .sd15Generative:
-                if let sd15Patch = SD15InpaintingEngine.shared.cachedPatch(for: stroke, extent: extent) {
-                    patch = sd15Patch.composited(over: current).cropped(to: extent)
+            case .flux2Generative:
+                if let fluxPatch = Flux2InpaintingEngine.shared.cachedPatch(for: stroke, extent: extent) {
+                    let placed = fluxPatch.composited(over: current).cropped(to: extent)
+                    patch = restoreHDRHeadroomIfNeeded(patch: placed, base: current, stroke: stroke, extent: extent, longEdge: longEdge)
+                } else {
+                    continue
+                }
+
+            case .qwenGenerative:
+                if let qwenPatch = QwenImageInpaintingEngine.shared.cachedPatch(for: stroke, extent: extent) {
+                    let placed = qwenPatch.composited(over: current).cropped(to: extent)
+                    patch = restoreHDRHeadroomIfNeeded(patch: placed, base: current, stroke: stroke, extent: extent, longEdge: longEdge)
                 } else {
                     continue
                 }
@@ -165,6 +174,36 @@ public final class HealingBrushEngine: @unchecked Sendable {
             return freqOut.cropped(to: extent)
         }
         return shiftedSource
+    }
+
+    /// Restores HDR linear headroom (> 1.0) on 8-bit sRGB generative patches when composited onto
+    /// ExtendedLinearDisplayP3 HDR photos (e.g. bright skies or sunlit white surfaces), eliminating
+    /// dark/yellow ovals caused by 8-bit sRGB clipping at 1.0. Leaves SDR pixels (<= 0.85 linear) untouched.
+    private func restoreHDRHeadroomIfNeeded(
+        patch: CIImage,
+        base: CIImage,
+        stroke: HealingStroke,
+        extent: CGRect,
+        longEdge: CGFloat
+    ) -> CIImage {
+        guard HealingFreqSepKernels.shared.hdrHeadroomPipeline != nil else { return patch }
+        let blurSigma = max(12.0, min(64.0, stroke.radius * Double(longEdge) * 0.85))
+        let baseLow = base
+            .clampedToExtent()
+            .applyingGaussianBlur(sigma: blurSigma)
+            .cropped(to: extent)
+        let patchLow = patch
+            .clampedToExtent()
+            .applyingGaussianBlur(sigma: blurSigma)
+            .cropped(to: extent)
+        if let lifted = try? HealingHDRHeadroomProcessorKernel.apply(
+            withExtent: extent,
+            inputs: [patch, baseLow, patchLow],
+            arguments: nil
+        ) {
+            return lifted.cropped(to: extent)
+        }
+        return patch
     }
 
     // MARK: - CoreML LaMa 800×800 Crop & Stitch Inpainting
@@ -504,7 +543,7 @@ public final class HealingBrushEngine: @unchecked Sendable {
 
         let shortEdge = min(extent.width, extent.height)
         let featherSigma: CGFloat
-        if stroke.mode == .sd15Generative || stroke.mode == .heal {
+        if stroke.mode.isGenerative || stroke.mode == .heal {
             // Exact MLXStudio featherMask formula so large brushes never ghost the original subject back through the center
             featherSigma = max(0.5, CGFloat(stroke.feather) * max(4.0, shortEdge * 0.012))
         } else {
@@ -532,6 +571,7 @@ public final class HealingBrushEngine: @unchecked Sendable {
 private final class HealingFreqSepKernels: @unchecked Sendable {
     static let shared = HealingFreqSepKernels()
     let pipeline: MTLComputePipelineState?
+    let hdrHeadroomPipeline: MTLComputePipelineState?
 
     private static let source = """
     #include <metal_stdlib>
@@ -552,16 +592,66 @@ private final class HealingFreqSepKernels: @unchecked Sendable {
         float3 healed = max(tLow.rgb + highFreq, float3(0.0));
         outTex.write(float4(healed, sFull.a), gid);
     }
+
+    kernel void healingHDRHeadroomKernel(
+        texture2d<float, access::read> patchTex [[texture(0)]],
+        texture2d<float, access::read> baseLowTex [[texture(1)]],
+        texture2d<float, access::read> patchLowTex [[texture(2)]],
+        texture2d<float, access::write> outTex [[texture(3)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        if (gid.x >= outTex.get_width() || gid.y >= outTex.get_height()) return;
+        float4 p = patchTex.read(gid);
+        float4 bLow = baseLowTex.read(gid);
+        float4 pLow = patchLowTex.read(gid);
+        float3 hdrMask = smoothstep(float3(0.85), float3(1.15), bLow.rgb);
+        float3 ratio = clamp(bLow.rgb / max(pLow.rgb, float3(0.25)), float3(1.0), float3(4.0));
+        float3 gain = mix(float3(1.0), ratio, hdrMask);
+        outTex.write(float4(p.rgb * gain, p.a), gid);
+    }
     """
 
     private init() {
         guard let device = MTLCreateSystemDefaultDevice(),
-              let lib = try? device.makeLibrary(source: Self.source, options: nil),
-              let fn = lib.makeFunction(name: "healingFreqSepKernel") else {
+              let lib = try? device.makeLibrary(source: Self.source, options: nil) else {
             self.pipeline = nil
+            self.hdrHeadroomPipeline = nil
             return
         }
-        self.pipeline = try? device.makeComputePipelineState(function: fn)
+        self.pipeline = lib.makeFunction(name: "healingFreqSepKernel").flatMap { try? device.makeComputePipelineState(function: $0) }
+        self.hdrHeadroomPipeline = lib.makeFunction(name: "healingHDRHeadroomKernel").flatMap { try? device.makeComputePipelineState(function: $0) }
+    }
+}
+
+private final class HealingHDRHeadroomProcessorKernel: CIImageProcessorKernel {
+    override class func formatForInput(at input: Int32) -> CIFormat { .RGBAh }
+    override class var outputFormat: CIFormat { .RGBAh }
+    override class var synchronizeInputs: Bool { false }
+    override class func roi(forInput input: Int32, arguments: [String: Any]?, outputRect: CGRect) -> CGRect { outputRect }
+
+    override class func process(with inputs: [CIImageProcessorInput]?, arguments: [String: Any]?, output: CIImageProcessorOutput) throws {
+        guard let inputs, inputs.count >= 3,
+              let patchTex = inputs[0].metalTexture,
+              let baseLowTex = inputs[1].metalTexture,
+              let patchLowTex = inputs[2].metalTexture,
+              let outTex = output.metalTexture,
+              let cmd = output.metalCommandBuffer,
+              let pipeline = HealingFreqSepKernels.shared.hdrHeadroomPipeline,
+              let encoder = cmd.makeComputeCommandEncoder() else { return }
+
+        encoder.setComputePipelineState(pipeline)
+        encoder.setTexture(patchTex, index: 0)
+        encoder.setTexture(baseLowTex, index: 1)
+        encoder.setTexture(patchLowTex, index: 2)
+        encoder.setTexture(outTex, index: 3)
+        let tgSize = MTLSize(width: 16, height: 16, depth: 1)
+        let tgCount = MTLSize(
+            width: (outTex.width + tgSize.width - 1) / tgSize.width,
+            height: (outTex.height + tgSize.height - 1) / tgSize.height,
+            depth: 1
+        )
+        encoder.dispatchThreadgroups(tgCount, threadsPerThreadgroup: tgSize)
+        encoder.endEncoding()
     }
 }
 

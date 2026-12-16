@@ -137,6 +137,18 @@ struct VerifyMain {
     }
 
     static func main() async throws {
+        if let idx = CommandLine.arguments.firstIndex(of: "--diagnose-color") {
+            let imgPath = (idx + 1 < CommandLine.arguments.count)
+                ? CommandLine.arguments[idx + 1]
+                : "/Users/hsucw/.gemini/antigravity/brain/c4804972-44ef-40b7-a768-6f99441a8373/.user_uploaded/media_1797347216858_6495adb9.jpg"
+            try await runColorSeamDiagnostic(imagePath: imgPath)
+            return
+        }
+        if let idx = CommandLine.arguments.firstIndex(of: "--benchmark-50-desktop") {
+            let count = (idx + 1 < CommandLine.arguments.count) ? (Int(CommandLine.arguments[idx + 1]) ?? 50) : 50
+            try await runDesktop50PhotoBenchmark(targetCount: count)
+            return
+        }
         print("1. Testing CatalogStore...")
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("VividStudioVerify_\(UUID().uuidString)", isDirectory: true)
@@ -437,6 +449,9 @@ struct VerifyMain {
 
         print("32. Testing Non-Destructive Healing Brush (Clone, Freq-Sep Heal & Codable)...")
         try await verifyHealingBrushAndMetalKernels()
+
+        print("33. Testing Real End-to-End AI Healing Performance (FLUX.2, Cache Hit, Upscaler & LaMa)...")
+        try await verifyAIHealingPerformanceBenchmarks()
 
         print("ALL VERIFICATION CHECKS PASSED!")
     }
@@ -2872,174 +2887,749 @@ struct VerifyMain {
         check(!LibraryViewModel.matchesFuzzySearch(query: "xyz_999", fileName: "VIC_4688.CR3", caption: ""),
               "Unrelated query 'xyz_999' must not match 'VIC_4688.CR3'")
 
-        // 32f. SD 1.5 Generative Brush Codable compat & model availability check
-        let legacyStrokeJSON = "{\"points\":[{\"x\":0.5,\"y\":0.5}]}".data(using: .utf8)!
+        // 32f. Legacy SD 1.5 -> FLUX.2-klein-4B Codable migration & hidden stroke check
+        let legacyStrokeJSON = "{\"mode\":\"SD 1.5 生成\",\"points\":[{\"x\":0.5,\"y\":0.5}]}".data(using: .utf8)!
         let decodedLegacyStroke = try? JSONDecoder().decode(HealingStroke.self, from: legacyStrokeJSON)
-        check(decodedLegacyStroke?.seed == 42 && decodedLegacyStroke?.steps == 20 && decodedLegacyStroke?.isVisible == true,
-              "Legacy HealingStroke JSON must default seed=42, steps=20, isVisible=true")
+        check(decodedLegacyStroke?.mode == .flux2Generative && decodedLegacyStroke?.seed == 42 && decodedLegacyStroke?.steps == 4 && decodedLegacyStroke?.isVisible == true,
+              "Legacy SD 1.5 HealingStroke JSON must migrate to .flux2Generative with seed=42, steps=4, isVisible=true")
         var hiddenStroke = cloneStroke
         hiddenStroke.isVisible = false
         let hiddenOut = HealingBrushEngine.shared.apply(strokes: [hiddenStroke], to: blemished)
         var hiddenPx = [Float](repeating: 0, count: 4)
         ctx.render(hiddenOut, toBitmap: &hiddenPx, rowBytes: 16, bounds: CGRect(x: 32, y: 64, width: 1, height: 1), format: .RGBAf, colorSpace: nil)
         check(hiddenPx[0] < 0.05, "Hidden healing stroke (isVisible=false) must not modify pixels (got \(hiddenPx[0]))")
-        check(SD15InpaintingEngine.requiredModelDirs.count == 4,
-              "SD15InpaintingEngine must require 4 CoreML components (Unet, VAEEncoder, VAEDecoder, TextEncoder)")
 
-        // 32g. Real CoreML SD 1.5 End-to-End Verification (spatial alignment, color/gamma, multi-res cache, cancel, sequential)
-        if SD15InpaintingEngine.isModelInstalled {
-            let sdExt = CGRect(x: 0, y: 0, width: 1024, height: 682)
-            let greenBG = CIImage(color: CIColor(red: 0.14, green: 0.34, blue: 0.10, alpha: 1.0)).cropped(to: sdExt)
-            // Top-down (0.28, 0.22) -> CoreImage Y = (1 - 0.22) * 682 = 532
-            let obsCenter = CGPoint(x: 0.28 * sdExt.width, y: (1.0 - 0.22) * sdExt.height)
-            let redObstacle = CIImage(color: CIColor(red: 0.85, green: 0.04, blue: 0.04, alpha: 1.0))
-                .cropped(to: CGRect(x: obsCenter.x - 24, y: obsCenter.y - 24, width: 48, height: 48))
-            let scene1024 = redObstacle.composited(over: greenBG).cropped(to: sdExt)
+        // 32g. FLUX.2-klein-4B (MMDiT), SeedVR2-3B (1-step DiT SR) & SAM 3 availability + ROI + disk cache checks
+        let flux2Stroke = HealingStroke(
+            mode: .flux2Generative,
+            points: [HealingPoint(x: 0.28, y: 0.22)],
+            sourceOffset: HealingPoint(x: 0.0, y: 0.0),
+            radius: 0.04,
+            feather: 0.10,
+            opacity: 1.0,
+            seed: 1234,
+            steps: 4,
+            prompt: "移除人物，自然延續背景",
+            roiScale: 2.4
+        )
+        let fluxROI = Flux2InpaintingEngine.computeCIROIRect(for: flux2Stroke, extent: CGRect(x: 0, y: 0, width: 4096, height: 2732))
+        let fluxNormROI = Flux2InpaintingEngine.normalizedDisplayROIRect(for: flux2Stroke, imageSize: CGSize(width: 4096, height: 2732))
+        check(fluxROI != nil && (fluxROI?.width ?? 0) >= 512 && fluxNormROI != nil,
+              "FLUX.2 ROI computation must produce valid >=512px ROI and normalized display rect")
 
-            var beforePx = [Float](repeating: 0, count: 4)
-            ctx.render(scene1024, toBitmap: &beforePx, rowBytes: 16, bounds: CGRect(x: Int(obsCenter.x), y: Int(obsCenter.y), width: 1, height: 1), format: .RGBAf, colorSpace: nil)
-
-            let sdPrompt = DiffusionPromptPreset.all.first(where: { $0.id == "remove" })?.prompt ?? ""
-            let sdStroke = HealingStroke(
-                mode: .sd15Generative,
-                points: [HealingPoint(x: 0.28, y: 0.22)],
-                sourceOffset: HealingPoint(x: 0.0, y: 0.0),
-                radius: 0.04,
-                feather: 0.35,
-                opacity: 1.0,
-                seed: 1234,
-                steps: 8,
-                isVisible: true,
-                prompt: sdPrompt,
-                negativePrompt: "person, people, human, blurry, fog, white haze, washed out, smudged, low quality, artifacts"
+        if let dummyFluxCG = ctx.createCGImage(CIImage(color: CIColor(red: 0.15, green: 0.55, blue: 0.75)).cropped(to: CGRect(x: 0, y: 0, width: 64, height: 64)), from: CGRect(x: 0, y: 0, width: 64, height: 64)) {
+            Flux2InpaintingEngine.shared.storePatchForTesting(
+                stroke: flux2Stroke,
+                cgImage: dummyFluxCG,
+                normalizedCIROIRect: CGRect(x: 0.1, y: 0.5, width: 0.3, height: 0.3)
             )
+            Flux2InpaintingEngine.shared.clearMemoryCacheForTesting()
+            let reloadedFlux = Flux2InpaintingEngine.shared.cachedPatch(for: flux2Stroke, extent: CGRect(x: 0, y: 0, width: 1024, height: 682))
+            check(reloadedFlux != nil, "FLUX.2 patch must persist on disk and reload after RAM eviction")
+        }
 
-            let patch1024 = await SD15InpaintingEngine.shared.inpaint(stroke: sdStroke, on: scene1024)
-            check(patch1024 != nil, "Real SD 1.5 inpaint must return a non-nil patch")
+        // 32h. Qwen-Image-2.1-Turbo (Apple Silicon MLX) mode, hardware profiles & persistent disk cache check
+        let qwenStroke = HealingStroke(
+            mode: .qwenGenerative,
+            points: [HealingPoint(x: 0.45, y: 0.55)],
+            sourceOffset: HealingPoint(x: 0.0, y: 0.0),
+            radius: 0.05,
+            feather: 0.10,
+            opacity: 1.0,
+            seed: 4242,
+            steps: 6,
+            prompt: "移除圖中人物，自然延續背景",
+            roiScale: 2.4
+        )
+        let qwenEnc = try JSONEncoder().encode(qwenStroke)
+        let qwenDec = try JSONDecoder().decode(HealingStroke.self, from: qwenEnc)
+        check(qwenDec.mode == .qwenGenerative && qwenDec.mode.isGenerative && qwenDec.prompt == qwenStroke.prompt && !QwenPromptPreset.all.isEmpty,
+              "Qwen generative stroke Codable round-trip & Chinese presets must succeed")
 
-            let applied1024 = HealingBrushEngine.shared.apply(strokes: [sdStroke], to: scene1024)
-            var afterPx = [Float](repeating: 0, count: 4)
-            ctx.render(applied1024, toBitmap: &afterPx, rowBytes: 16, bounds: CGRect(x: Int(obsCenter.x), y: Int(obsCenter.y), width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+        let prof16 = QwenImageInpaintingEngine.appleSiliconProfile(memoryBytes: 16 * 1024 * 1024 * 1024)
+        let prof32 = QwenImageInpaintingEngine.appleSiliconProfile(memoryBytes: 32 * 1024 * 1024 * 1024)
+        let prof64 = QwenImageInpaintingEngine.appleSiliconProfile(memoryBytes: 64 * 1024 * 1024 * 1024)
+        check(prof16.recommendedQuantBits == 4 && prof16.recommendedWorkSize == 512 && prof16.isMemoryConstrained,
+              "Qwen 16GB profile must use 4-bit / 512px / constrained flag")
+        check(prof32.recommendedQuantBits == 4 && prof32.recommendedWorkSize == 768 && !prof32.isMemoryConstrained,
+              "Qwen 32GB profile must use 4-bit / 768px")
+        check(prof64.recommendedQuantBits == 8 && prof64.recommendedWorkSize == 1024 && !prof64.isMemoryConstrained,
+              "Qwen 64GB profile must use 8-bit / 1024px")
 
-            let mirrorY = Int(0.22 * sdExt.height) // mirrored bottom (0.28, 0.78)
-            var mirrorPx = [Float](repeating: 0, count: 4)
-            ctx.render(applied1024, toBitmap: &mirrorPx, rowBytes: 16, bounds: CGRect(x: Int(obsCenter.x), y: mirrorY, width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+        if let dummyCG = ctx.createCGImage(CIImage(color: CIColor(red: 0.2, green: 0.6, blue: 0.8)).cropped(to: CGRect(x: 0, y: 0, width: 64, height: 64)), from: CGRect(x: 0, y: 0, width: 64, height: 64)) {
+            QwenImageInpaintingEngine.shared.storePatchForTesting(
+                stroke: qwenStroke,
+                cgImage: dummyCG,
+                normalizedCIROIRect: CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5)
+            )
+            QwenImageInpaintingEngine.shared.clearMemoryCacheForTesting()
+            let reloadedQwen = QwenImageInpaintingEngine.shared.cachedPatch(for: qwenStroke, extent: CGRect(x: 0, y: 0, width: 512, height: 512))
+            check(reloadedQwen != nil, "Qwen patch must persist on disk and reload after RAM eviction")
+        }
 
-            var bgPx = [Float](repeating: 0, count: 4)
-            ctx.render(greenBG, toBitmap: &bgPx, rowBytes: 16, bounds: CGRect(x: Int(obsCenter.x), y: mirrorY, width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+        print("   Healing Brush (LaMa=\(HealingBrushEngine.isLaMaAvailable), FLUX.2=\(Flux2InpaintingEngine.isAvailable), Qwen=\(QwenImageInpaintingEngine.isRuntimeInstalled), SeedVR2=\(SeedVR2UpscalerEngine.isAvailable), SAM3=\(SAM3ServerClient.isAvailable)), Metal Kernels, NAS Filter, Fuzzy Search & Trash Dedup OK (clone=\(String(format: "%.2f", clonePx[0])), heal=\(String(format: "%.2f", healPx[0])))")
+    }
 
-            let luma = 0.2126 * afterPx[0] + 0.7152 * afterPx[1] + 0.0722 * afterPx[2]
-            let bgLuma = 0.2126 * bgPx[0] + 0.7152 * bgPx[1] + 0.0722 * bgPx[2]
-            print(String(format: "   SD15 1024px: before=(%.2f,%.2f,%.2f) after=(%.2f,%.2f,%.2f) bg=(%.2f,%.2f,%.2f) luma=%.3f mirror=(%.2f,%.2f,%.2f)",
-                         beforePx[0], beforePx[1], beforePx[2], afterPx[0], afterPx[1], afterPx[2], bgPx[0], bgPx[1], bgPx[2], luma, mirrorPx[0], mirrorPx[1], mirrorPx[2]))
+    static func verifyAIHealingPerformanceBenchmarks() async throws {
+        let ctx = ImagePipeline.shared.context
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+        let extent = CGRect(x: 0, y: 0, width: 1200, height: 800)
 
-            check(afterPx[0] < beforePx[0] * 0.4 && afterPx[1] > afterPx[0] && (afterPx[0] - afterPx[1]) < 0.05,
-                  "SD 1.5 must remove red obstacle at (0.28, 0.22) without Y-flip (before=\(beforePx[0]),\(beforePx[1]) after=\(afterPx[0]),\(afterPx[1]),\(afterPx[2]))")
-            check(abs(mirrorPx[0] - bgPx[0]) < 0.005 && abs(mirrorPx[1] - bgPx[1]) < 0.005,
-                  "SD 1.5 must leave mirrored bottom (0.28, 0.78) untouched (mirror=\(mirrorPx[0]),\(mirrorPx[1]) bg=\(bgPx[0]),\(bgPx[1]))")
-            check(abs(luma - bgLuma) < 0.05,
-                  "SD 1.5 repaired luminance must match surrounding green background without double-gamma (luma=\(luma), bgLuma=\(bgLuma))")
+        // Build a realistic textured 1200x800 scene with a dark foreground object in the center
+        let bgGrad = CIFilter(name: "CILinearGradient", parameters: [
+            "inputPoint0": CIVector(x: 0, y: 0),
+            "inputPoint1": CIVector(x: 0, y: 800),
+            "inputColor0": CIColor(red: 0.55, green: 0.45, blue: 0.38),
+            "inputColor1": CIColor(red: 0.42, green: 0.62, blue: 0.85)
+        ])!.outputImage!.cropped(to: extent)
+        let wall = CIImage(color: CIColor(red: 0.82, green: 0.80, blue: 0.76))
+            .cropped(to: CGRect(x: 200, y: 120, width: 800, height: 480))
+        let blob = CIImage(color: CIColor(red: 0.08, green: 0.12, blue: 0.22))
+            .cropped(to: CGRect(x: 540, y: 260, width: 120, height: 220))
+        let scene = blob.composited(over: wall.composited(over: bgGrad)).cropped(to: extent)
 
-            // Multi-resolution cache hit check: scale to 1536x1023 and apply without re-running inpaint
-            let scene1536 = scene1024
-                .transformed(by: CGAffineTransform(scaleX: 1.5, y: 1.5))
-                .cropped(to: CGRect(x: 0, y: 0, width: 1536, height: 1023))
-            let applied1536 = HealingBrushEngine.shared.apply(strokes: [sdStroke], to: scene1536)
-            var px1536 = [Float](repeating: 0, count: 4)
-            ctx.render(applied1536, toBitmap: &px1536, rowBytes: 16, bounds: CGRect(x: Int(0.28 * 1536), y: Int((1.0 - 0.22) * 1023), width: 1, height: 1), format: .RGBAf, colorSpace: nil)
-            check(px1536[0] < beforePx[0] * 0.4, "SD 1.5 patch cache must hit across 1536x1023 resolution (R=\(px1536[0]))")
+        // 33a. SeedVR2 uncached guard check (must never silently stall downloading multi-GB weights)
+        if !SeedVR2UpscalerEngine.isModelCached {
+            check(!SeedVR2UpscalerEngine.isAvailable,
+                  "SeedVR2UpscalerEngine.isAvailable must be false when model weights are not cached locally")
+        }
 
-            // Debug snapshot check (all 6 stages captured; roiInput & finalComposited at native ROI resolution)
-            if let snap = SD15InpaintingEngine.shared.latestDebugSnapshot {
-                check(snap.strokeID == sdStroke.id, "SD 1.5 debug snapshot strokeID must match latest stroke")
-                check(snap.roiInput.width >= 512 && snap.maskedInput.width == 512 && snap.maskImage.width == 512 &&
-                      snap.vaeDecoderOutput.width == 512 && snap.colorMatchedOutput.width >= 512 && snap.finalComposited.width == snap.roiInput.width,
-                      "SD 1.5 debug snapshot must contain all 6 valid stage images matching native ROI & 512x512 SD stages")
-                if ModelRegistry.resolveModelURL(fileName: "RealESRGANx4.mlmodelc") != nil ||
-                   ModelRegistry.resolveModelURL(fileName: "RealESRGANx4.mlpackage") != nil {
-                    let esrganResized = ImagePipeline.shared.upscalePatchWithRealESRGAN(
-                        snap.vaeDecoderOutput,
-                        targetSize: CGSize(width: 900, height: 760)
-                    )
-                    check(esrganResized != nil && esrganResized?.width == 900 && esrganResized?.height == 760,
-                          "RealESRGAN 4x patch upscaler must upscale 512x512 and resize to exact original ROI 900x760 (got \(esrganResized?.width ?? 0)x\(esrganResized?.height ?? 0))")
+        // 33a-2. Spatially-varying 24px border-ring color harmonization check (eliminates sky/lake blue shift & seam)
+        do {
+            let sz = 128
+            var refBuf = [UInt8](repeating: 255, count: sz * sz * 4)
+            var genBuf = [UInt8](repeating: 255, count: sz * sz * 4)
+            var mBuf = [UInt8](repeating: 0, count: sz * sz)
+            for y in 0..<sz {
+                for x in 0..<sz {
+                    let i = y * sz + x
+                    let isTop = y < sz / 2
+                    let r0: UInt8 = isTop ? 160 : 95
+                    let g0: UInt8 = isTop ? 158 : 96
+                    let b0: UInt8 = isTop ? 154 : 92
+                    refBuf[i * 4] = r0; refBuf[i * 4 + 1] = g0; refBuf[i * 4 + 2] = b0
+                    // Simulate spatially-varying cool/bright drift: top +12B, bottom +28B -10R
+                    let dr = isTop ? -4 : -10
+                    let dg = isTop ? 2 : 6
+                    let db = isTop ? 12 : 28
+                    genBuf[i * 4] = UInt8(max(0, min(255, Int(r0) + dr)))
+                    genBuf[i * 4 + 1] = UInt8(max(0, min(255, Int(g0) + dg)))
+                    genBuf[i * 4 + 2] = UInt8(max(0, min(255, Int(b0) + db)))
+                    if x >= 44 && x < 84 && y >= 28 && y < 100 {
+                        mBuf[i] = 255
+                    }
                 }
-            } else {
-                check(false, "SD 1.5 latestDebugSnapshot must be populated after inpaint")
             }
-
-            // Verify exact MLXStudio DDIM timestep schedules for 8, 12, 16, 20 steps
-            for s in [8, 12, 16, 20] {
-                let ts = SD15InpaintingEngine.ddimTimesteps(for: s)
-                check(ts.count == s && ts.first == 999 && (ts.last ?? 999) > 0 && (ts.last ?? 999) < 150,
-                      "SD 1.5 DDIM timesteps for \(s) steps must have exact length \(s) descending from 999 (got \(ts))")
-            }
-
-            // Disk cache persistence check across simulated app restart (clear RAM cache, must reload from disk)
-            SD15InpaintingEngine.shared.clearMemoryCacheForTesting()
-            let reloadedFromDisk = SD15InpaintingEngine.shared.cachedPatch(for: sdStroke, extent: sdExt)
-            check(reloadedFromDisk != nil, "SD 1.5 patch must persist on disk and reload after RAM cache eviction / app restart")
-
-            // Cancellation check
-            let cancelStroke = HealingStroke(
-                mode: .sd15Generative,
-                points: [HealingPoint(x: 0.70, y: 0.30)],
-                sourceOffset: HealingPoint(x: 0.0, y: 0.0),
-                radius: 0.04,
-                seed: 5678,
-                steps: 12,
-                prompt: sdPrompt
-            )
-            let cancelTask = Task {
-                await SD15InpaintingEngine.shared.inpaint(stroke: cancelStroke, on: scene1024)
-            }
-            try? await Task.sleep(for: .milliseconds(50))
-            cancelTask.cancel()
-            let cancelledPatch = await cancelTask.value
-            check(cancelledPatch == nil, "Cancelled SD 1.5 inpaint task must return nil")
-
-            // Sequential second stroke check (must still succeed after completion & cancellation)
-            let secondStroke = HealingStroke(
-                mode: .sd15Generative,
-                points: [HealingPoint(x: 0.72, y: 0.75)],
-                sourceOffset: HealingPoint(x: 0.0, y: 0.0),
-                radius: 0.04,
-                seed: 9999,
-                steps: 6,
-                prompt: sdPrompt
-            )
-            let secondPatch = await SD15InpaintingEngine.shared.inpaint(stroke: secondStroke, on: scene1024)
-            check(secondPatch != nil, "Sequential second SD 1.5 stroke must succeed after prior completion & cancellation")
-
-            // Verify custom prompt conditioning genuinely steers UNet output (same stroke & seed, different English prompts)
-            let promptBlueStroke = HealingStroke(
-                mode: .sd15Generative,
-                points: [HealingPoint(x: 0.50, y: 0.50)],
-                sourceOffset: HealingPoint(x: 0.0, y: 0.0),
-                radius: 0.06,
-                feather: 0.10,
-                opacity: 1.0,
-                seed: 7777,
-                steps: 8,
-                prompt: "bright blue sky with vivid cobalt blue color, photorealistic"
-            )
-            var promptRedStroke = promptBlueStroke
-            promptRedStroke.prompt = "bright red rose flower petals, vivid crimson red, photorealistic"
-            let bluePatch = await SD15InpaintingEngine.shared.inpaint(stroke: promptBlueStroke, on: scene1024)
-            let redPatch = await SD15InpaintingEngine.shared.inpaint(stroke: promptRedStroke, on: scene1024)
-            if let bluePatch, let redPatch {
-                var bPx = [Float](repeating: 0, count: 4)
-                var rPx = [Float](repeating: 0, count: 4)
-                ctx.render(bluePatch, toBitmap: &bPx, rowBytes: 16, bounds: CGRect(x: Int(sdExt.midX), y: Int(sdExt.midY), width: 1, height: 1), format: .RGBAf, colorSpace: nil)
-                ctx.render(redPatch, toBitmap: &rPx, rowBytes: 16, bounds: CGRect(x: Int(sdExt.midX), y: Int(sdExt.midY), width: 1, height: 1), format: .RGBAf, colorSpace: nil)
-                let promptDelta = abs(bPx[0] - rPx[0]) + abs(bPx[1] - rPx[1]) + abs(bPx[2] - rPx[2])
-                print(String(format: "   SD15 prompt conditioning check: bluePrompt=(%.2f,%.2f,%.2f) redPrompt=(%.2f,%.2f,%.2f) delta=%.3f", bPx[0], bPx[1], bPx[2], rPx[0], rPx[1], rPx[2], promptDelta))
-                check(promptDelta > 0.03, "SD 1.5 custom English prompts must measurably steer generated pixels (delta=\(promptDelta))")
-            } else {
-                check(false, "SD 1.5 prompt conditioning test patches must both succeed")
+            if let rCtx = CGContext(data: &refBuf, width: sz, height: sz, bitsPerComponent: 8, bytesPerRow: sz * 4, space: srgb, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+               let gCtx = CGContext(data: &genBuf, width: sz, height: sz, bitsPerComponent: 8, bytesPerRow: sz * 4, space: srgb, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+               let refCG = rCtx.makeImage(), let genCG = gCtx.makeImage() {
+                let (harmCG, summary) = Flux2InpaintingEngine.harmonizeBorderColor(
+                    generatedCG: genCG, referenceCG: refCG, maskBytes: mBuf, size: sz, srgb: srgb
+                )
+                var outBuf = [UInt8](repeating: 255, count: sz * sz * 4)
+                if let oCtx = CGContext(data: &outBuf, width: sz, height: sz, bitsPerComponent: 8, bytesPerRow: sz * 4, space: srgb, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                    oCtx.draw(harmCG, in: CGRect(x: 0, y: 0, width: sz, height: sz))
+                    // Measure bottom-interior blue error (was +28 before harmonization, must drop < 6)
+                    let idxBottom = (80 * sz + 64) * 4
+                    let errB = abs(Int(outBuf[idxBottom + 2]) - Int(refBuf[idxBottom + 2]))
+                    let idxTop = (40 * sz + 64) * 4
+                    let errTopB = abs(Int(outBuf[idxTop + 2]) - Int(refBuf[idxTop + 2]))
+                    print("   Border Color Harmonization OK: \(summary) | topΔB=\(errTopB), bottomΔB=\(errB)")
+                    check(errB <= 6 && errTopB <= 6, "Spatially-varying border harmonization must eliminate local color shifts (got topΔB=\(errTopB), bottomΔB=\(errB))")
+                }
             }
         }
 
-        print("   Healing Brush (LaMa=\(HealingBrushEngine.isLaMaAvailable), SD15=\(SD15InpaintingEngine.isModelInstalled)), Metal Kernels, NAS Filter, Fuzzy Search & Trash Dedup OK (clone=\(String(format: "%.2f", clonePx[0])), heal=\(String(format: "%.2f", healPx[0])))")
+        // 33b. Real-ESRGAN / fallback 512 -> 1024 upscaler latency benchmark (< 3.0s)
+        if let test512 = ctx.createCGImage(
+            scene.transformed(by: CGAffineTransform(scaleX: 512.0 / 1200.0, y: 512.0 / 800.0))
+                .cropped(to: CGRect(x: 0, y: 0, width: 512, height: 512)),
+            from: CGRect(x: 0, y: 0, width: 512, height: 512),
+            format: .RGBA8,
+            colorSpace: srgb
+        ) {
+            let srStart = CFAbsoluteTimeGetCurrent()
+            let srOut = ImagePipeline.shared.upscalePatchWithRealESRGAN(test512, targetSize: CGSize(width: 1024, height: 1024))
+            let srElapsed = CFAbsoluteTimeGetCurrent() - srStart
+            print(String(format: "   Real-ESRGAN 512->1024 upscaler: %.3fs (ok=%@)", srElapsed, srOut != nil ? "true" : "false"))
+            check(srElapsed < 3.0, "Real-ESRGAN 512->1024 upscale took too long: \(srElapsed)s (budget < 3.0s)")
+        }
+
+        // 33c. LaMa / Seamless Heal end-to-end latency benchmark (< 2.5s)
+        let seamlessStroke = HealingStroke(
+            mode: .heal,
+            points: [HealingPoint(x: 0.50, y: 0.52), HealingPoint(x: 0.50, y: 0.44)],
+            sourceOffset: HealingPoint(x: 0.0, y: 0.0),
+            radius: 0.05,
+            feather: 0.20,
+            opacity: 1.0
+        )
+        let healStart = CFAbsoluteTimeGetCurrent()
+        let healOut = HealingBrushEngine.shared.apply(strokes: [seamlessStroke], to: scene)
+        var healSample = [Float](repeating: 0, count: 4)
+        ctx.render(healOut, toBitmap: &healSample, rowBytes: 16, bounds: CGRect(x: 600, y: 370, width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+        let healElapsed = CFAbsoluteTimeGetCurrent() - healStart
+        print(String(format: "   Seamless Heal (LaMa=%@) 1200x800 render: %.3fs (centerLuma=%.2f)",
+                     HealingBrushEngine.isLaMaAvailable ? "true" : "false", healElapsed,
+                     0.2126 * healSample[0] + 0.7152 * healSample[1] + 0.0722 * healSample[2]))
+        check(healElapsed < 2.5, "Seamless heal took too long: \(healElapsed)s (budget < 2.5s)")
+
+        // 33d. Resident generative engine default & persistence check (default = .flux2)
+        let savedResidentPref = ResidentGenerativeEngine.current
+        UserDefaults.standard.removeObject(forKey: ResidentGenerativeEngine.userDefaultsKey)
+        check(ResidentGenerativeEngine.current == .flux2, "Default ResidentGenerativeEngine must be .flux2")
+        ResidentGenerativeEngine.current = .qwen
+        check(ResidentGenerativeEngine.current == .qwen, "ResidentGenerativeEngine must persist .qwen")
+        ResidentGenerativeEngine.current = savedResidentPref
+
+        // 33e. Real end-to-end resident FLUX.2-klein-4B (4-bit FP16, 4 steps) benchmark + warm 2nd run + cache hit
+        if Flux2InpaintingEngine.isAvailable && Flux2InpaintingEngine.isModelCached {
+            defer { Flux2InpaintingEngine.shared.shutdownResidentWorker() }
+
+            let benchStroke = HealingStroke(
+                id: UUID(),
+                mode: .flux2Generative,
+                points: [HealingPoint(x: 0.50, y: 0.54), HealingPoint(x: 0.50, y: 0.46)],
+                sourceOffset: HealingPoint(x: 0.0, y: 0.0),
+                radius: 0.05,
+                feather: 0.10,
+                opacity: 1.0,
+                seed: 777,
+                steps: 4,
+                prompt: "",
+                roiScale: 2.2
+            )
+            let fluxStart = CFAbsoluteTimeGetCurrent()
+            let fluxPatch = await Flux2InpaintingEngine.shared.inpaint(
+                stroke: benchStroke,
+                on: scene,
+                useSeedVR2: true
+            )
+            let fluxElapsed = CFAbsoluteTimeGetCurrent() - fluxStart
+            let snap = Flux2InpaintingEngine.shared.latestDebugSnapshot
+            print(String(format: "   FLUX.2-klein-4B resident run #1 (incl. load): %.2fs (resident=%@, active=%.2fGB, upscaler=%@)",
+                         fluxElapsed,
+                         Flux2InpaintingEngine.shared.isResidentLoaded ? "true" : "false",
+                         Flux2InpaintingEngine.shared.residentActiveGB,
+                         snap?.upscalerUsed ?? "nil"))
+            check(fluxPatch != nil, "FLUX.2-klein-4B real end-to-end inpaint must succeed")
+            check(snap != nil && snap?.strokeID == benchStroke.id, "FLUX.2 debug snapshot must be recorded")
+            check(Flux2InpaintingEngine.shared.isResidentLoaded, "FLUX.2 worker must remain resident in memory after run #1")
+            check(fluxElapsed < 35.0, "FLUX.2-klein-4B run #1 exceeded 35s budget (got \(String(format: "%.2f", fluxElapsed))s)")
+
+            if let patch = fluxPatch {
+                var px = [Float](repeating: 0, count: 4)
+                let midX = Int(patch.extent.midX)
+                let midY = Int(patch.extent.midY)
+                ctx.render(patch, toBitmap: &px, rowBytes: 16, bounds: CGRect(x: midX, y: midY, width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+                let luma = 0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2]
+                check(luma > 0.02, "FLUX.2 generated patch must be non-black (got luma=\(luma))")
+            }
+
+            // Warm run #2 with different seed (no disk cache hit, reuses resident model + cached prompt embeddings)
+            let benchStroke2 = HealingStroke(
+                id: UUID(),
+                mode: .flux2Generative,
+                points: [HealingPoint(x: 0.50, y: 0.54), HealingPoint(x: 0.50, y: 0.46)],
+                sourceOffset: HealingPoint(x: 0.0, y: 0.0),
+                radius: 0.05,
+                feather: 0.10,
+                opacity: 1.0,
+                seed: 778,
+                steps: 4,
+                prompt: "",
+                roiScale: 2.2
+            )
+            let warmStart = CFAbsoluteTimeGetCurrent()
+            let warmPatch = await Flux2InpaintingEngine.shared.inpaint(
+                stroke: benchStroke2,
+                on: scene,
+                useSeedVR2: true
+            )
+            let warmElapsed = CFAbsoluteTimeGetCurrent() - warmStart
+            print(String(format: "   FLUX.2-klein-4B resident run #2 (warm, zero reload): %.2fs (resident=%@)",
+                         warmElapsed,
+                         Flux2InpaintingEngine.shared.isResidentLoaded ? "true" : "false"))
+            check(warmPatch != nil && Flux2InpaintingEngine.shared.isResidentLoaded, "Warm resident run #2 must succeed and stay resident")
+            check(warmElapsed < 35.0, "FLUX.2-klein-4B warm resident run #2 exceeded 35s budget (got \(String(format: "%.2f", warmElapsed))s)")
+
+            // Cache hit latency benchmark (< 50ms)
+            let cacheStart = CFAbsoluteTimeGetCurrent()
+            let cachedPatch = await Flux2InpaintingEngine.shared.inpaint(stroke: benchStroke, on: scene, useSeedVR2: true)
+            let cacheMs = (CFAbsoluteTimeGetCurrent() - cacheStart) * 1000.0
+            print(String(format: "   FLUX.2 cache hit latency: %.2f ms", cacheMs))
+            check(cachedPatch != nil && cacheMs < 50.0, "FLUX.2 cache hit must be < 50 ms (got \(cacheMs) ms)")
+
+            // Clean up benchmark stroke disk caches so next verification run always measures real inference
+            let cacheDir = Flux2InpaintingEngine.diskPatchCacheFolder
+            for s in [benchStroke, benchStroke2] {
+                let key = Flux2InpaintingEngine.cacheKeyString(for: s)
+                try? FileManager.default.removeItem(at: cacheDir.appendingPathComponent("\(key).png"))
+                try? FileManager.default.removeItem(at: cacheDir.appendingPathComponent("\(key).json"))
+            }
+
+            Flux2InpaintingEngine.shared.shutdownResidentWorker()
+            check(!Flux2InpaintingEngine.shared.isResidentLoaded, "shutdownResidentWorker must release resident worker cleanly")
+        } else {
+            print("   (Skipping live FLUX.2 inference benchmark: CLI or cached weights not present)")
+        }
+        print("   Real AI Healing Performance Benchmarks OK")
+    }
+
+    static func runColorSeamDiagnostic(imagePath: String) async throws {
+        defer { Flux2InpaintingEngine.shared.shutdownResidentWorker() }
+        let url = URL(fileURLWithPath: imagePath)
+        let ctx = ImagePipeline.shared.context
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+        let p3 = CGColorSpace(name: CGColorSpace.displayP3)!
+
+        func extractRGBA(_ cg: CGImage, width: Int, height: Int, space: CGColorSpace) -> [UInt8] {
+            var buf = [UInt8](repeating: 255, count: width * height * 4)
+            if let c = CGContext(data: &buf, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                c.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+            }
+            return buf
+        }
+
+        func diffStats(_ a: [UInt8], _ b: [UInt8], strideStep: Int = 1) -> (dR: Double, dG: Double, dB: Double, meanAbs: Double, maxAbs: Int) {
+            let n = min(a.count, b.count) / 4
+            var sR = 0.0, sG = 0.0, sB = 0.0, sAbs = 0.0, mx = 0, cnt = 0
+            var i = 0
+            while i < n {
+                let r = Int(b[i * 4]) - Int(a[i * 4])
+                let g = Int(b[i * 4 + 1]) - Int(a[i * 4 + 1])
+                let bl = Int(b[i * 4 + 2]) - Int(a[i * 4 + 2])
+                sR += Double(r); sG += Double(g); sB += Double(bl)
+                let ma = (abs(r) + abs(g) + abs(bl)) / 3
+                sAbs += Double(abs(r) + abs(g) + abs(bl)) / 3.0
+                if abs(r) > mx { mx = abs(r) }
+                if abs(g) > mx { mx = abs(g) }
+                if abs(bl) > mx { mx = abs(bl) }
+                _ = ma
+                cnt += 1
+                i += strideStep
+            }
+            let d = max(1.0, Double(cnt))
+            return (sR / d, sG / d, sB / d, sAbs / d, mx)
+        }
+
+        print("=== COLOR SEAM DIAGNOSTIC EXPERIMENT ===")
+        print("Source photo: \(imagePath)")
+
+        // Test both SDR and HDR + adjusted edits (warmth, exposure, contrast, appleNative)
+        for isHDR in [false, true] {
+            var edits = EditParameters()
+            edits.selectedLook = .appleNative
+            edits.exposure = 0.35
+            edits.contrast = 0.15
+            edits.temperatureShift = 300
+            edits.vibrance = 0.15
+
+            guard let baseCI = ImagePipeline.shared.renderCIImage(from: url, edits: edits, maxLongEdge: nil, hdrEnabled: isHDR) else {
+                print("Failed to render baseCI")
+                return
+            }
+            let extent = baseCI.extent
+            print("\n--- Mode: \(isHDR ? "HDR" : "SDR") | Extent: \(Int(extent.width))x\(Int(extent.height)) ---")
+
+            // EXPERIMENT 1: Identity Replace Test (zero AI change -> isolate color space / Real-ESRGAN / HDR bugs)
+            let idStroke = HealingStroke(
+                id: UUID(),
+                mode: .flux2Generative,
+                points: [HealingPoint(x: 0.60, y: 0.50)],
+                sourceOffset: HealingPoint(x: 0, y: 0),
+                radius: 0.08,
+                feather: 0.10,
+                opacity: 1.0,
+                seed: 111,
+                steps: 4,
+                prompt: "",
+                roiScale: 2.2
+            )
+            if let roiRect = Flux2InpaintingEngine.computeCIROIRect(for: idStroke, extent: extent) {
+                let roiZero = CGRect(origin: .zero, size: roiRect.size)
+                let roiCI = baseCI.cropped(to: roiRect)
+                    .transformed(by: CGAffineTransform(translationX: -roiRect.origin.x, y: -roiRect.origin.y))
+                    .cropped(to: roiZero)
+                let workRect = CGRect(x: 0, y: 0, width: 512, height: 512)
+                let roi512CI = roiCI.transformed(by: CGAffineTransform(scaleX: 512.0 / roiRect.width, y: 512.0 / roiRect.height)).cropped(to: workRect)
+
+                if let origROICG_srgb = ctx.createCGImage(roiCI, from: roiZero, format: .RGBA8, colorSpace: srgb),
+                   let origROICG_p3 = ctx.createCGImage(roiCI, from: roiZero, format: .RGBA8, colorSpace: p3),
+                   let work512CG = ctx.createCGImage(roi512CI, from: workRect, format: .RGBA8, colorSpace: srgb) {
+
+                    // 1a. Check Real-ESRGAN color drift on exact identity 512->ROI
+                    if let esrCG = ImagePipeline.shared.upscalePatchWithRealESRGAN(work512CG, targetSize: roiRect.size) {
+                        let refBuf = extractRGBA(origROICG_srgb, width: origROICG_srgb.width, height: origROICG_srgb.height, space: srgb)
+                        let esrBuf = extractRGBA(esrCG, width: origROICG_srgb.width, height: origROICG_srgb.height, space: srgb)
+                        let st = diffStats(refBuf, esrBuf, strideStep: 4)
+                        print(String(format: "  [Exp 1a] Real-ESRGAN Identity Drift (sRGB): ΔRGB=(%+.2f, %+.2f, %+.2f) meanAbs=%.2f max=%d", st.dR, st.dG, st.dB, st.meanAbs, st.maxAbs))
+                    }
+
+                    // 1b. Check CIImage(cgImage: sRGB) -> HealingBrushEngine.apply onto baseCI (extendedLinearDisplayP3)
+                    let normCI = CGRect(
+                        x: (roiRect.minX - extent.minX) / extent.width,
+                        y: (roiRect.minY - extent.minY) / extent.height,
+                        width: roiRect.width / extent.width,
+                        height: roiRect.height / extent.height
+                    )
+                    Flux2InpaintingEngine.shared.storePatchForTesting(stroke: idStroke, cgImage: origROICG_srgb, normalizedCIROIRect: normCI)
+                    let compCI = HealingBrushEngine.shared.apply(strokes: [idStroke], to: baseCI)
+                    let compROICI = compCI.cropped(to: roiRect)
+                        .transformed(by: CGAffineTransform(translationX: -roiRect.origin.x, y: -roiRect.origin.y))
+                        .cropped(to: roiZero)
+                    if let compCG_p3 = ctx.createCGImage(compROICI, from: roiZero, format: .RGBA8, colorSpace: p3) {
+                        let refP3 = extractRGBA(origROICG_p3, width: origROICG_p3.width, height: origROICG_p3.height, space: p3)
+                        let compP3 = extractRGBA(compCG_p3, width: origROICG_p3.width, height: origROICG_p3.height, space: p3)
+                        let st = diffStats(refP3, compP3, strideStep: 4)
+                        print(String(format: "  [Exp 1b] sRGB Patch -> LinearP3 Composite Identity Drift (P3): ΔRGB=(%+.2f, %+.2f, %+.2f) meanAbs=%.2f max=%d", st.dR, st.dG, st.dB, st.meanAbs, st.maxAbs))
+                    }
+                    // Clean up test cache
+                    let k = Flux2InpaintingEngine.cacheKeyString(for: idStroke)
+                    try? FileManager.default.removeItem(at: Flux2InpaintingEngine.diskPatchCacheFolder.appendingPathComponent("\(k).png"))
+                    try? FileManager.default.removeItem(at: Flux2InpaintingEngine.diskPatchCacheFolder.appendingPathComponent("\(k).json"))
+                }
+            }
+
+            // EXPERIMENT 2: Real FLUX.2-klein-4B replace on lake/mountain region (run once in HDR mode)
+            if isHDR {
+                let realStroke = HealingStroke(
+                    id: UUID(),
+                    mode: .flux2Generative,
+                    points: [HealingPoint(x: 0.62, y: 0.44), HealingPoint(x: 0.65, y: 0.50)],
+                    sourceOffset: HealingPoint(x: 0, y: 0),
+                    radius: 0.06,
+                    feather: 0.10,
+                    opacity: 1.0,
+                    seed: 4242,
+                    steps: 4,
+                    prompt: "",
+                    roiScale: 2.2
+                )
+                let _ = await Flux2InpaintingEngine.shared.inpaint(stroke: realStroke, on: baseCI, useSeedVR2: false)
+                if let snap = Flux2InpaintingEngine.shared.latestDebugSnapshot {
+                    let w = 512
+                    let ref512 = extractRGBA(snap.roiInput, width: w, height: w, space: srgb)
+                    let raw512 = extractRGBA(snap.flux2RawOutput, width: w, height: w, space: srgb)
+                    let mat512 = extractRGBA(snap.colorMatchedOutput, width: w, height: w, space: srgb)
+                    let fin512 = extractRGBA(snap.finalComposited, width: w, height: w, space: srgb)
+                    let stRaw = diffStats(ref512, raw512)
+                    let stMat = diffStats(ref512, mat512)
+                    let stFin = diffStats(ref512, fin512)
+                    print("  [Exp 2] Real FLUX.2 Snapshot (upscaler=\(snap.upscalerUsed), \(snap.borderMatchSummary)):")
+                    print(String(format: "     rawFlux vs ref:      ΔRGB=(%+.2f, %+.2f, %+.2f) meanAbs=%.2f max=%d", stRaw.dR, stRaw.dG, stRaw.dB, stRaw.meanAbs, stRaw.maxAbs))
+                    print(String(format: "     aligned+SR vs ref:   ΔRGB=(%+.2f, %+.2f, %+.2f) meanAbs=%.2f max=%d", stMat.dR, stMat.dG, stMat.dB, stMat.meanAbs, stMat.maxAbs))
+                    print(String(format: "     finalComp vs ref:    ΔRGB=(%+.2f, %+.2f, %+.2f) meanAbs=%.2f max=%d", stFin.dR, stFin.dG, stFin.dB, stFin.meanAbs, stFin.maxAbs))
+
+                    // Measure exact color step RIGHT AT THE MASK BOUNDARY in finalComposited vs ref!
+                    // Compare unmasked outer strip (x in 0..80) vs center masked area (x in 220..292)
+                    var outR = 0.0, outG = 0.0, outB = 0.0, outN = 0.0
+                    var inR = 0.0, inG = 0.0, inB = 0.0, inN = 0.0
+                    for y in 200..<312 {
+                        for x in 10..<90 {
+                            let i = (y * w + x) * 4
+                            outR += Double(fin512[i]) - Double(ref512[i])
+                            outG += Double(fin512[i+1]) - Double(ref512[i+1])
+                            outB += Double(fin512[i+2]) - Double(ref512[i+2])
+                            outN += 1
+                        }
+                        for x in 220..<292 {
+                            let i = (y * w + x) * 4
+                            inR += Double(fin512[i]) - Double(ref512[i])
+                            inG += Double(fin512[i+1]) - Double(ref512[i+1])
+                            inB += Double(fin512[i+2]) - Double(ref512[i+2])
+                            inN += 1
+                        }
+                    }
+                    print(String(format: "     Outer unmasked ΔRGB: (%+.2f, %+.2f, %+.2f)", outR/outN, outG/outN, outB/outN))
+                    print(String(format: "     Inner masked   ΔRGB: (%+.2f, %+.2f, %+.2f)", inR/inN, inG/inN, inB/inN))
+
+                    // Save visual artifacts to scratch so we can inspect them directly
+                    let scratch = URL(fileURLWithPath: "/Users/hsucw/.gemini/antigravity/brain/c4804972-44ef-40b7-a768-6f99441a8373/scratch")
+                    try? FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+                    func savePNG(_ cg: CGImage, _ name: String) {
+                        let u = scratch.appendingPathComponent(name)
+                        if let d = CGImageDestinationCreateWithURL(u as CFURL, "public.png" as CFString, 1, nil) {
+                            CGImageDestinationAddImage(d, cg, nil)
+                            CGImageDestinationFinalize(d)
+                        }
+                    }
+                    savePNG(snap.roiInput, "diag_1_roi_input.png")
+                    savePNG(snap.flux2RawOutput, "diag_2_flux2_raw.png")
+                    savePNG(snap.colorMatchedOutput, "diag_3_harmonized_sr.png")
+                    savePNG(snap.finalComposited, "diag_4_final_composited.png")
+                }
+                let k = Flux2InpaintingEngine.cacheKeyString(for: realStroke)
+                try? FileManager.default.removeItem(at: Flux2InpaintingEngine.diskPatchCacheFolder.appendingPathComponent("\(k).png"))
+                try? FileManager.default.removeItem(at: Flux2InpaintingEngine.diskPatchCacheFolder.appendingPathComponent("\(k).json"))
+            }
+        }
+        print("=== DIAGNOSTIC COMPLETE ===")
+    }
+
+    static func runDesktop50PhotoBenchmark(targetCount: Int = 50) async throws {
+        defer { Flux2InpaintingEngine.shared.shutdownResidentWorker() }
+        let fm = FileManager.default
+        let desktop = fm.homeDirectoryForCurrentUser.appendingPathComponent("Desktop", isDirectory: true)
+        let exts: Set<String> = ["jpg", "jpeg", "png", "cr3"]
+        func collectDesktopPhotos() -> [URL] {
+            var seenStems: Set<String> = []
+            var list: [URL] = []
+            if let enumerator = fm.enumerator(at: desktop, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) {
+                for case let fileURL as URL in enumerator {
+                    let ext = fileURL.pathExtension.lowercased()
+                    guard exts.contains(ext) else { continue }
+                    let stem = fileURL.deletingPathExtension().lastPathComponent.lowercased()
+                    guard !seenStems.contains(stem) else { continue }
+                    seenStems.insert(stem)
+                    list.append(fileURL)
+                }
+            }
+            list.sort { $0.path < $1.path }
+            return list
+        }
+        let allCandidates = collectDesktopPhotos()
+
+        // Evenly sample across all unique Desktop photos for maximum scene diversity
+        var selected: [URL] = []
+        if allCandidates.count <= targetCount {
+            selected = allCandidates
+        } else {
+            let step = Double(allCandidates.count) / Double(targetCount)
+            for i in 0..<targetCount {
+                let idx = min(allCandidates.count - 1, Int(Double(i) * step))
+                selected.append(allCandidates[idx])
+            }
+        }
+
+        let artifactDir = URL(fileURLWithPath: "/Users/hsucw/.gemini/antigravity/brain/c4804972-44ef-40b7-a768-6f99441a8373")
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+
+        func extractGray(_ cg: CGImage, size: Int) -> [Float] {
+            var rgba = [UInt8](repeating: 255, count: size * size * 4)
+            if let c = CGContext(data: &rgba, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size * 4, space: srgb, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                c.draw(cg, in: CGRect(x: 0, y: 0, width: size, height: size))
+            }
+            var gray = [Float](repeating: 0, count: size * size)
+            for i in 0..<(size * size) {
+                gray[i] = 0.2126 * Float(rgba[i * 4]) + 0.7152 * Float(rgba[i * 4 + 1]) + 0.0722 * Float(rgba[i * 4 + 2])
+            }
+            return gray
+        }
+
+        func laplacianStd(_ gray: [Float], size: Int, x0: Int, y0: Int, x1: Int, y1: Int) -> Double {
+            var sum = 0.0, sum2 = 0.0, cnt = 0.0
+            let minX = max(1, x0), maxX = min(size - 2, x1)
+            let minY = max(1, y0), maxY = min(size - 2, y1)
+            for y in minY..<maxY {
+                let row = y * size
+                for x in minX..<maxX {
+                    let lap = Double(4.0 * gray[row + x] - gray[row + x - 1] - gray[row + x + 1] - gray[row - size + x] - gray[row + size + x])
+                    sum += lap
+                    sum2 += lap * lap
+                    cnt += 1.0
+                }
+            }
+            guard cnt > 10 else { return 1.0 }
+            let mean = sum / cnt
+            return sqrt(max(0.0, sum2 / cnt - mean * mean))
+        }
+
+        func extractRGB(_ cg: CGImage, size: Int) -> [UInt8] {
+            var rgba = [UInt8](repeating: 255, count: size * size * 4)
+            if let c = CGContext(data: &rgba, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size * 4, space: srgb, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                c.draw(cg, in: CGRect(x: 0, y: 0, width: size, height: size))
+            }
+            return rgba
+        }
+
+        print("=== DESKTOP \(selected.count)-PHOTO GENERATIVE HEALING BENCHMARK ===")
+        print("Found \(allCandidates.count) unique photos on ~/Desktop, sampled \(selected.count) diverse photos.")
+        fflush(stdout)
+
+        struct PhotoResult {
+            let index: Int
+            let name: String
+            let elapsed: Double
+            let seamDeltaRGB: Double
+            let texRatio: Double
+            let passed: Bool
+            let beforeCG: CGImage
+            let afterCG: CGImage
+        }
+
+        var results: [PhotoResult] = []
+        let spots: [(Double, Double)] = [
+            (0.50, 0.50), (0.38, 0.48), (0.62, 0.52), (0.50, 0.38), (0.45, 0.62)
+        ]
+
+        var totalElapsed = 0.0
+        var passCount = 0
+        var smudgeCount = 0
+        var seamFailCount = 0
+
+        for (idx, fileURL) in selected.enumerated() {
+            var edits = EditParameters()
+            edits.selectedLook = .appleNative
+            guard let baseCI = ImagePipeline.shared.renderCIImage(from: fileURL, edits: edits, maxLongEdge: 1600, hdrEnabled: true) else {
+                print("[\(idx + 1)/\(selected.count)] SKIP (failed decode): \(fileURL.lastPathComponent)")
+                continue
+            }
+            let pt = spots[idx % spots.count]
+            let stroke = HealingStroke(
+                id: UUID(),
+                mode: .flux2Generative,
+                points: [
+                    HealingPoint(x: pt.0 - 0.03, y: pt.1),
+                    HealingPoint(x: pt.0 + 0.03, y: pt.1)
+                ],
+                sourceOffset: HealingPoint(x: 0, y: 0),
+                radius: 0.055,
+                feather: 0.10,
+                opacity: 1.0,
+                seed: UInt32(1000 + idx),
+                steps: 4,
+                prompt: "",
+                roiScale: 2.2
+            )
+
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let patch = await Flux2InpaintingEngine.shared.inpaint(stroke: stroke, on: baseCI, useSeedVR2: false)
+            let dt = CFAbsoluteTimeGetCurrent() - t0
+            totalElapsed += dt
+
+            // Clean disk cache for this test stroke right away
+            let key = Flux2InpaintingEngine.cacheKeyString(for: stroke)
+            try? fm.removeItem(at: Flux2InpaintingEngine.diskPatchCacheFolder.appendingPathComponent("\(key).png"))
+            try? fm.removeItem(at: Flux2InpaintingEngine.diskPatchCacheFolder.appendingPathComponent("\(key).json"))
+
+            guard patch != nil, let snap = Flux2InpaintingEngine.shared.latestDebugSnapshot else {
+                print(String(format: "[%02d/%02d] FAIL (nil output) %.1fs | %@", idx + 1, selected.count, dt, fileURL.lastPathComponent))
+                fflush(stdout)
+                continue
+            }
+
+            let sz = 256
+            let refRGB = extractRGB(snap.roiInput, size: sz)
+            let finRGB = extractRGB(snap.finalComposited, size: sz)
+            let refGray = extractGray(snap.roiInput, size: sz)
+            let finGray = extractGray(snap.finalComposited, size: sz)
+
+            // Measure seam color delta between outer ring (margin 24..64) and inner masked center (96..160)
+            var outDiff = 0.0, outN = 0.0
+            var inDiff = 0.0, inN = 0.0
+            for y in 96..<160 {
+                for x in 24..<64 {
+                    let i = (y * sz + x) * 4
+                    outDiff += Double(abs(Int(finRGB[i]) - Int(refRGB[i])) + abs(Int(finRGB[i+1]) - Int(refRGB[i+1])) + abs(Int(finRGB[i+2]) - Int(refRGB[i+2]))) / 3.0
+                    outN += 1.0
+                }
+                for x in 96..<160 {
+                    let i = (y * sz + x) * 4
+                    inDiff += Double(abs(Int(finRGB[i]) - Int(refRGB[i])) + abs(Int(finRGB[i+1]) - Int(refRGB[i+1])) + abs(Int(finRGB[i+2]) - Int(refRGB[i+2]))) / 3.0
+                    inN += 1.0
+                }
+            }
+            // Also measure exact mean color jump right across the mask edge (border band vs center)
+            var inR = 0.0, inG = 0.0, inB = 0.0, bR = 0.0, bG = 0.0, bB = 0.0, bn = 0.0
+            for y in 96..<160 {
+                for x in 96..<160 {
+                    let i = (y * sz + x) * 4
+                    inR += Double(finRGB[i]); inG += Double(finRGB[i+1]); inB += Double(finRGB[i+2])
+                }
+                for x in [64, 68, 72, 184, 188, 192] {
+                    let i = (y * sz + x) * 4
+                    bR += Double(refRGB[i]); bG += Double(refRGB[i+1]); bB += Double(refRGB[i+2])
+                    bn += 1.0
+                }
+            }
+            let seamDelta = (abs(inR / inN - bR / bn) + abs(inG / inN - bG / bn) + abs(inB / inN - bB / bn)) / 3.0
+
+            // Measure texture / focus-softness ratio: generated center Laplacian vs surrounding ring Laplacian
+            let refSurroundTex = (
+                laplacianStd(refGray, size: sz, x0: 24, y0: 24, x1: 232, y1: 72) +
+                laplacianStd(refGray, size: sz, x0: 24, y0: 184, x1: 232, y1: 232)
+            ) * 0.5
+            let genCenterTex = laplacianStd(finGray, size: sz, x0: 96, y0: 96, x1: 160, y1: 160)
+            let texRatio = genCenterTex / max(1.5, refSurroundTex)
+
+            let isSmudge = (refSurroundTex > 4.0 && texRatio < 0.28)
+            let isSeamBad = (seamDelta > 28.0)
+            let ok = !isSmudge && !isSeamBad
+            if ok { passCount += 1 }
+            if isSmudge { smudgeCount += 1 }
+            if isSeamBad { seamFailCount += 1 }
+
+            print(String(format: "[%02d/%02d] %@ | %.1fs | seamΔ=%.1f | texRatio=%.2f (surr=%.1f, gen=%.1f) | %@",
+                         idx + 1, selected.count, ok ? "PASS" : "WARN", dt, seamDelta, texRatio, refSurroundTex, genCenterTex, fileURL.lastPathComponent))
+            fflush(stdout)
+
+            results.append(PhotoResult(
+                index: idx + 1,
+                name: fileURL.lastPathComponent,
+                elapsed: dt,
+                seamDeltaRGB: seamDelta,
+                texRatio: texRatio,
+                passed: ok,
+                beforeCG: snap.roiInput,
+                afterCG: snap.finalComposited
+            ))
+        }
+
+        // Render contact sheets (10 before|after pairs per sheet -> 5 sheets for 50 photos)
+        let perSheet = 10
+        let cellW = 240
+        let cellH = 240
+        let pad = 8
+        let cols = 2 // 2 pairs per row (4 images wide)
+        let rows = 5
+        let sheetW = cols * (cellW * 2 + pad) + pad
+        let sheetH = rows * (cellH + pad) + pad
+
+        var sheetIdx = 0
+        var offset = 0
+        while offset < results.count {
+            sheetIdx += 1
+            let slice = Array(results[offset..<min(results.count, offset + perSheet)])
+            offset += perSheet
+
+            if let sheetCtx = CGContext(
+                data: nil, width: sheetW, height: sheetH, bitsPerComponent: 8, bytesPerRow: sheetW * 4,
+                space: srgb, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) {
+                sheetCtx.setFillColor(red: 0.1, green: 0.1, blue: 0.1, alpha: 1.0)
+                sheetCtx.fill(CGRect(x: 0, y: 0, width: sheetW, height: sheetH))
+                for (j, item) in slice.enumerated() {
+                    let r = j / cols
+                    let c = j % cols
+                    let x0 = pad + c * (cellW * 2 + pad)
+                    let y0 = sheetH - pad - (r + 1) * cellH - r * pad
+                    sheetCtx.draw(item.beforeCG, in: CGRect(x: x0, y: y0, width: cellW, height: cellH))
+                    sheetCtx.draw(item.afterCG, in: CGRect(x: x0 + cellW, y: y0, width: cellW, height: cellH))
+                    // Draw thin divider line between Before & After
+                    sheetCtx.setStrokeColor(red: 0.0, green: 0.9, blue: 1.0, alpha: 0.8)
+                    sheetCtx.setLineWidth(2.0)
+                    sheetCtx.move(to: CGPoint(x: x0 + cellW, y: y0))
+                    sheetCtx.addLine(to: CGPoint(x: x0 + cellW, y: y0 + cellH))
+                    sheetCtx.strokePath()
+                }
+                if let sheetCG = sheetCtx.makeImage() {
+                    let outURL = artifactDir.appendingPathComponent("desktop50_sheet_\(sheetIdx).png")
+                    if let dest = CGImageDestinationCreateWithURL(outURL as CFURL, "public.png" as CFString, 1, nil) {
+                        CGImageDestinationAddImage(dest, sheetCG, nil)
+                        CGImageDestinationFinalize(dest)
+                    }
+                    print("Saved contact sheet: \(outURL.path)")
+                }
+            }
+        }
+
+        let avgTime = results.isEmpty ? 0 : totalElapsed / Double(results.count)
+        let avgSeam = results.isEmpty ? 0 : results.map(\.seamDeltaRGB).reduce(0, +) / Double(results.count)
+        let avgTex = results.isEmpty ? 0 : results.map(\.texRatio).reduce(0, +) / Double(results.count)
+        print(String(format: "\n=== SUMMARY: %d/%d PASSED (%.1f%%) | avgTime=%.2fs | avgSeamΔ=%.2f | avgTexRatio=%.2f | smudges=%d | seamWarns=%d ===",
+                     passCount, results.count,
+                     results.isEmpty ? 0 : (Double(passCount) / Double(results.count) * 100.0),
+                     avgTime, avgSeam, avgTex, smudgeCount, seamFailCount))
     }
 }

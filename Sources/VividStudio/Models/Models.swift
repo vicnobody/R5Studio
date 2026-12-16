@@ -1,8 +1,8 @@
 import Foundation
 
 public enum AppInfo {
-    public static let version = "0.7.3"
-    public static let build = "2026.12.13.1"
+    public static let version = "0.8.0"
+    public static let build = "2026.12.16.1"
     public static var displayVersion: String { "v\(version) (\(build))" }
 }
 
@@ -686,8 +686,42 @@ public struct MLEnhanceSettings: Equatable, Codable, Sendable {
 public enum HealingBrushMode: String, CaseIterable, Identifiable, Codable, Sendable {
     case heal = "無縫修復"
     case clone = "仿製圖章"
-    case sd15Generative = "SD 1.5 生成"
+    case flux2Generative = "FLUX.2 生成"
+    case qwenGenerative = "Qwen 生成"
     public var id: String { rawValue }
+
+    public var isGenerative: Bool {
+        self == .flux2Generative || self == .qwenGenerative
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        if let matched = HealingBrushMode(rawValue: raw) {
+            self = matched
+        } else if raw == "SD 1.5 生成" {
+            // Migrate legacy SD 1.5 strokes seamlessly to FLUX.2-klein-4B
+            self = .flux2Generative
+        } else {
+            self = .heal
+        }
+    }
+}
+
+public struct QwenPromptPreset: Identifiable, Sendable {
+    public let id: String
+    public let label: String
+    public let prompt: String
+
+    public static let all: [QwenPromptPreset] = [
+        QwenPromptPreset(id: "remove_obj", label: "移除物件", prompt: ""),
+        QwenPromptPreset(id: "remove_bokeh", label: "失焦背景", prompt: "移除遮罩內物件，無縫延續周圍焦外失焦的柔和背景散景與光影過渡，維持相同淺景深模糊程度與微弱顆粒，絕不產生銳利邊緣或清晰紋理"),
+        QwenPromptPreset(id: "remove_person", label: "移除人物", prompt: "完全移除圖中人物，自然無縫延續後方建築、地面與背景環境，嚴格匹配周圍光線、色彩與景深模糊程度，攝影寫實"),
+        QwenPromptPreset(id: "extend_bg", label: "延續背景", prompt: "自然延續周圍背景紋理與結構，嚴格匹配原本光影方向、景深與清晰或失焦程度，攝影寫實"),
+        QwenPromptPreset(id: "grass", label: "草地花叢", prompt: "自然茂密的綠色草地與植物，嚴格符合周圍光影、景深與焦外模糊程度，攝影寫實"),
+        QwenPromptPreset(id: "wall", label: "建築牆面", prompt: "乾淨自然的建築牆面與石磚紋理，保持原有光影、景深與質感，攝影寫實"),
+        QwenPromptPreset(id: "water", label: "自然水面", prompt: "自然的水面波紋與倒影，嚴格匹配周圍水色、光線與景深模糊程度（焦外維持柔和失焦），攝影寫實")
+    ]
 }
 
 public struct DiffusionPromptPreset: Identifiable, Sendable {
@@ -697,13 +731,14 @@ public struct DiffusionPromptPreset: Identifiable, Sendable {
 
     public static let all: [DiffusionPromptPreset] = [
         DiffusionPromptPreset(id: "auto", label: "自動延續", prompt: ""),
-        DiffusionPromptPreset(id: "remove", label: "移除人物/雜物", prompt: "empty clean natural background, seamless matching surrounding texture, photorealistic, sharp focus, high detail"),
-        DiffusionPromptPreset(id: "grass", label: "草地", prompt: "natural green grass and foliage, photorealistic, sharp detail"),
-        DiffusionPromptPreset(id: "water", label: "水面", prompt: "natural water surface with gentle ripples and reflections, photorealistic"),
-        DiffusionPromptPreset(id: "sand", label: "泥土石礫", prompt: "natural wet sand, pebbles and riverbank ground texture, photorealistic"),
-        DiffusionPromptPreset(id: "sky", label: "天空", prompt: "natural sky with soft clouds, seamless lighting, photorealistic"),
-        DiffusionPromptPreset(id: "skin", label: "皮膚", prompt: "natural skin texture with fine pores, soft lighting, photorealistic"),
-        DiffusionPromptPreset(id: "wall", label: "建築牆面", prompt: "clean natural wall and architectural surface texture, matching lighting, photorealistic")
+        DiffusionPromptPreset(id: "bokeh", label: "失焦背景", prompt: "seamless out-of-focus soft bokeh background matching surrounding blur level, shallow depth of field, soft defocused texture, matching grain and lighting, no sharp edges"),
+        DiffusionPromptPreset(id: "remove", label: "移除人物/雜物", prompt: "empty clean natural background, seamless matching surrounding texture, lighting, grain, and exact depth of field blur level, photorealistic"),
+        DiffusionPromptPreset(id: "grass", label: "草地", prompt: "natural green grass and foliage matching surrounding depth of field and focus blur, photorealistic"),
+        DiffusionPromptPreset(id: "water", label: "水面", prompt: "natural water surface matching surrounding ripples, reflections, and exact focus or out-of-focus blur level, photorealistic"),
+        DiffusionPromptPreset(id: "sand", label: "泥土石礫", prompt: "natural wet sand, pebbles and riverbank ground texture matching surrounding depth of field, photorealistic"),
+        DiffusionPromptPreset(id: "sky", label: "天空", prompt: "natural sky with soft clouds, seamless lighting and focus softness, photorealistic"),
+        DiffusionPromptPreset(id: "skin", label: "皮膚", prompt: "natural skin texture matching surrounding focus softness and lighting, photorealistic"),
+        DiffusionPromptPreset(id: "wall", label: "建築牆面", prompt: "clean natural wall and architectural surface texture matching surrounding lighting and depth of field, photorealistic")
     ]
 }
 
@@ -741,7 +776,7 @@ public struct HealingStroke: Identifiable, Codable, Equatable, Sendable {
         feather: Double = 0.45,
         opacity: Double = 1.0,
         seed: UInt32 = 42,
-        steps: Int = 20,
+        steps: Int = 4,
         isVisible: Bool = true,
         prompt: String = "",
         negativePrompt: String = "",
@@ -776,7 +811,7 @@ public struct HealingStroke: Identifiable, Codable, Equatable, Sendable {
         self.feather = try c.decodeIfPresent(Double.self, forKey: .feather) ?? 0.45
         self.opacity = try c.decodeIfPresent(Double.self, forKey: .opacity) ?? 1.0
         self.seed = try c.decodeIfPresent(UInt32.self, forKey: .seed) ?? 42
-        self.steps = try c.decodeIfPresent(Int.self, forKey: .steps) ?? 20
+        self.steps = try c.decodeIfPresent(Int.self, forKey: .steps) ?? 4
         self.isVisible = try c.decodeIfPresent(Bool.self, forKey: .isVisible) ?? true
         self.prompt = try c.decodeIfPresent(String.self, forKey: .prompt) ?? ""
         self.negativePrompt = try c.decodeIfPresent(String.self, forKey: .negativePrompt) ?? ""

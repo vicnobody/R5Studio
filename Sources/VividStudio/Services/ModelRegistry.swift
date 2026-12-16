@@ -128,16 +128,40 @@ public enum ModelRegistry {
             description: "Seamless structural inpainting engine powering the Healing Brush seamless heal mode."
         ),
         AIModelSpec(
-            id: "sd15-inpaint-coreml",
-            name: "SD 1.5 Inpainting (Core ML)",
+            id: "flux2-klein-4b-mlx",
+            name: "FLUX.2-klein-4B (MLX 4-bit)",
             category: "Generative Healing Brush",
-            repoID: "jc-builds/sd-v1-5-inpainting-coreml",
+            repoID: "black-forest-labs/FLUX.2-klein-4B (mflux)",
             downloadURL: nil,
-            fileName: "SD15Inpaint",
-            sizeDescription: "~2.1 GB",
-            hardware: "Core ML (GPU)",
-            license: "CreativeML Open RAIL-M",
-            description: "9-channel Stable Diffusion 1.5 Inpainting model for generative object/person removal in the Healing Brush."
+            fileName: "flux2-klein-4b",
+            sizeDescription: "~4.6 GB (4-bit)",
+            hardware: "Apple Silicon MLX (GPU)",
+            license: "Apache 2.0",
+            description: "4-step distilled MMDiT with Qwen3-4B text encoder (Chinese & English) for fast local object removal and generative editing."
+        ),
+        AIModelSpec(
+            id: "seedvr2-3b-mlx",
+            name: "SeedVR2-3B (1-Step DiT SR)",
+            category: "Super Resolution",
+            repoID: "ByteDance-Seed/SeedVR2-3B (mflux)",
+            downloadURL: nil,
+            fileName: "seedvr2-3b",
+            sizeDescription: "~2.2 GB (4-bit)",
+            hardware: "Apple Silicon MLX (GPU)",
+            license: "Apache 2.0",
+            description: "One-step Diffusion Transformer super-resolution for photorealistic ROI detail restoration and export upscaling."
+        ),
+        AIModelSpec(
+            id: "sam3-mlx",
+            name: "SAM 3 (Interactive Segmentation)",
+            category: "Interactive Masking",
+            repoID: "mlx-community/mlx-sam3",
+            downloadURL: nil,
+            fileName: "sam3",
+            sizeDescription: "~1.2 GB",
+            hardware: "Apple Silicon MLX / ANE",
+            license: "SAM License",
+            description: "One-click object and text-prompted segmentation for instant subject selection and removal."
         ),
         AIModelSpec(
             id: "nafnet-denoise",

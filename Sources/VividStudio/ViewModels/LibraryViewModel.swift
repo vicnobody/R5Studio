@@ -353,46 +353,210 @@ public final class LibraryViewModel {
         public let isReroll: Bool
     }
 
+    // FLUX.2-klein-4B (4-step MMDiT, Apache 2.0, Apple Silicon MLX) State
     public var sd15ModelRevision: Int = 0
     public var isSD15InpaintAvailable: Bool {
         let _ = sd15ModelRevision
-        return SD15InpaintingEngine.isModelInstalled
+        return Flux2InpaintingEngine.isAvailable
     }
-    public var healingSD15Steps: Int = 20
+    public var healingSD15Steps: Int = 4
     public var healingSD15Prompt: String = ""
     public var healingSD15ROIScale: Double = 2.4
     public var isAdjustingSD15ROI: Bool = false
+    public var useSeedVR2Upscale: Bool = false
+    public var activeGenerativeHealingMode: HealingBrushMode {
+        residentGenerativeEngine == .qwen ? .qwenGenerative : .flux2Generative
+    }
+
+    public var residentGenerativeEngine: ResidentGenerativeEngine = ResidentGenerativeEngine.current {
+        didSet {
+            guard oldValue != residentGenerativeEngine else { return }
+            ResidentGenerativeEngine.current = residentGenerativeEngine
+            if healingBrushMode.isGenerative {
+                healingBrushMode = activeGenerativeHealingMode
+            }
+            applyResidentGenerativeEngineSelection()
+        }
+    }
+    public var residentEngineStatusText: String = Flux2InpaintingEngine.shared.residentStatusSummary
+    public var isSAMClickHealActive: Bool = false
+    public var isSAMClickRunning: Bool = false
+    public var samSelectionOverlayImage: CGImage? = nil
+    public var samSelectionBox: CGRect? = nil
+    public var samSelectionPhotoID: UUID? = nil
+    public var idlePrefillStatus: String? = nil
+    public var idlePrefilledPhotoID: UUID? = nil
+    private var idlePrefillTask: Task<Void, Never>? = nil
+
+    public func applyResidentGenerativeEngineSelection() {
+        switch residentGenerativeEngine {
+        case .flux2:
+            if Flux2InpaintingEngine.isAvailable && Flux2InpaintingEngine.isModelCached {
+                residentEngineStatusText = "正在背景預載 FLUX.2-klein-4B..."
+                Flux2InpaintingEngine.shared.preloadResidentWorker { [weak self] ok, activeGB in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.residentGenerativeEngine == .flux2 else { return }
+                        if ok {
+                            self.residentEngineStatusText = activeGB > 0.1
+                                ? String(format: "FLUX.2 已常駐記憶體 ⚡ (%.1f GB)", activeGB)
+                                : "FLUX.2 已常駐記憶體 ⚡"
+                        } else {
+                            self.residentEngineStatusText = Flux2InpaintingEngine.shared.residentStatusSummary
+                        }
+                    }
+                }
+            } else {
+                residentEngineStatusText = Flux2InpaintingEngine.shared.residentStatusSummary
+            }
+        case .qwen:
+            Flux2InpaintingEngine.shared.shutdownResidentWorker()
+            residentEngineStatusText = QwenImageInpaintingEngine.isRuntimeInstalled
+                ? "已切換為 Qwen 常駐模式（FLUX.2 記憶體已釋放）"
+                : "已切換為 Qwen 模式（請確認本機 Qwen 服務已安裝）"
+        }
+    }
+
+    public func refreshResidentEngineStatus() {
+        switch residentGenerativeEngine {
+        case .flux2:
+            residentEngineStatusText = Flux2InpaintingEngine.shared.residentStatusSummary
+        case .qwen:
+            residentEngineStatusText = QwenImageInpaintingEngine.isRuntimeInstalled
+                ? "Qwen 本地服務待命 / 常駐 ⚡"
+                : "Qwen 本地服務未安裝"
+        }
+    }
+
+    /// Automatically prefills SAM 3 vision backbone features in the background after the user
+    /// stays on the same photo for 3 seconds, making subsequent click-to-remove instant (< 0.5s).
+    public func scheduleIdleAIPrefill(for photoID: UUID?) {
+        idlePrefillTask?.cancel()
+        idlePrefillTask = nil
+        guard let photoID, SAM3ServerClient.isAvailable else {
+            idlePrefillStatus = nil
+            return
+        }
+        if idlePrefilledPhotoID == photoID && SAM3ServerClient.shared.isPrepared(for: photoID) {
+            idlePrefillStatus = "SAM 3 特徵已預熱 ⚡"
+            return
+        }
+        idlePrefillStatus = nil
+
+        idlePrefillTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3.0))
+            guard !Task.isCancelled, let self,
+                  self.primaryPhotoID == photoID,
+                  !self.isProcessingSD15Healing,
+                  !self.isSAMClickRunning,
+                  let asset = self.primaryPhoto,
+                  asset.id == photoID,
+                  let catalog = self.catalog else {
+                return
+            }
+
+            self.idlePrefillStatus = "背景預熱 SAM 3 特徵中..."
+            if self.residentGenerativeEngine == .flux2 {
+                let promptToWarm = self.healingSD15Prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                Flux2InpaintingEngine.shared.prewarmPrompt(promptToWarm.isEmpty ? Flux2InpaintingEngine.defaultRemovalPrompt : promptToWarm)
+            }
+            let url: URL
+            if let cached = self.photoURLCache[photoID] {
+                url = cached
+            } else {
+                url = await catalog.fileURL(for: asset)
+                self.photoURLCache[photoID] = url
+            }
+            guard !Task.isCancelled, self.primaryPhotoID == photoID else { return }
+
+            let isHDR = self.hdrPreviewEnabled
+            let edits = asset.edits
+            let lensModel = asset.lensModel
+            let focalLength = asset.focalLength
+            let maskDir = self.masksDirectory
+
+            let baseCI = await Task.detached(priority: .utility) {
+                ImagePipeline.shared.renderCIImage(
+                    from: url,
+                    edits: edits,
+                    maxLongEdge: 1024,
+                    hdrEnabled: isHDR,
+                    lensModel: lensModel,
+                    focalLength: focalLength,
+                    maskDirectory: maskDir
+                )
+            }.value
+
+            guard !Task.isCancelled, self.primaryPhotoID == photoID, let baseCI else {
+                if self.primaryPhotoID == photoID { self.idlePrefillStatus = nil }
+                return
+            }
+
+            if let elapsedMs = await SAM3ServerClient.shared.prefillImage(photoID: photoID, baseImage: baseCI),
+               !Task.isCancelled,
+               self.primaryPhotoID == photoID {
+                self.idlePrefilledPhotoID = photoID
+                if elapsedMs > 1.0 {
+                    self.idlePrefillStatus = "SAM 3 特徵已預熱 ⚡ (\(Int(elapsedMs.rounded())) ms)"
+                } else {
+                    self.idlePrefillStatus = "SAM 3 特徵已預熱 ⚡"
+                }
+            } else if self.primaryPhotoID == photoID {
+                self.idlePrefillStatus = nil
+            }
+        }
+    }
+
+    // Qwen-Image-2.1-Turbo (Apple Silicon MLX) State
+    public var qwenRuntimeRevision: Int = 0
+    public var isQwenImageAvailable: Bool {
+        let _ = qwenRuntimeRevision
+        return QwenImageInpaintingEngine.isRuntimeInstalled
+    }
+    public var healingQwenSteps: Int = 6
+    public var healingQwenPrompt: String = ""
+    public var healingQwenROIScale: Double = 2.4
+    public var healingQwenQuantBits: Int = QwenImageInpaintingEngine.appleSiliconProfile().recommendedQuantBits
+    public var qwenDebugSnapshot: QwenDebugSnapshot? = nil
+    public var showQwenDebugSheet: Bool = false
 
     public func updateSelectedSD15ROIScale(_ newScale: Double, reroll: Bool = false) {
         let clamped = max(1.5, min(4.0, newScale))
-        healingSD15ROIScale = clamped
+        if healingBrushMode == .qwenGenerative {
+            healingQwenROIScale = clamped
+        } else {
+            healingSD15ROIScale = clamped
+        }
         guard let asset = primaryPhoto,
               let selID = selectedHealingStrokeID,
-              let idx = asset.edits.healingStrokes.firstIndex(where: { $0.id == selID && $0.mode == .sd15Generative }) else {
+              let idx = asset.edits.healingStrokes.firstIndex(where: { $0.id == selID && $0.mode.isGenerative }) else {
             return
         }
-        updatePrimaryEdits(label: "調整 SD 1.5 參考框範圍") { edits in
+        let strokeMode = asset.edits.healingStrokes[idx].mode
+        updatePrimaryEdits(label: strokeMode == .qwenGenerative ? "調整 Qwen 參考框範圍" : "調整 FLUX.2 參考框範圍") { edits in
             guard idx < edits.healingStrokes.count, edits.healingStrokes[idx].id == selID else { return }
             edits.healingStrokes[idx].roiScale = clamped
         }
         if reroll {
-            rerollSD15Stroke(id: selID)
+            if strokeMode == .qwenGenerative {
+                rerollQwenStroke(id: selID)
+            } else {
+                rerollSD15Stroke(id: selID)
+            }
         }
     }
 
     public func effectiveSD15Prompts() -> (positive: String, negative: String) {
         let pos = healingSD15Prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        let neg = "blurry, fog, white haze, washed out, smudged, low quality, artifacts"
-        return (pos, neg)
+        return (pos, "")
     }
 
-    // Non-blocking SD 1.5 Generative Healing Queue (MLXStudio-style)
+    // Non-blocking Generative Healing Queue (FLUX.2-klein-4B & Qwen-Image-2.1-Turbo)
     public var sd15ActiveJob: SD15PendingJob? = nil
     public var sd15JobQueue: [SD15PendingJob] = []
     public var sd15Progress: Double = 0.0
     public var sd15StatusDetail: String = ""
     public var sd15StartedAt: Date? = nil
-    public var sd15DebugSnapshot: SD15DebugSnapshot? = nil
+    public var flux2DebugSnapshot: Flux2DebugSnapshot? = nil
     public var showSD15DebugSheet: Bool = false
     private var sd15WorkerTask: Task<Void, Never>? = nil
 
@@ -421,42 +585,145 @@ public final class LibraryViewModel {
         return result
     }
 
-    public func downloadSD15InpaintModel() {
+    public func handleSAMClickHeal(at normPoint: CGPoint) {
+        handleSAMSmartBrush(points: [normPoint])
+    }
+
+    /// Smart Object Brush: accepts either a single click or a dragged brush stroke across an object,
+    /// expands the selection to the maximized connected object via SAM 3 (with tight pixel margin),
+    /// renders the highlighted object contour + bounding frame on canvas, and queues generative removal.
+    public func handleSAMSmartBrush(points normPoints: [CGPoint]) {
+        guard !normPoints.isEmpty else { return }
+        guard SAM3ServerClient.isAvailable, !isSAMClickRunning,
+              let asset = primaryPhoto, let catalog = catalog else {
+            showToast("找不到本機 SAM 3 服務", icon: "exclamationmark.triangle")
+            return
+        }
+        let targetMode: HealingBrushMode = healingBrushMode.isGenerative ? healingBrushMode : activeGenerativeHealingMode
+        let targetPhotoID = asset.id
+        isSAMClickRunning = true
+        statusMessage = normPoints.count > 1
+            ? "SAM 3 智慧筆刷正在最大化相連物件輪廓..."
+            : "SAM 3 正在分割點選物件..."
+
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.isSAMClickRunning = false }
+
+            let url: URL
+            if let cached = self.photoURLCache[targetPhotoID] {
+                url = cached
+            } else {
+                url = await catalog.fileURL(for: asset)
+                self.photoURLCache[targetPhotoID] = url
+            }
+
+            let isHDR = self.hdrPreviewEnabled
+            let edits = asset.edits
+            let lensModel = asset.lensModel
+            let focalLength = asset.focalLength
+            let maskDir = self.masksDirectory
+
+            let baseCI = await Task.detached(priority: .userInitiated) {
+                ImagePipeline.shared.renderCIImage(
+                    from: url,
+                    edits: edits,
+                    maxLongEdge: 1600,
+                    hdrEnabled: isHDR,
+                    lensModel: lensModel,
+                    focalLength: focalLength,
+                    maskDirectory: maskDir
+                )
+            }.value
+
+            guard let baseCI,
+                  let result = await SAM3ServerClient.shared.segmentObjectAlongStroke(
+                    photoID: targetPhotoID,
+                    normalizedPoints: normPoints,
+                    on: baseCI
+                  ) else {
+                self.statusMessage = "SAM 3 選取失敗，請直接塗抹或再試一次"
+                self.showToast("SAM 3 選取失敗", icon: "exclamationmark.triangle")
+                return
+            }
+
+            self.samSelectionPhotoID = targetPhotoID
+            self.samSelectionOverlayImage = result.maskOverlayImage
+            self.samSelectionBox = result.normalizedBox
+
+            let stroke = HealingStroke(
+                mode: targetMode,
+                points: result.strokePoints,
+                sourceOffset: HealingPoint(x: 0.0, y: 0.0),
+                radius: result.suggestedRadius,
+                feather: 0.10,
+                opacity: 1.0,
+                seed: UInt32.random(in: 1...UInt32.max),
+                steps: targetMode == .qwenGenerative ? self.healingQwenSteps : self.healingSD15Steps,
+                prompt: targetMode == .qwenGenerative ? self.healingQwenPrompt : self.healingSD15Prompt,
+                roiScale: targetMode == .qwenGenerative ? self.healingQwenROIScale : self.healingSD15ROIScale
+            )
+            self.statusMessage = String(format: "SAM 3 已框選物件 (%.0f ms)，開始 %@ 修復...", result.elapsedMs, targetMode.rawValue)
+            self.addHealingStroke(stroke)
+        }
+    }
+
+    public func downloadQwenImageRuntime() {
         guard mlModalTask == nil else { return }
-        mlModalTaskTitle = "下載 SD 1.5 Inpainting 模型"
-        mlModalDetail = "正在連線至 HuggingFace (jc-builds/sd-v1-5-inpainting-coreml)..."
-        mlModalProgress = 0.02
+        mlModalTaskTitle = "下載 Qwen-Image 推論引擎 (Apple Silicon MLX)"
+        mlModalDetail = "正在連線至 GitHub (mzbac/qwen.image.swift)..."
+        mlModalProgress = 0.04
 
         mlModalTask = Task {
             do {
-                try await SD15InpaintingEngine.downloadModel { [weak self] frac, fileName in
+                try await QwenImageInpaintingEngine.downloadRuntime { [weak self] frac, detail in
                     Task { @MainActor [weak self] in
                         guard let self, self.mlModalTaskTitle != nil else { return }
                         self.mlModalProgress = frac
-                        self.mlModalDetail = "正在下載：\(fileName)"
+                        self.mlModalDetail = detail
                     }
                 }
                 guard !Task.isCancelled else { return }
-                self.sd15ModelRevision &+= 1
+                self.qwenRuntimeRevision &+= 1
                 self.clearMLModal()
-                self.statusMessage = "SD 1.5 生成筆刷模型下載完成"
-                self.showToast("SD 1.5 模型下載完成，可開始塗抹生成", icon: "checkmark.circle.fill")
+                self.statusMessage = "Qwen-Image 推論引擎安裝完成（首次生成將自動下載模型權重）"
+                self.showToast("Qwen-Image 推論引擎已就緒，可輸入中英文指令塗抹生成", icon: "checkmark.circle.fill")
             } catch is CancellationError {
                 self.clearMLModal()
-                self.statusMessage = "已取消下載 SD 1.5 模型"
+                self.statusMessage = "已取消下載 Qwen-Image 推論引擎"
             } catch {
                 self.clearMLModal()
-                self.statusMessage = "下載 SD 1.5 模型失敗：\(error.localizedDescription)"
+                self.statusMessage = "下載 Qwen-Image 引擎失敗：\(error.localizedDescription)"
                 self.showToast("下載失敗：\(error.localizedDescription)", icon: "exclamationmark.triangle.fill")
             }
         }
     }
 
     public func addHealingStroke(_ stroke: HealingStroke) {
-        if stroke.mode == .sd15Generative {
+        if stroke.mode == .qwenGenerative {
+            guard isQwenImageAvailable else {
+                statusMessage = "請先下載 Qwen-Image 推論引擎才能使用 Qwen 生成筆刷"
+                showToast("請先下載 Qwen-Image 推論引擎", icon: "exclamationmark.triangle")
+                return
+            }
+            var enriched = stroke
+            if enriched.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                enriched.prompt = healingQwenPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if enriched.negativePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                enriched.negativePrompt = QwenImageInpaintingEngine.defaultNegativePrompt
+            }
+            enriched.steps = healingQwenSteps
+            enriched.roiScale = healingQwenROIScale
+            enriched.feather = 0.10
+            enriched.opacity = 1.0
+            enqueueSD15Stroke(enriched, isReroll: false)
+            return
+        }
+        if stroke.mode == .flux2Generative {
             guard isSD15InpaintAvailable else {
-                statusMessage = "請先下載 SD 1.5 Inpainting 模型才能使用生成筆刷"
-                showToast("請先下載 SD 1.5 模型", icon: "exclamationmark.triangle")
+                statusMessage = "找不到 mflux-generate-flux2-edit（請確認 mflux 環境）"
+                showToast("找不到 FLUX.2-klein-4B 引擎", icon: "exclamationmark.triangle")
                 return
             }
             var enriched = stroke
@@ -464,9 +731,7 @@ public final class LibraryViewModel {
             if enriched.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 enriched.prompt = prompts.positive
             }
-            if enriched.negativePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                enriched.negativePrompt = prompts.negative
-            }
+            enriched.steps = healingSD15Steps
             enriched.roiScale = healingSD15ROIScale
             enriched.feather = 0.10
             enriched.opacity = 1.0
@@ -483,13 +748,13 @@ public final class LibraryViewModel {
         guard isSD15InpaintAvailable, let asset = primaryPhoto else { return }
         let targetStroke: HealingStroke?
         if let selID = selectedHealingStrokeID,
-           let matched = asset.edits.healingStrokes.first(where: { $0.id == selID && $0.mode == .sd15Generative }) {
+           let matched = asset.edits.healingStrokes.first(where: { $0.id == selID && $0.mode == .flux2Generative }) {
             targetStroke = matched
         } else {
-            targetStroke = asset.edits.healingStrokes.last(where: { $0.mode == .sd15Generative })
+            targetStroke = asset.edits.healingStrokes.last(where: { $0.mode == .flux2Generative })
         }
         guard let target = targetStroke else {
-            showToast("請先用 SD 1.5 生成筆刷塗抹目標區域", icon: "wand.and.stars")
+            showToast("請先用 FLUX.2 生成筆刷塗抹或用 SAM 點選目標", icon: "wand.and.stars")
             return
         }
         rerollSD15Stroke(id: target.id)
@@ -497,7 +762,7 @@ public final class LibraryViewModel {
 
     public func rerollSD15Stroke(id: UUID) {
         guard isSD15InpaintAvailable, let asset = primaryPhoto,
-              var updated = asset.edits.healingStrokes.first(where: { $0.id == id && $0.mode == .sd15Generative }) else {
+              var updated = asset.edits.healingStrokes.first(where: { $0.id == id && $0.mode == .flux2Generative }) else {
             return
         }
         updated.seed = UInt32.random(in: 1...UInt32.max)
@@ -511,6 +776,37 @@ public final class LibraryViewModel {
         enqueueSD15Stroke(updated, isReroll: true)
     }
 
+    public func rerollSelectedQwenStroke() {
+        guard isQwenImageAvailable, let asset = primaryPhoto else { return }
+        let targetStroke: HealingStroke?
+        if let selID = selectedHealingStrokeID,
+           let matched = asset.edits.healingStrokes.first(where: { $0.id == selID && $0.mode == .qwenGenerative }) {
+            targetStroke = matched
+        } else {
+            targetStroke = asset.edits.healingStrokes.last(where: { $0.mode == .qwenGenerative })
+        }
+        guard let target = targetStroke else {
+            showToast("請先用 Qwen 生成筆刷塗抹目標區域", icon: "sparkles")
+            return
+        }
+        rerollQwenStroke(id: target.id)
+    }
+
+    public func rerollQwenStroke(id: UUID) {
+        guard isQwenImageAvailable, let asset = primaryPhoto,
+              var updated = asset.edits.healingStrokes.first(where: { $0.id == id && $0.mode == .qwenGenerative }) else {
+            return
+        }
+        updated.seed = UInt32.random(in: 1...UInt32.max)
+        updated.steps = healingQwenSteps
+        updated.roiScale = healingQwenROIScale
+        updated.feather = 0.10
+        updated.opacity = 1.0
+        updated.prompt = healingQwenPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.negativePrompt = QwenImageInpaintingEngine.defaultNegativePrompt
+        enqueueSD15Stroke(updated, isReroll: true)
+    }
+
     public func toggleHealingStrokeVisibility(id: UUID) {
         updatePrimaryEdits(label: "切換修復筆劃顯示") { edits in
             guard let idx = edits.healingStrokes.firstIndex(where: { $0.id == id }) else { return }
@@ -519,7 +815,8 @@ public final class LibraryViewModel {
     }
 
     private func enqueueSD15Stroke(_ stroke: HealingStroke, isReroll: Bool) {
-        guard isSD15InpaintAvailable, let asset = primaryPhoto, catalog != nil else { return }
+        let ready = (stroke.mode == .qwenGenerative) ? isQwenImageAvailable : isSD15InpaintAvailable
+        guard ready, let asset = primaryPhoto, catalog != nil else { return }
         if isReroll {
             sd15JobQueue.removeAll { $0.stroke.id == stroke.id }
         }
@@ -532,9 +829,32 @@ public final class LibraryViewModel {
         sd15JobQueue.append(job)
         let queuedAhead = (sd15ActiveJob != nil ? 1 : 0) + max(0, sd15JobQueue.count - 1)
         if queuedAhead > 0 {
-            statusMessage = "已加入 SD 1.5 生成佇列（前方尚有 \(queuedAhead) 項）"
+            let tag = stroke.mode == .qwenGenerative ? "Qwen" : "FLUX.2"
+            statusMessage = "已加入 \(tag) 生成佇列（前方尚有 \(queuedAhead) 項）"
         }
         startSD15QueueWorkerIfNeeded()
+    }
+
+    /// Mutates and persists edits for a specific `photoID` even if the user has already switched
+    /// to another photo while a background ML / generative job was running.
+    private func updatePhotoEdits(for photoID: UUID, label: String, mutate: (inout EditParameters) -> Void) {
+        if primaryPhotoID == photoID {
+            updatePrimaryEdits(label: label, mutate)
+            return
+        }
+        guard let idx = photoIndexByID[photoID] ?? photos.firstIndex(where: { $0.id == photoID }),
+              idx < photos.count else {
+            return
+        }
+        var updated = photos[idx]
+        mutate(&updated.edits)
+        photos[idx] = updated
+        if let catalog {
+            let editsToSave = updated.edits
+            Task.detached(priority: .utility) {
+                try? await catalog.updateEdits(id: photoID, edits: editsToSave)
+            }
+        }
     }
 
     private func startSD15QueueWorkerIfNeeded() {
@@ -554,17 +874,17 @@ public final class LibraryViewModel {
                 self.sd15ActiveJob = job
                 self.sd15Progress = 0.04
                 self.sd15StartedAt = Date()
-                self.sd15StatusDetail = job.isReroll ? "準備重新生成 ROI..." : "準備 1:1 ROI 與 CoreML 模型..."
+                self.sd15StatusDetail = job.isReroll ? "準備重新生成 ROI..." : "準備 1:1 ROI 與生成引擎..."
 
-                guard self.primaryPhotoID == job.photoID,
-                      let asset = self.primaryPhoto,
+                guard let asset = (self.photoIndexByID[job.photoID].flatMap { $0 < self.photos.count ? self.photos[$0] : nil }
+                                   ?? self.photos.first(where: { $0.id == job.photoID })),
                       let catalog = self.catalog else {
                     continue
                 }
 
                 let isHDR = self.hdrPreviewEnabled
                 // Feed the exact final graded display image (all tone, color, styles, Smart/ML Enhance, geometry)
-                // into SD 1.5 so generated patch colors/brightness match what the user sees on screen 1:1.
+                // into the generative model so generated patch colors/brightness match what the user sees on screen 1:1.
                 var baseEdits = asset.edits
                 baseEdits.healingStrokes = asset.edits.healingStrokes.filter { $0.id != job.stroke.id }
                 let lensModel = asset.lensModel
@@ -591,39 +911,83 @@ public final class LibraryViewModel {
                     )
                 }.value
 
-                guard !Task.isCancelled, self.primaryPhotoID == job.photoID, let baseCI else {
+                guard !Task.isCancelled, let baseCI else {
                     continue
                 }
 
                 let jobID = job.id
-                let patch = await SD15InpaintingEngine.shared.inpaint(stroke: job.stroke, on: baseCI) { [weak self] frac, detail in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.sd15ActiveJob?.id == jobID else { return }
-                        self.sd15Progress = frac
-                        self.sd15StatusDetail = detail
+                let isQwen = (job.stroke.mode == .qwenGenerative)
+                let qwenQuant = self.healingQwenQuantBits
+                let useSeedVR2 = self.useSeedVR2Upscale
+                let patch: CIImage?
+                if isQwen {
+                    patch = await QwenImageInpaintingEngine.shared.inpaint(
+                        stroke: job.stroke,
+                        on: baseCI,
+                        quantBitsOverride: qwenQuant,
+                        useSeedVR2: useSeedVR2
+                    ) { [weak self] frac, detail in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.sd15ActiveJob?.id == jobID else { return }
+                            self.sd15Progress = frac
+                            self.sd15StatusDetail = detail
+                        }
+                    }
+                } else {
+                    patch = await Flux2InpaintingEngine.shared.inpaint(
+                        stroke: job.stroke,
+                        on: baseCI,
+                        useSeedVR2: useSeedVR2
+                    ) { [weak self] frac, detail in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.sd15ActiveJob?.id == jobID else { return }
+                            self.sd15Progress = frac
+                            self.sd15StatusDetail = detail
+                        }
                     }
                 }
 
-                guard !Task.isCancelled, self.primaryPhotoID == job.photoID else {
+                guard !Task.isCancelled else {
                     continue
                 }
 
                 if patch != nil {
-                    self.sd15DebugSnapshot = SD15InpaintingEngine.shared.latestDebugSnapshot
-                    self.updatePrimaryEdits(label: job.isReroll ? "SD 1.5 換一張" : "SD 1.5 生成修復") { edits in
+                    if isQwen {
+                        self.qwenDebugSnapshot = QwenImageInpaintingEngine.shared.latestDebugSnapshot
+                    } else {
+                        self.flux2DebugSnapshot = Flux2InpaintingEngine.shared.latestDebugSnapshot
+                        self.refreshResidentEngineStatus()
+                    }
+                    let label = isQwen
+                        ? (job.isReroll ? "Qwen 換一張" : "Qwen 生成修復")
+                        : (job.isReroll ? "FLUX.2 換一張" : "FLUX.2 生成修復")
+                    self.updatePhotoEdits(for: job.photoID, label: label) { edits in
                         if let idx = edits.healingStrokes.firstIndex(where: { $0.id == job.stroke.id }) {
                             edits.healingStrokes[idx] = job.stroke
                         } else {
                             edits.healingStrokes.append(job.stroke)
                         }
                     }
-                    self.selectedHealingStrokeID = job.stroke.id
+                    if self.samSelectionPhotoID == job.photoID {
+                        self.samSelectionOverlayImage = nil
+                        self.samSelectionBox = nil
+                        self.samSelectionPhotoID = nil
+                    }
+                    if self.primaryPhotoID == job.photoID {
+                        self.selectedHealingStrokeID = job.stroke.id
+                    }
+                    let engineName = isQwen ? "Qwen-2.1" : "FLUX.2"
+                    let bgSuffix = (self.primaryPhotoID == job.photoID) ? "" : "（\(asset.fileName)）"
                     self.statusMessage = job.isReroll
-                        ? "SD 1.5 重新生成完成 (seed \(job.stroke.seed))"
-                        : "SD 1.5 生成修復完成"
+                        ? "\(engineName) 重新生成完成\(bgSuffix) (seed \(job.stroke.seed))"
+                        : "\(engineName) 生成修復完成\(bgSuffix)"
+                    if self.primaryPhotoID != job.photoID {
+                        self.showToast("\(engineName) 背景生成完成：\(asset.fileName)", icon: "sparkles")
+                    }
                 } else {
-                    self.statusMessage = "SD 1.5 生成失敗，請確認模型檔案完整"
-                    self.showToast("SD 1.5 生成失敗", icon: "exclamationmark.triangle")
+                    let engineName = isQwen ? "Qwen-2.1" : "FLUX.2"
+                    self.statusMessage = "\(engineName) 生成失敗，請確認本機 MLX 環境"
+                    self.showToast("\(engineName) 生成失敗", icon: "exclamationmark.triangle")
                 }
             }
         }
@@ -631,6 +995,9 @@ public final class LibraryViewModel {
 
     public func cancelSD15Queue() {
         let hadWork = sd15WorkerTask != nil || sd15ActiveJob != nil || !sd15JobQueue.isEmpty
+        Flux2InpaintingEngine.shared.cancelActiveProcess()
+        QwenImageInpaintingEngine.shared.cancelActiveProcess()
+        SeedVR2UpscalerEngine.shared.cancelActiveProcess()
         sd15WorkerTask?.cancel()
         sd15WorkerTask = nil
         sd15JobQueue.removeAll()
@@ -638,6 +1005,9 @@ public final class LibraryViewModel {
         sd15Progress = 0.0
         sd15StatusDetail = ""
         sd15StartedAt = nil
+        samSelectionOverlayImage = nil
+        samSelectionBox = nil
+        samSelectionPhotoID = nil
         if hadWork {
             statusMessage = "已取消 SD 1.5 生成佇列"
         }
@@ -927,6 +1297,7 @@ public final class LibraryViewModel {
         if debugModeEnabled {
             SystemPerformanceMonitor.shared.startMonitoring()
         }
+        applyResidentGenerativeEngineSelection()
         do {
             let store = try CatalogStore(libraryRoot: libraryRoot)
             self.catalog = store
@@ -1863,7 +2234,7 @@ public final class LibraryViewModel {
         let changed = (primaryPhotoID != id)
         let prevPhoto = activePrimaryPhoto
         if changed {
-            cancelSD15Queue()
+            // Do NOT cancel queued FLUX.2 / Qwen / ML jobs on photo switch; let them finish in background.
             flushPendingPrimaryEdits()
             recordLearnedPreferenceIfNeeded(for: activePrimaryPhoto ?? prevPhoto)
         }
@@ -1879,6 +2250,7 @@ public final class LibraryViewModel {
             activePrimaryPhoto = nil
         }
         syncActiveStyleButtonID(for: activePrimaryPhoto?.edits)
+        scheduleIdleAIPrefill(for: id)
         guard changed else {
             schedulePreviewRender()
             return
@@ -1931,8 +2303,7 @@ public final class LibraryViewModel {
 
     public func selectSinglePhoto(_ id: UUID) {
         cancelBackgroundPreAnalysis()
-        cancelSmartEnhance()
-        cancelMLEnhance()
+        // Keep user-initiated Smart Enhance / ML Enhance running in background across photo switches
         selectedPhotoIDs = [id]
         selectionAnchorID = id
         activatePrimaryPhoto(id)
@@ -2905,7 +3276,7 @@ public final class LibraryViewModel {
                 analysis = SmartEnhanceAnalysis()
             }
 
-            guard !Task.isCancelled, self.primaryPhotoID == targetID, self.styleActionGeneration == gen else {
+            guard !Task.isCancelled, self.styleActionGeneration == gen else {
                 self.isRunningSmartEnhance = false
                 self.smartEnhanceTask = nil
                 self.clearMLModal()
@@ -2915,7 +3286,7 @@ public final class LibraryViewModel {
             let preset = existing.preset
             let intensity = existing.styleIntensity
             let savedBackup = (!forceRerun) ? self.smartEnhanceToneBackupByPhotoID[targetID] : nil
-            self.updatePrimaryEdits(label: forceRerun ? "重新智慧修圖" : "智慧修圖") { edits in
+            self.updatePhotoEdits(for: targetID, label: forceRerun ? "重新智慧修圖" : "智慧修圖") { edits in
                 if let backup = savedBackup {
                     edits.exposure = backup.exposure
                     edits.contrast = backup.contrast
@@ -2951,13 +3322,15 @@ public final class LibraryViewModel {
             self.isRunningSmartEnhance = false
             self.smartEnhanceTask = nil
             self.clearMLModal()
-            self.activeStyleButtonID = "smartEdit"
-            self.scheduleHistogramRender()
+            if self.primaryPhotoID == targetID {
+                self.activeStyleButtonID = "smartEdit"
+                self.scheduleHistogramRender()
+            }
             self.statusMessage = String(
                 format: "智慧修圖就緒：水平 %.1f°、人臉 %d 個（ANE + Guided Filter）",
                 analysis.autoLevelDegrees, analysis.faceCount
             )
-            self.showToast("已啟用智慧修圖", icon: "bolt.fill")
+            self.showToast(self.primaryPhotoID == targetID ? "已啟用智慧修圖" : "背景智慧修圖完成：\(asset.fileName)", icon: "bolt.fill")
         }
         smartEnhanceTask = task
         mlModalTask = task
@@ -3031,7 +3404,7 @@ public final class LibraryViewModel {
         let task = Task {
             let url = await catalog.fileURL(for: asset)
             self.photoURLCache[targetID] = url
-            guard !Task.isCancelled, self.primaryPhotoID == targetID, self.styleActionGeneration == gen else {
+            guard !Task.isCancelled, self.styleActionGeneration == gen else {
                 self.isRunningMLEnhance = false
                 self.mlEnhanceProgress = nil
                 self.mlEnhanceTask = nil
@@ -3095,7 +3468,7 @@ public final class LibraryViewModel {
                 analysis = MLEnhanceAnalysis()
             }
 
-            guard !Task.isCancelled, self.primaryPhotoID == targetID, self.styleActionGeneration == gen else {
+            guard !Task.isCancelled, self.styleActionGeneration == gen else {
                 self.isRunningMLEnhance = false
                 self.mlEnhanceProgress = nil
                 self.mlEnhanceTask = nil
@@ -3103,7 +3476,7 @@ public final class LibraryViewModel {
             }
 
             let savedBackup = (mode == .full && !existing.enabled) ? self.mlEnhanceBackupByPhotoID[targetID] : nil
-            self.updatePrimaryEdits(label: mode == .full ? "ML 修圖" : "ML 重跑") { edits in
+            self.updatePhotoEdits(for: targetID, label: mode == .full ? "ML 修圖" : "ML 重跑") { edits in
                 if let backup = savedBackup {
                     edits.mlEnhance = backup.mlEnhance
                     edits.mlEnhance.enabled = true
@@ -3123,10 +3496,12 @@ public final class LibraryViewModel {
             self.isRunningMLEnhance = false
             self.mlEnhanceProgress = nil
             self.mlEnhanceTask = nil
-            self.activeStyleButtonID = "mlEdit"
-            self.scheduleHistogramRender()
+            if self.primaryPhotoID == targetID {
+                self.activeStyleButtonID = "mlEdit"
+                self.scheduleHistogramRender()
+            }
             self.statusMessage = "ML 修圖完成：" + analysis.recommendation.diagnosisSummary
-            self.showToast("已完成 ML 修圖分析", icon: "brain")
+            self.showToast(self.primaryPhotoID == targetID ? "已完成 ML 修圖分析" : "背景 ML 修圖完成：\(asset.fileName)", icon: "brain")
         }
         mlEnhanceTask = task
     }
