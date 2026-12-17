@@ -3231,24 +3231,24 @@ private struct Flux2DebugInspectorSheet: View {
             ScrollView {
                 LazyVGrid(columns: columns, spacing: 10) {
                     debugTile(
-                        title: "1. 原始 ROI 裁切",
-                        subtitle: "依筆刷或 SAM 3 自原圖裁切（原解析度）",
+                        title: "1. 切出來的原圖（無修圖基底 ROI）",
+                        subtitle: "套用相同裁切／旋轉後的無調色原圖",
                         cgImage: snapshot.roiInput
                     )
                     debugTile(
-                        title: "2. FLUX.2-klein-4B 原始輸出",
-                        subtitle: "4-bit MMDiT (\(snapshot.steps) steps)",
-                        cgImage: snapshot.flux2RawOutput
+                        title: "2. 筆刷遮罩（Mask）",
+                        subtitle: "白色為重繪區域、黑色保留原圖",
+                        cgImage: snapshot.maskImage
                     )
                     debugTile(
-                        title: "3. 邊界對齊 + \(snapshot.upscalerUsed)",
-                        subtitle: "色調對齊並還原至原 ROI 像素尺寸",
+                        title: "3. AI 生成 + 無縫對色",
+                        subtitle: "FLUX.2 (\(snapshot.steps) steps) · \(snapshot.upscalerUsed)",
                         cgImage: snapshot.colorMatchedOutput
                     )
                     debugTile(
-                        title: "4. 最終羽化貼回結果",
-                        subtitle: "原 ROI 解析度 1:1 羽化融合回原圖",
-                        cgImage: snapshot.finalComposited
+                        title: "4. 套用目前風格後結果（\(snapshot.appliedStyleSummary)）",
+                        subtitle: "將目前曝光、色彩、風格／智慧／ML 疊回後的最終畫面",
+                        cgImage: snapshot.finalStyledComposite ?? snapshot.finalComposited
                     )
                 }
             }

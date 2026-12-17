@@ -81,7 +81,7 @@ public final class HealingBrushEngine: @unchecked Sendable {
         return HealingPoint(x: dx, y: 0.0)
     }
 
-    public func apply(strokes: [HealingStroke], to image: CIImage) -> CIImage {
+    public func apply(strokes: [HealingStroke], to image: CIImage, isUnboostedRAW: Bool = false) -> CIImage {
         guard !strokes.isEmpty else { return image }
         let extent = image.extent
         guard extent.width > 4, extent.height > 4, extent.width.isFinite, extent.height.isFinite else {
@@ -114,7 +114,14 @@ public final class HealingBrushEngine: @unchecked Sendable {
             case .flux2Generative:
                 if let fluxPatch = Flux2InpaintingEngine.shared.cachedPatch(for: stroke, extent: extent) {
                     let placed = fluxPatch.composited(over: current).cropped(to: extent)
-                    patch = restoreHDRHeadroomIfNeeded(patch: placed, base: current, stroke: stroke, extent: extent, longEdge: longEdge)
+                    patch = restoreHDRHeadroomIfNeeded(
+                        patch: placed,
+                        base: current,
+                        stroke: stroke,
+                        extent: extent,
+                        longEdge: longEdge,
+                        isUnboostedRAW: isUnboostedRAW
+                    )
                 } else {
                     continue
                 }
@@ -122,7 +129,14 @@ public final class HealingBrushEngine: @unchecked Sendable {
             case .qwenGenerative:
                 if let qwenPatch = QwenImageInpaintingEngine.shared.cachedPatch(for: stroke, extent: extent) {
                     let placed = qwenPatch.composited(over: current).cropped(to: extent)
-                    patch = restoreHDRHeadroomIfNeeded(patch: placed, base: current, stroke: stroke, extent: extent, longEdge: longEdge)
+                    patch = restoreHDRHeadroomIfNeeded(
+                        patch: placed,
+                        base: current,
+                        stroke: stroke,
+                        extent: extent,
+                        longEdge: longEdge,
+                        isUnboostedRAW: isUnboostedRAW
+                    )
                 } else {
                     continue
                 }
@@ -184,7 +198,8 @@ public final class HealingBrushEngine: @unchecked Sendable {
         base: CIImage,
         stroke: HealingStroke,
         extent: CGRect,
-        longEdge: CGFloat
+        longEdge: CGFloat,
+        isUnboostedRAW: Bool = false
     ) -> CIImage {
         guard HealingFreqSepKernels.shared.hdrHeadroomPipeline != nil else { return patch }
         let blurSigma = max(12.0, min(64.0, stroke.radius * Double(longEdge) * 0.85))
@@ -199,7 +214,7 @@ public final class HealingBrushEngine: @unchecked Sendable {
         if let lifted = try? HealingHDRHeadroomProcessorKernel.apply(
             withExtent: extent,
             inputs: [patch, baseLow, patchLow],
-            arguments: nil
+            arguments: ["fullRangeMatch": isUnboostedRAW ? Float(1.0) : Float(0.0)]
         ) {
             return lifted.cropped(to: extent)
         }
@@ -598,16 +613,22 @@ private final class HealingFreqSepKernels: @unchecked Sendable {
         texture2d<float, access::read> baseLowTex [[texture(1)]],
         texture2d<float, access::read> patchLowTex [[texture(2)]],
         texture2d<float, access::write> outTex [[texture(3)]],
+        constant float &fullRangeMatch [[buffer(0)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
         if (gid.x >= outTex.get_width() || gid.y >= outTex.get_height()) return;
         float4 p = patchTex.read(gid);
         float4 bLow = baseLowTex.read(gid);
         float4 pLow = patchLowTex.read(gid);
-        float3 hdrMask = smoothstep(float3(0.85), float3(1.15), bLow.rgb);
-        float3 ratio = clamp(bLow.rgb / max(pLow.rgb, float3(0.25)), float3(1.0), float3(4.0));
-        float3 gain = mix(float3(1.0), ratio, hdrMask);
-        outTex.write(float4(p.rgb * gain, p.a), gid);
+        if (fullRangeMatch > 0.5) {
+            float3 ratio = clamp(bLow.rgb / max(pLow.rgb, float3(0.03)), float3(0.20), float3(3.0));
+            outTex.write(float4(p.rgb * ratio, p.a), gid);
+        } else {
+            float3 hdrMask = smoothstep(float3(0.85), float3(1.15), bLow.rgb);
+            float3 ratio = clamp(bLow.rgb / max(pLow.rgb, float3(0.25)), float3(1.0), float3(4.0));
+            float3 gain = mix(float3(1.0), ratio, hdrMask);
+            outTex.write(float4(p.rgb * gain, p.a), gid);
+        }
     }
     """
 
@@ -639,11 +660,13 @@ private final class HealingHDRHeadroomProcessorKernel: CIImageProcessorKernel {
               let pipeline = HealingFreqSepKernels.shared.hdrHeadroomPipeline,
               let encoder = cmd.makeComputeCommandEncoder() else { return }
 
+        var fullRange: Float = (arguments?["fullRangeMatch"] as? Float) ?? 0.0
         encoder.setComputePipelineState(pipeline)
         encoder.setTexture(patchTex, index: 0)
         encoder.setTexture(baseLowTex, index: 1)
         encoder.setTexture(patchLowTex, index: 2)
         encoder.setTexture(outTex, index: 3)
+        encoder.setBytes(&fullRange, length: MemoryLayout<Float>.size, index: 0)
         let tgSize = MTLSize(width: 16, height: 16, depth: 1)
         let tgCount = MTLSize(
             width: (outTex.width + tgSize.width - 1) / tgSize.width,

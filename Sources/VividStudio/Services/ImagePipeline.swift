@@ -566,7 +566,6 @@ public final class ImagePipeline: @unchecked Sendable {
         ) else {
             return nil
         }
-        let unstyledBase = current
 
         let aiCachePrefix = "\(url.path)|\(maxLongEdge ?? 0)"
 
@@ -584,11 +583,29 @@ public final class ImagePipeline: @unchecked Sendable {
             current = applyInpainting(to: current, edits: edits, cacheKeyPrefix: aiCachePrefix)
         }
 
-        // 0b.5 Non-Destructive Healing / Clone Brush (Stage 0.5 before tone & ML grading)
-        let preGradeHealing = edits.healingStrokes.filter { !$0.mode.isGenerative }
-        if !preGradeHealing.isEmpty {
-            current = HealingBrushEngine.shared.apply(strokes: preGradeHealing, to: current)
+        // 0b.4 Geometry (Radial Lens Distortion, Quarter Turns, Free Rotation, Perspective, Crop)
+        // Applied BEFORE healing brushes so all brush stroke coordinates align 1:1 with the cropped/rotated canvas,
+        // while still remaining strictly PRE-GRADE (before tone, color, styles, Smart Enhance & ML Enhance).
+        let autoProfile: MatchedLensProfile? = edits.lensCorrectionEnabled
+            ? LensProfileEngine.matchProfile(lensModel: lensModel, focalLength: focalLength)
+            : nil
+        current = applyGeometry(
+            to: current,
+            edits: edits,
+            autoDistortion: autoProfile?.distortionCorrection ?? 0.0,
+            preserveUncroppedRotation: preserveUncroppedRotation
+        )
+
+        // 0b.5 Non-Destructive Healing / Clone / Generative Brush (Pre-Grade Stage 0.5, BEFORE all tone,
+        // color, curves, styles, Smart Enhance & ML Enhance so switching styles or tweaking sliders never
+        // leaves a mismatched circular brush stamp — identical to Lightroom Classic's pre-grade healing pipeline).
+        if !edits.healingStrokes.isEmpty {
+            let ext = url.pathExtension.lowercased()
+            let isRawFile = ["cr3", "cr2", "dng", "arw", "nef", "raf", "orf", "rw2"].contains(ext)
+            let isUnboostedRAW = isRawFile && rawBoost < 0.5
+            current = HealingBrushEngine.shared.apply(strokes: edits.healingStrokes, to: current, isUnboostedRAW: isUnboostedRAW)
         }
+        let unstyledBase = current
 
         // 0c. AI Denoise (if enabled via explicit AI Denoise tool)
         if edits.aiDenoiseStrength > 0.005 {
@@ -755,9 +772,6 @@ public final class ImagePipeline: @unchecked Sendable {
         }
 
         // 10. Lens Vignette & Automatic Profile Compensation (for non-RAW images when enabled)
-        let autoProfile: MatchedLensProfile? = edits.lensCorrectionEnabled
-            ? LensProfileEngine.matchProfile(lensModel: lensModel, focalLength: focalLength)
-            : nil
         let totalVignette = max(-1.0, min(1.0, edits.lensVignette + (autoProfile?.vignetteCorrection ?? 0.0)))
         if abs(totalVignette) > 0.001 {
             let vig = CIFilter.vignette()
@@ -801,21 +815,6 @@ public final class ImagePipeline: @unchecked Sendable {
                 analysis: analysis,
                 debugOverlay: mlEnhanceOverlay
             )
-        }
-
-        // 11. Geometry: Radial Lens Distortion, Quarter Turns, Free Rotation, Perspective, Crop
-        current = applyGeometry(
-            to: current,
-            edits: edits,
-            autoDistortion: autoProfile?.distortionCorrection ?? 0.0,
-            preserveUncroppedRotation: preserveUncroppedRotation
-        )
-
-        // 12. Post-Grade Generative Inpainting (SD 1.5 & Qwen-Image-Edit, applied directly on the final graded display image
-        // so generated patch colors/brightness and coordinates match what the user sees on screen 1:1)
-        let postGradeGenerative = edits.healingStrokes.filter { $0.mode.isGenerative }
-        if !postGradeGenerative.isEmpty {
-            current = HealingBrushEngine.shared.apply(strokes: postGradeGenerative, to: current)
         }
 
         return current

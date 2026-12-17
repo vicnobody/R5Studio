@@ -37,9 +37,12 @@ public enum ResidentGenerativeEngine: String, CaseIterable, Identifiable, Sendab
 public struct Flux2DebugSnapshot: Sendable {
     public let strokeID: UUID
     public let roiInput: CGImage
+    public let maskImage: CGImage
     public let flux2RawOutput: CGImage
     public let colorMatchedOutput: CGImage
     public let finalComposited: CGImage
+    public let finalStyledComposite: CGImage?
+    public let appliedStyleSummary: String
     public let roiPixelSize: CGSize
     public let workResolution: Int
     public let outputPixelSize: CGSize
@@ -51,6 +54,30 @@ public struct Flux2DebugSnapshot: Sendable {
     public let upscalerUsed: String
     public let borderMatchSummary: String
     public let elapsedSeconds: Double
+
+    public func withStyledComposite(_ cg: CGImage?, summary: String) -> Flux2DebugSnapshot {
+        Flux2DebugSnapshot(
+            strokeID: strokeID,
+            roiInput: roiInput,
+            maskImage: maskImage,
+            flux2RawOutput: flux2RawOutput,
+            colorMatchedOutput: colorMatchedOutput,
+            finalComposited: finalComposited,
+            finalStyledComposite: cg,
+            appliedStyleSummary: summary,
+            roiPixelSize: roiPixelSize,
+            workResolution: workResolution,
+            outputPixelSize: outputPixelSize,
+            roiScale: roiScale,
+            steps: steps,
+            seed: seed,
+            quantBits: quantBits,
+            prompt: prompt,
+            upscalerUsed: upscalerUsed,
+            borderMatchSummary: borderMatchSummary,
+            elapsedSeconds: elapsedSeconds
+        )
+    }
 }
 
 /// FLUX.2-klein-4B (Black Forest Labs, Apache 2.0) 4-step MMDiT editing & object-removal engine on Apple Silicon MLX.
@@ -956,12 +983,16 @@ if __name__ == "__main__":
                 .transformed(by: CGAffineTransform(translationX: -roiRect.origin.x, y: -roiRect.origin.y))
                 .cropped(to: roiOrigRect)
             if let finalCompositedCG = self.ciContext.createCGImage(compositedROI, from: roiOrigRect, format: .RGBA8, colorSpace: srgb) {
+                let maskVisCG = self.renderMaskVisualCG(maskBytes: maskBytes, size: workSize, srgb: srgb) ?? origROICG
                 let snap = Flux2DebugSnapshot(
                     strokeID: stroke.id,
                     roiInput: origROICG,
+                    maskImage: maskVisCG,
                     flux2RawOutput: rawFluxCG,
                     colorMatchedOutput: finalCG,
                     finalComposited: finalCompositedCG,
+                    finalStyledComposite: nil,
+                    appliedStyleSummary: "無修圖基底",
                     roiPixelSize: roiRect.size,
                     workResolution: workSize,
                     outputPixelSize: CGSize(width: finalCG.width, height: finalCG.height),
@@ -1028,6 +1059,26 @@ if __name__ == "__main__":
             return true
         }
         return ok ? bytes : nil
+    }
+
+    private func renderMaskVisualCG(maskBytes: [UInt8], size: Int, srgb: CGColorSpace) -> CGImage? {
+        guard maskBytes.count == size * size else { return nil }
+        var rgba = [UInt8](repeating: 255, count: size * size * 4)
+        for i in 0..<(size * size) {
+            let v = maskBytes[i]
+            rgba[i * 4] = v
+            rgba[i * 4 + 1] = v
+            rgba[i * 4 + 2] = v
+            rgba[i * 4 + 3] = 255
+        }
+        return rgba.withUnsafeMutableBytes { rawBuf in
+            guard let base = rawBuf.baseAddress,
+                  let ctx = CGContext(
+                    data: base, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size * 4,
+                    space: srgb, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  ) else { return nil }
+            return ctx.makeImage()
+        }
     }
 
     /// Replaces the masked foreground pixels with spatially-diffused local surrounding background colors

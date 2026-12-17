@@ -1605,7 +1605,7 @@ struct VerifyMain {
 
     static func verifySelectiveSyncAndFastHashMapImport(tempRoot: URL) async throws {
         // 18a. Version check
-        check(AppInfo.version == "0.7.3", "AppInfo.version must be 0.7.3 (got \(AppInfo.version))")
+        check(AppInfo.version == "0.8.1", "AppInfo.version must be 0.8.1 (got \(AppInfo.version))")
 
         // 18b. EditSyncOptions.defaultLightAndColor & EditParameters.applying(_:options:)
         let defaultOpts = EditSyncOptions.defaultLightAndColor
@@ -2992,6 +2992,133 @@ struct VerifyMain {
         if !SeedVR2UpscalerEngine.isModelCached {
             check(!SeedVR2UpscalerEngine.isAvailable,
                   "SeedVR2UpscalerEngine.isAvailable must be false when model weights are not cached locally")
+        }
+
+        // 33a-1. Pre-grade generative healing invariance test:
+        // Switching styles (Apple / Smart Enhance / None) or tweaking Exposure/Temp after healing must leave ZERO circular seam!
+        do {
+            let tmpImg = FileManager.default.temporaryDirectory.appendingPathComponent("pregrade_heal_test_\(UUID().uuidString).png")
+            defer { try? FileManager.default.removeItem(at: tmpImg) }
+            let baseGreen = CIImage(color: CIColor(red: 0.25, green: 0.42, blue: 0.22))
+                .cropped(to: CGRect(x: 0, y: 0, width: 256, height: 256))
+            if let baseCG = ctx.createCGImage(baseGreen, from: baseGreen.extent, format: .RGBA8, colorSpace: srgb),
+               let dest = CGImageDestinationCreateWithURL(tmpImg as CFURL, "public.png" as CFString, 1, nil) {
+                CGImageDestinationAddImage(dest, baseCG, nil)
+                CGImageDestinationFinalize(dest)
+
+                let preStroke = HealingStroke(
+                    id: UUID(),
+                    mode: .flux2Generative,
+                    points: [HealingPoint(x: 0.5, y: 0.5)],
+                    sourceOffset: HealingPoint(x: 0, y: 0),
+                    radius: 0.14,
+                    feather: 0.10,
+                    opacity: 1.0,
+                    seed: 99,
+                    steps: 4,
+                    prompt: "",
+                    roiScale: 2.2
+                )
+                Flux2InpaintingEngine.shared.storePatchForTesting(
+                    stroke: preStroke,
+                    cgImage: baseCG,
+                    normalizedCIROIRect: CGRect(x: 0.0, y: 0.0, width: 1.0, height: 1.0)
+                )
+                defer {
+                    let k = Flux2InpaintingEngine.cacheKeyString(for: preStroke)
+                    try? FileManager.default.removeItem(at: Flux2InpaintingEngine.diskPatchCacheFolder.appendingPathComponent("\(k).png"))
+                    try? FileManager.default.removeItem(at: Flux2InpaintingEngine.diskPatchCacheFolder.appendingPathComponent("\(k).json"))
+                }
+
+                var gradedEdits = EditParameters()
+                gradedEdits.selectedLook = .appleNative
+                gradedEdits.exposure = 0.85
+                gradedEdits.contrast = 0.25
+                gradedEdits.temperatureShift = 450
+                gradedEdits.healingStrokes = [preStroke]
+
+                var unstyledEdits = EditParameters()
+                unstyledEdits.selectedLook = nil
+                unstyledEdits.exposure = -0.45
+                unstyledEdits.healingStrokes = [preStroke]
+
+                for (label, ed) in [("HeavyGraded", gradedEdits), ("UnstyledDark", unstyledEdits)] {
+                    if let outCI = ImagePipeline.shared.renderCIImage(from: tmpImg, edits: ed, maxLongEdge: 256, hdrEnabled: false) {
+                        var centerPx = [Float](repeating: 0, count: 4)
+                        var outerPx = [Float](repeating: 0, count: 4)
+                        ctx.render(outCI, toBitmap: &centerPx, rowBytes: 16, bounds: CGRect(x: 128, y: 128, width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+                        ctx.render(outCI, toBitmap: &outerPx, rowBytes: 16, bounds: CGRect(x: 20, y: 20, width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+                        let maxDiff = max(abs(centerPx[0] - outerPx[0]), max(abs(centerPx[1] - outerPx[1]), abs(centerPx[2] - outerPx[2])))
+                        check(maxDiff < 0.015, "Pre-grade generative patch must match surrounding photo under \(label) edits (maxDiff=\(maxDiff))")
+                    }
+                }
+                print("   Pre-Grade Generative Healing Style/Tone Invariance OK (zero circular seam across style switches)")
+            }
+        }
+
+        // 33a-1b. Cropped + Rotated + Style-Switched coordinate alignment test:
+        // Left half gravel-brown, right half lake-blue; crop strictly inside the right lake half + rotate 3.5°.
+        // Healing stroke at post-crop center (0.5, 0.5) must stay 100% lake-blue (never stamp gravel from uncropped left half!).
+        do {
+            let tmpSplit = FileManager.default.temporaryDirectory.appendingPathComponent("crop_rot_heal_test_\(UUID().uuidString).png")
+            defer { try? FileManager.default.removeItem(at: tmpSplit) }
+            let leftGravel = CIImage(color: CIColor(red: 0.72, green: 0.45, blue: 0.20)).cropped(to: CGRect(x: 0, y: 0, width: 256, height: 512))
+            let rightLake = CIImage(color: CIColor(red: 0.12, green: 0.30, blue: 0.55)).cropped(to: CGRect(x: 256, y: 0, width: 256, height: 512))
+            let splitImg = leftGravel.composited(over: rightLake).cropped(to: CGRect(x: 0, y: 0, width: 512, height: 512))
+            if let splitCG = ctx.createCGImage(splitImg, from: splitImg.extent, format: .RGBA8, colorSpace: srgb),
+               let dest = CGImageDestinationCreateWithURL(tmpSplit as CFURL, "public.png" as CFString, 1, nil) {
+                CGImageDestinationAddImage(dest, splitCG, nil)
+                CGImageDestinationFinalize(dest)
+
+                var geomBase = EditParameters()
+                geomBase.selectedLook = .appleNative
+                geomBase.cropRect = NormalizedRect(x: 0.58, y: 0.15, width: 0.36, height: 0.70)
+                geomBase.rotationDegrees = 3.5
+
+                if let croppedBaseCI = ImagePipeline.shared.renderCIImage(from: tmpSplit, edits: geomBase, maxLongEdge: 512, hdrEnabled: false),
+                   let patchCG = ctx.createCGImage(croppedBaseCI, from: croppedBaseCI.extent, format: .RGBA8, colorSpace: srgb) {
+                    let cropStroke = HealingStroke(
+                        id: UUID(),
+                        mode: .flux2Generative,
+                        points: [HealingPoint(x: 0.5, y: 0.5)],
+                        sourceOffset: HealingPoint(x: 0, y: 0),
+                        radius: 0.15,
+                        feather: 0.10,
+                        opacity: 1.0,
+                        seed: 101,
+                        steps: 4,
+                        prompt: "",
+                        roiScale: 2.2
+                    )
+                    Flux2InpaintingEngine.shared.storePatchForTesting(
+                        stroke: cropStroke,
+                        cgImage: patchCG,
+                        normalizedCIROIRect: CGRect(x: 0, y: 0, width: 1, height: 1)
+                    )
+                    defer {
+                        let k = Flux2InpaintingEngine.cacheKeyString(for: cropStroke)
+                        try? FileManager.default.removeItem(at: Flux2InpaintingEngine.diskPatchCacheFolder.appendingPathComponent("\(k).png"))
+                        try? FileManager.default.removeItem(at: Flux2InpaintingEngine.diskPatchCacheFolder.appendingPathComponent("\(k).json"))
+                    }
+
+                    var finalEdits = geomBase
+                    finalEdits.exposure = 0.65
+                    finalEdits.temperatureShift = -300
+                    finalEdits.healingStrokes = [cropStroke]
+                    if let outCI = ImagePipeline.shared.renderCIImage(from: tmpSplit, edits: finalEdits, maxLongEdge: 512, hdrEnabled: false) {
+                        var centerPx = [Float](repeating: 0, count: 4)
+                        var outerPx = [Float](repeating: 0, count: 4)
+                        let cx = Int(outCI.extent.midX)
+                        let cy = Int(outCI.extent.midY)
+                        ctx.render(outCI, toBitmap: &centerPx, rowBytes: 16, bounds: CGRect(x: cx, y: cy, width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+                        ctx.render(outCI, toBitmap: &outerPx, rowBytes: 16, bounds: CGRect(x: Int(outCI.extent.minX) + 12, y: Int(outCI.extent.minY) + 12, width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+                        let maxDiff = max(abs(centerPx[0] - outerPx[0]), max(abs(centerPx[1] - outerPx[1]), abs(centerPx[2] - outerPx[2])))
+                        check(centerPx[2] > centerPx[0] && maxDiff < 0.015,
+                              "Cropped+rotated generative healing must align 1:1 with post-crop lake pixels (center=\(centerPx), outer=\(outerPx), maxDiff=\(maxDiff))")
+                        print("   Cropped+Rotated Pre-Grade Generative Healing Alignment OK (maxDiff=\(String(format: "%.4f", maxDiff)))")
+                    }
+                }
+            }
         }
 
         // 33a-2. Spatially-varying 24px border-ring color harmonization check (eliminates sky/lake blue shift & seam)

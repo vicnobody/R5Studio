@@ -1,8 +1,8 @@
 import Foundation
 
 public enum AppInfo {
-    public static let version = "0.8.0"
-    public static let build = "2026.12.16.1"
+    public static let version = "0.8.1"
+    public static let build = "2026.12.17.1"
     public static var displayVersion: String { "v\(version) (\(build))" }
 }
 

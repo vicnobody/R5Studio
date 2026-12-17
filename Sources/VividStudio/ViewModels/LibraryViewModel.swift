@@ -883,9 +883,20 @@ public final class LibraryViewModel {
                 }
 
                 let isHDR = self.hdrPreviewEnabled
-                // Feed the exact final graded display image (all tone, color, styles, Smart/ML Enhance, geometry)
-                // into the generative model so generated patch colors/brightness match what the user sees on screen 1:1.
-                var baseEdits = asset.edits
+                // Feed the clean PRE-GRADE base image WITH identical geometry (crop, rotation, perspective,
+                // lens distortion) so coordinates match the cropped/rotated canvas 1:1 while subsequent tone,
+                // color, Apple/Smart/ML style switches flow uniformly over both the photo and the healed patch.
+                var baseEdits = EditParameters()
+                // Always generate on the consistent pre-grade appleNative base (rawBoost=1.0);
+                // when switched to unboosted CR3 無風格 (rawBoost=0.0), HealingBrushEngine dynamically matches tone.
+                baseEdits.selectedLook = .appleNative
+                baseEdits.lensCorrectionEnabled = asset.edits.lensCorrectionEnabled
+                baseEdits.lensDistortion = asset.edits.lensDistortion
+                baseEdits.perspectiveVertical = asset.edits.perspectiveVertical
+                baseEdits.perspectiveHorizontal = asset.edits.perspectiveHorizontal
+                baseEdits.rotationDegrees = asset.edits.rotationDegrees
+                baseEdits.quarterTurns = asset.edits.quarterTurns
+                baseEdits.cropRect = asset.edits.cropRect
                 baseEdits.healingStrokes = asset.edits.healingStrokes.filter { $0.id != job.stroke.id }
                 let lensModel = asset.lensModel
                 let focalLength = asset.focalLength
@@ -952,12 +963,6 @@ public final class LibraryViewModel {
                 }
 
                 if patch != nil {
-                    if isQwen {
-                        self.qwenDebugSnapshot = QwenImageInpaintingEngine.shared.latestDebugSnapshot
-                    } else {
-                        self.flux2DebugSnapshot = Flux2InpaintingEngine.shared.latestDebugSnapshot
-                        self.refreshResidentEngineStatus()
-                    }
                     let label = isQwen
                         ? (job.isReroll ? "Qwen 換一張" : "Qwen 生成修復")
                         : (job.isReroll ? "FLUX.2 換一張" : "FLUX.2 生成修復")
@@ -968,6 +973,46 @@ public final class LibraryViewModel {
                             edits.healingStrokes.append(job.stroke)
                         }
                     }
+
+                    // Build Stage-4 styled debug composite showing the exact current style/edits applied over the healed patch
+                    if isQwen {
+                        self.qwenDebugSnapshot = QwenImageInpaintingEngine.shared.latestDebugSnapshot
+                    } else if let rawSnap = Flux2InpaintingEngine.shared.latestDebugSnapshot {
+                        let latestAsset = self.photos.first(where: { $0.id == job.photoID }) ?? asset
+                        let currentEdits = latestAsset.edits
+                        let styleSummary: String = {
+                            if currentEdits.mlEnhance.enabled { return "ML 修圖" }
+                            if currentEdits.smartEnhance.enabled { return "智慧修圖 (\(currentEdits.smartEnhance.preset.displayName))" }
+                            if let look = currentEdits.selectedLook { return look.rawValue }
+                            return "無風格（無修圖）"
+                        }()
+                        let styledROICG: CGImage? = await Task.detached(priority: .utility) {
+                            guard let fullStyled = ImagePipeline.shared.renderCIImage(
+                                from: url,
+                                edits: currentEdits,
+                                maxLongEdge: nil,
+                                hdrEnabled: isHDR,
+                                lensModel: lensModel,
+                                focalLength: focalLength,
+                                maskDirectory: maskDir
+                            ),
+                            let roiRect = Flux2InpaintingEngine.computeCIROIRect(for: job.stroke, extent: fullStyled.extent) else {
+                                return nil
+                            }
+                            let zeroRect = CGRect(origin: .zero, size: roiRect.size)
+                            let roiStyled = fullStyled
+                                .cropped(to: roiRect)
+                                .transformed(by: CGAffineTransform(translationX: -roiRect.origin.x, y: -roiRect.origin.y))
+                                .cropped(to: zeroRect)
+                            let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+                            return ImagePipeline.shared.context.createCGImage(roiStyled, from: zeroRect, format: .RGBA8, colorSpace: srgb)
+                        }.value
+                        self.flux2DebugSnapshot = rawSnap.withStyledComposite(styledROICG, summary: styleSummary)
+                        self.refreshResidentEngineStatus()
+                    }
+
+                    // Notify Smart Enhance / ML Enhance to invalidate stale masks and re-analyze the healed image
+                    self.invalidateAndRefreshSmartMLAfterHealingChange(for: job.photoID, url: url)
                     if self.samSelectionPhotoID == job.photoID {
                         self.samSelectionOverlayImage = nil
                         self.samSelectionBox = nil
@@ -1021,11 +1066,15 @@ public final class LibraryViewModel {
     }
 
     public func deleteHealingStroke(id: UUID) {
+        let targetID = primaryPhotoID
         updatePrimaryEdits(label: "刪除修復筆劃") { edits in
             edits.healingStrokes.removeAll { $0.id == id }
         }
         if selectedHealingStrokeID == id {
             selectedHealingStrokeID = nil
+        }
+        if let targetID {
+            invalidateAndRefreshSmartMLAfterHealingChange(for: targetID, url: photoURLCache[targetID])
         }
     }
 
@@ -1035,6 +1084,7 @@ public final class LibraryViewModel {
     }
 
     public func clearAllHealingStrokes() {
+        let targetID = primaryPhotoID
         cancelSD15Queue()
         guard !(primaryPhoto?.edits.healingStrokes.isEmpty ?? true) else { return }
         updatePrimaryEdits(label: "清除所有修復筆劃") { edits in
@@ -1042,6 +1092,34 @@ public final class LibraryViewModel {
         }
         selectedHealingStrokeID = nil
         customHealingSourcePoint = nil
+        if let targetID {
+            invalidateAndRefreshSmartMLAfterHealingChange(for: targetID, url: photoURLCache[targetID])
+        }
+    }
+
+    /// Invalidates cached Smart Enhance & ML Enhance masks whenever healing strokes change on a photo,
+    /// and automatically triggers a background re-analysis when Smart Enhance or ML Enhance is currently active
+    /// so removed objects never leave ghost subject/depth masks behind.
+    public func invalidateAndRefreshSmartMLAfterHealingChange(for photoID: UUID, url: URL?) {
+        let resolvedURL: URL? = url ?? photoURLCache[photoID] ?? {
+            guard let asset = photos.first(where: { $0.id == photoID }) else { return nil }
+            return libraryRoot.appendingPathComponent(asset.relativePath)
+        }()
+        if let resolvedURL {
+            SmartEnhanceEngine.shared.invalidate(for: resolvedURL)
+            MLEnhanceEngine.shared.invalidate(for: resolvedURL)
+        }
+        guard primaryPhotoID == photoID,
+              let asset = photos.first(where: { $0.id == photoID }) else {
+            return
+        }
+        if asset.edits.mlEnhance.enabled && !isRunningMLEnhance {
+            showToast("修復遮罩已更新，自動重算 ML 修圖遮罩...", icon: "brain")
+            activateOrRerunMLEnhance(mode: .full, forceRerun: true)
+        } else if asset.edits.smartEnhance.enabled && !isRunningSmartEnhance {
+            showToast("修復遮罩已更新，自動重算智慧修圖遮罩...", icon: "bolt.fill")
+            activateOrRerunSmartEnhance(forceRerun: true, applyPreset: false)
+        }
     }
 
     public func adjustActiveBrushSize(delta: CGFloat) {
@@ -3237,12 +3315,25 @@ public final class LibraryViewModel {
                 self.mlModalProgress = 0.25
             }
 
+            var smartBaseEdits = EditParameters()
+            smartBaseEdits.lensCorrectionEnabled = asset.edits.lensCorrectionEnabled
+            smartBaseEdits.lensDistortion = asset.edits.lensDistortion
+            smartBaseEdits.perspectiveVertical = asset.edits.perspectiveVertical
+            smartBaseEdits.perspectiveHorizontal = asset.edits.perspectiveHorizontal
+            smartBaseEdits.rotationDegrees = asset.edits.rotationDegrees
+            smartBaseEdits.quarterTurns = asset.edits.quarterTurns
+            smartBaseEdits.cropRect = asset.edits.cropRect
+            smartBaseEdits.healingStrokes = asset.edits.healingStrokes
+            let smartLensModel = asset.lensModel
+            let smartFocalLength = asset.focalLength
             let baseCI = await Task.detached(priority: .userInitiated) {
                 ImagePipeline.shared.renderCIImage(
                     from: url,
-                    edits: EditParameters(),
+                    edits: smartBaseEdits,
                     maxLongEdge: 1024,
-                    hdrEnabled: isHDR
+                    hdrEnabled: isHDR,
+                    lensModel: smartLensModel,
+                    focalLength: smartFocalLength
                 )
             }.value
             guard !Task.isCancelled else {
@@ -3433,13 +3524,25 @@ public final class LibraryViewModel {
             stage0Edits.vibrance = asset.edits.vibrance
             stage0Edits.saturation = asset.edits.saturation
             stage0Edits.selectedLook = .appleNative
+            stage0Edits.lensCorrectionEnabled = asset.edits.lensCorrectionEnabled
+            stage0Edits.lensDistortion = asset.edits.lensDistortion
+            stage0Edits.perspectiveVertical = asset.edits.perspectiveVertical
+            stage0Edits.perspectiveHorizontal = asset.edits.perspectiveHorizontal
+            stage0Edits.rotationDegrees = asset.edits.rotationDegrees
+            stage0Edits.quarterTurns = asset.edits.quarterTurns
+            stage0Edits.cropRect = asset.edits.cropRect
+            stage0Edits.healingStrokes = asset.edits.healingStrokes
+            let mlLensModel = asset.lensModel
+            let mlFocalLength = asset.focalLength
 
             let stage0CI = await Task.detached(priority: .userInitiated) {
                 ImagePipeline.shared.renderCIImage(
                     from: url,
                     edits: stage0Edits,
                     maxLongEdge: 1280,
-                    hdrEnabled: isHDR
+                    hdrEnabled: isHDR,
+                    lensModel: mlLensModel,
+                    focalLength: mlFocalLength
                 )
             }.value
 
